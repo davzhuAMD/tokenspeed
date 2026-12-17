@@ -57,7 +57,9 @@ def _route_projection(
     row across top_k routes and applies squared ReLU after BF16 rounding.
     The down projection reads one activation row per route.
     """
-    tile = tl.program_id(0).to(tl.int64)
+    # Programs run tile-major so the active tiles, which come first, are
+    # dispatched before the trailing programs of the static grid bound exit.
+    tile = (tl.program_id(0) // tl.cdiv(N, BLOCK_N)).to(tl.int64)
     experts = tl.arange(0, BLOCK_E)
     tile_ends = tl.load(TileEnds + experts, mask=experts < EXPERTS, other=0)
     expert = tl.sum(((tile >= tile_ends) & (experts < EXPERTS)).to(tl.int32), 0)
@@ -70,7 +72,7 @@ def _route_projection(
         )
         row_mask = row < tl.load(ExpertStarts + expert + 1)
         route = tl.load(SortedRoutes + row, mask=row_mask, other=0).to(tl.int64)
-        col = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+        col = tl.program_id(0) % tl.cdiv(N, BLOCK_N) * BLOCK_N + tl.arange(0, BLOCK_N)
         x_base = X + (route // ROUTES_PER_INPUT)[:, None] * K
         # An expert-major weight can span more than 2^31 elements.
         weight_row = expert.to(tl.int64) * N + col
@@ -276,7 +278,7 @@ def triton_relu2_moe_routes(
         (x, up, up_scale, activated, topk_ids.size(1), True),
         (activated, down, down_scale, outputs, 1, False),
     ):
-        _route_projection[(tile_bound, triton.cdiv(out.size(1), 64))](
+        _route_projection[(tile_bound * triton.cdiv(out.size(1), 64),)](
             inp,
             w,
             scale,
