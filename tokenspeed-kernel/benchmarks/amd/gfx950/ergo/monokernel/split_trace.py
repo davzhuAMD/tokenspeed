@@ -73,23 +73,30 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import layer  # noqa: E402
 REPLAYS = 5
 
 
-def _spans(buf: torch.Tensor, plan) -> dict[str, tuple[float, float, float]]:
-    """Per stage of ``plan``: (first start, last end, median task time), in
-    ticks, from one launch's stamps ``buf`` (``[grid, EVENTS, waves]``)."""
+def _spans(buf: torch.Tensor, plan) -> dict[str, tuple[float, ...]]:
+    """Per stage of ``plan``, in ticks, from one launch's stamps ``buf``
+    (``[grid, EVENTS, waves]``): first start, last end, median task time, and
+    the median task's wait for its inputs (start to ready) where the stage
+    stamps it (else 0)."""
     out = {}
+    never = torch.iinfo(torch.int64).max
     for index, stage in enumerate(plan.stages):
         start = buf[:, 4 * index + int(trace.START)]
+        ready = buf[:, 4 * index + int(trace.READY)]
         end = buf[:, 4 * index + int(trace.END)]
         ran = (start > 0).any(1) & (end > 0).any(1)
         if not ran.any():
             continue
-        first = torch.where(start > 0, start, torch.iinfo(torch.int64).max).min(1)[0]
+        first = torch.where(start > 0, start, never).min(1)[0]
         last = end.max(1)[0]
         took = (last - first)[ran].double()
+        waited = ran & (ready > 0).any(1)
+        wait = (ready.max(1)[0] - first)[waited].double()
         out[stage.name] = (
             float(first[ran].min()),
             float(last[ran].max()),
             float(took.median()),
+            float(wait.median()) if waited.any() else 0.0,
         )
     return out
 
@@ -207,28 +214,25 @@ def _worker(me: int, port: int, rows: int, routing, sample, results) -> None:
             fs, bs = _spans(fb, front), _spans(bb, back)
             t0 = min(v[0] for v in fs.values())
             for prefix, spans in (("F ", fs), ("B ", bs)):
-                for name, (first, last, took) in spans.items():
+                for name, (first, last, took, wait) in spans.items():
                     rows_out.setdefault(prefix + name, []).append(
-                        ((first - t0) * tick_us, (last - t0) * tick_us, took * tick_us)
+                        tuple(v * tick_us for v in (first - t0, last - t0, took, wait))
                     )
             f_end = max(v[1] for v in fs.values())
             b_start = min(v[0] for v in bs.values())
             b_end = max(v[1] for v in bs.values())
-            rows_out.setdefault("= front", []).append(
-                (0.0, (f_end - t0) * tick_us, (f_end - t0) * tick_us)
-            )
-            rows_out.setdefault("= experts+gaps", []).append(
-                ((f_end - t0) * tick_us, (b_start - t0) * tick_us, (b_start - f_end) * tick_us)
-            )
-            rows_out.setdefault("= back", []).append(
-                ((b_start - t0) * tick_us, (b_end - t0) * tick_us, (b_end - b_start) * tick_us)
-            )
-        median = {
-            k: tuple(float(torch.tensor(c).median()) for c in zip(*v))
-            for k, v in rows_out.items()
-        }
+            # (first, last, span, 0): the whole launches and the gap between.
+            for name, a, b in (
+                ("= front", t0, f_end),
+                ("= experts+gaps", f_end, b_start),
+                ("= back", b_start, b_end),
+                ("= layer", t0, b_end),
+            ):
+                rows_out.setdefault(name, []).append(
+                    ((a - t0) * tick_us, (b - t0) * tick_us, (b - a) * tick_us, 0.0)
+                )
         gathered = [None] * WORLD
-        dist.all_gather_object(gathered, median)
+        dist.all_gather_object(gathered, rows_out)
         if me == 0:
             results["ranks"] = gathered
     finally:
@@ -250,24 +254,44 @@ def main() -> None:
             nprocs=WORLD,
             join=True,
         )
-        ranks = results["ranks"]
+        per_layer = list(results["ranks"])
     routing = "random" if args.routing is None else os.path.basename(args.routing)
-    print(f"split stage timeline, {args.rows} rows, {routing} routing, median of {LAYERS} layers")
-    print("us after the front launch's first stamp: first start / last end / median task")
-    for rank, table in enumerate(ranks):
+    print(
+        f"split stage timeline, {args.rows} rows, {routing} routing, median of {LAYERS} layers"
+    )
+    print(
+        "us after the front launch's first stamp: first start / last end / "
+        "median task / its wait for inputs"
+    )
+    for rank, table in enumerate(per_layer):
         print(f"-- rank {rank}")
-        for name, (first, last, took) in table.items():
-            print(f"   {name:16s} {first:8.1f} {last:8.1f} {took:8.1f}")
-    print("-- max over ranks (span)")
-    for name in ("= front", "= experts+gaps", "= back"):
-        print(f"   {name:16s} {max(t[name][2] for t in ranks):8.1f}")
+        for name, layers in table.items():
+            first, last, took, wait = (
+                float(torch.tensor(c).median()) for c in zip(*layers)
+            )
+            print(f"   {name:16s} {first:8.1f} {last:8.1f} {took:8.1f} {wait:8.1f}")
+    # Spans are durations on one GPU's clock, so they compare across ranks
+    # (the GPUs' clocks do not). Per layer the slowest rank's, then the
+    # median over the layers.
+    spans = ("= front", "= experts+gaps", "= back", "= layer")
+    slowest = {
+        name: float(
+            torch.tensor(
+                [max(table[name][i][2] for table in per_layer) for i in range(LAYERS)]
+            ).median()
+        )
+        for name in spans
+    }
+    print("-- per layer, the slowest rank's span (median over layers)")
+    for name in spans:
+        print(f"   {name:16s} {slowest[name]:8.1f}")
     print(
         "TRACE",
         args.rows,
         routing,
         " ".join(
-            f"{name.strip('= ')}={max(t[name][2] for t in ranks):.1f}"
-            for name in ("= front", "= experts+gaps", "= back")
+            f"{name.strip('= ').replace('+', '_')}={slowest[name]:.1f}"
+            for name in spans
         ),
     )
 

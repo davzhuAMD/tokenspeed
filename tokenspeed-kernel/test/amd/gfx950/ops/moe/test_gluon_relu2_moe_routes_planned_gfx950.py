@@ -158,7 +158,11 @@ def test_planned_projections_reject_mismatched_buffers(ergo_weights):
     )
     for change in (
         {"block_rows": 24},
-        {"activated": torch.empty(routes, INTER // 2, dtype=torch.bfloat16, device="cuda")},
+        {
+            "activated": torch.empty(
+                routes, INTER // 2, dtype=torch.bfloat16, device="cuda"
+            )
+        },
         {"tile_ends": tile_ends.long()},
         {"sorted_routes": sorted_routes[: routes - 1]},
         {"top_k": 4},

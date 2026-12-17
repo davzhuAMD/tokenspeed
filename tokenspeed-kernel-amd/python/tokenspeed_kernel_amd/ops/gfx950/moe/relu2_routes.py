@@ -608,9 +608,13 @@ def project_relu2_moe_routes_gfx950(
     local_experts, intermediate = up.size(0), up.size(1)
     _check_sizes(x, routes, hidden, intermediate)
     if block_rows not in _TILES:
-        raise ValueError(f"relu2 routes take {sorted(_TILES)}-row tiles, not {block_rows}")
+        raise ValueError(
+            f"relu2 routes take {sorted(_TILES)}-row tiles, not {block_rows}"
+        )
     if x.ndim != 2 or x.size(1) != hidden or x.size(0) * top_k != routes:
-        raise ValueError(f"x: [{routes // max(top_k, 1)}, {hidden}] for {routes} routes")
+        raise ValueError(
+            f"x: [{routes // max(top_k, 1)}, {hidden}] for {routes} routes"
+        )
     for name, t, dtype, shape in (
         ("activated", activated, x.dtype, (routes, intermediate)),
         ("expert_starts", expert_starts, torch.int32, (local_experts + 1,)),

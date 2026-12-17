@@ -53,6 +53,10 @@ from dataclasses import dataclass
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (
+    project_relu2_moe_routes_gfx950,
+    relu2_routes_block_rows,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
     code_warm,
     mailbox,
@@ -78,10 +82,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.dims import (
     OWNED,
     TOP_K,
     WORLD,
-)
-from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (
-    project_relu2_moe_routes_gfx950,
-    relu2_routes_block_rows,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     DEFAULT_POLL_CHECK,

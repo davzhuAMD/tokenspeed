@@ -193,7 +193,14 @@ def rplan_stage(
 
 @gluon.jit
 def rsum_stage(
-    mb, task, routes, topk_ids, topk_weights, gain, RANK: gl.constexpr, STAGE: gl.constexpr
+    mb,
+    task,
+    routes,
+    topk_ids,
+    topk_weights,
+    gain,
+    RANK: gl.constexpr,
+    STAGE: gl.constexpr,
 ):
     """Task ``task`` of rsum: owner rank ``task % 8``'s 1024 columns of row
     ``task // 8`` of this rank's routed local sum into the owner's ``red2``.

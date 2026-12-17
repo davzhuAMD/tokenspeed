@@ -43,7 +43,9 @@ WORLD, HIDDEN, TOP_K, LOCAL, INTER, MAX_ROWS = 8, 8192, 8, 32, 4096, 16
 
 def test_the_ops_allocate_buffers_for_the_packing_rows():
     device = torch.device("cuda")
-    fused = prepare_ergo_layer(MAX_ROWS, layer_tensors(Weights(0, 2, None, device)), WORLD, 2)
+    fused = prepare_ergo_layer(
+        MAX_ROWS, layer_tensors(Weights(0, 2, None, device)), WORLD, 2
+    )
     buffers = ergo_layer_buffers(fused, 14, device)
     assert buffers.x.shape == (14, HIDDEN) and buffers.x.dtype == torch.bfloat16
     assert buffers.topk_ids.shape == (14, TOP_K)
