@@ -151,6 +151,22 @@ def test_ergo_rank_matches_torch(ergo_weights, tokens):
     )
 
 
+@pytest.mark.parametrize("tokens", [384, 385, 512, 513])
+def test_row_tile_heights_match_triton_bitwise(ergo_weights, tokens):
+    # 16-row tiles up to 3072 routes, 32-row tiles up to 4096, then 64-row
+    # tiles; Triton switches from 16 to 64 rows at 4096 routes.
+    up, down, up_scale, down_scale = ergo_weights
+    ids = _ids(tokens, GLOBAL_EXPERTS, TOP_K, START, LOCAL_EXPERTS, 5, "clustered")
+    x = torch.randn(tokens, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    actual = relu2_moe_routes(
+        x, ids, START, up, down, up_scale, down_scale, output_dtype=torch.bfloat16
+    )
+    expected = triton_relu2_moe_routes(
+        x, ids, START, up, down, up_scale, down_scale, torch.bfloat16
+    )
+    assert torch.equal(actual, expected)
+
+
 @pytest.mark.parametrize("routing", ["uniform", "clustered"])
 def test_prefill_row_tiles_match_triton_bitwise(ergo_weights, routing):
     # 600 tokens of top-8 are 4800 routes: 64-row tiles on the 32x32 MFMA.
@@ -234,9 +250,12 @@ def test_no_recompile_across_row_counts(ergo_weights):
             x, ids, START, up, down, up_scale, down_scale, output_dtype=x.dtype
         )
 
-    # The plan specializes on whether the route count divides by 16.
+    # The plan specializes on whether the route count divides by 16, and the
+    # projection on the row-tile height (16 rows up to 3072 routes, else 32).
     run(1)
     run(2)
+    run(447)
+    run(448)
     with assert_no_triton_compile(
         gluon_relu2_moe_routes_gfx950, gluon_relu2_moe_routes_plan_gfx950
     ):

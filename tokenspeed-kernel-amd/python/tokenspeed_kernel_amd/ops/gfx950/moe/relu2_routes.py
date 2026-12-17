@@ -47,14 +47,25 @@ _NUM_WARPS = 4
 _MX_BLOCK = 32
 _MX_BLOCK_GL = gl.constexpr(_MX_BLOCK)
 # (BLOCK_N, BLOCK_K, STAGES) of the up and down projections for each row-tile
-# height, as the Triton kernel measured them on gfx950. Decode batches take
-# 16-row tiles: the up projection streams 512-wide K tiles of 64 columns in two
-# stages, the down projection 256-wide K tiles of 128 columns in three.
-# Prefill batches (above 4096 routes) take 64-row tiles of 128x128 in two.
+# height, measured on gfx950 (MI350X, Ergo EP8 rank). Decode batches take
+# 16-row tiles, as in Triton: the up projection streams 512-wide K tiles of
+# 64 columns in two stages, the down projection 256-wide K tiles of 128
+# columns in three. Past 3072 routes (384 rows of top-8) an expert's routes
+# span several 16-row tiles that each stream its weights, and 32-row tiles of
+# 128x256 in two stages are faster (5% at 448 rows, within 1% at 384).
+# Prefill batches (above 4096 routes) take Triton's 64-row tiles of 128x128.
 _TILES = {
     16: ((64, 512, 2), (128, 256, 3)),
+    32: ((128, 256, 2), (128, 256, 2)),
     64: ((128, 128, 2), (128, 128, 2)),
 }
+
+
+def _block_rows(routes: int) -> int:
+    """Return the row-tile height for a batch of ``routes`` routes."""
+    if routes <= 3072:
+        return 16
+    return 32 if routes <= 4096 else 64
 
 
 def _launch_metadata(grid, kernel, args):
@@ -491,8 +502,9 @@ def launch_gluon_relu2_moe_routes_gfx950(
     if max(x.numel(), routes * intermediate) >= 2**31:
         raise ValueError("relu2 route inputs must hold fewer than 2^31 elements")
     # Each row tile streams its expert's weights once: decode batches (a few
-    # routes per expert) take 16-row tiles, prefill batches 64-row tiles.
-    block_rows = 16 if routes <= 4096 else 64
+    # routes per expert) take 16- or 32-row tiles, prefill batches 64-row
+    # tiles.
+    block_rows = _block_rows(routes)
     # Nonlocal routes have zero contribution on this EP rank.
     outputs, sorted_routes, starts, tile_ends = plan_relu2_routes_gfx950(
         topk_ids, expert_start, local_experts, block_rows, hidden, output_dtype
@@ -526,7 +538,9 @@ def launch_gluon_relu2_moe_routes_gfx950(
             BLOCK_N=block_n,
             BLOCK_K=block_k,
             STAGES=stages,
-            INSTR_M=16 if block_rows == 16 else 32,
+            # Triton's MFMA shapes, so the sums match it: 16x16x32 for decode
+            # tiles (any column count), 32x32x16 for prefill tiles.
+            INSTR_M=32 if block_rows == 64 else 16,
             num_warps=_NUM_WARPS,
             **extern_compile_options(),
         )

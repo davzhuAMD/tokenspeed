@@ -4026,19 +4026,22 @@ need no communication.
 Each projection launches a static grid bound of row tiles times output column
 blocks, tile-major, so active tiles dispatch first and the trailing programs
 exit after reading the tile ends. A program owns `BLOCK_M` routes of one
-expert (16 rows up to 4096 routes, else 64) and `BLOCK_N` output columns, and
+expert (16 rows up to 3072 routes, 32 up to 4096, else 64) and `BLOCK_N`
+output columns, and
 streams K in `BLOCK_K` blocks: the packed weights, their E8M0 scales and the
 gathered input rows go straight to LDS (`buffer_load ... lds`, `STAGES`
 blocks in flight). Each block upcasts the weights with
 `v_cvt_scalef32_pk_bf16_fp4` into the A operand of a transposed BF16 MFMA
 (16x16x32 for 16-row tiles, 32x32x16 for 64-row tiles, warps along the output
 columns) whose B operand is the input tile, so the accumulator is
-`[BLOCK_N, BLOCK_M]` and route columns never mix. The tiles are Triton's:
-up 64x512 in two stages and down 128x256 in three for 16-row tiles, 128x128
-in two for 64-row tiles. Operand layouts, MFMA shape and K order are the
-Triton kernel's, hence identical sums. Masked copies read out of bounds,
-which the buffer loads turn into zeros; absent routes feed only accumulator
-columns that are never stored.
+`[BLOCK_N, BLOCK_M]` and route columns never mix. 16- and 64-row tiles are
+Triton's: up 64x512 in two stages and down 128x256 in three, 128x128 in two.
+Above 3072 routes an expert's routes span several 16-row tiles, each
+streaming its weights, so 32-row tiles of 128x256 in two stages take over
+(5% faster at 448 rows). Operand layouts, MFMA shape and K order are the
+Triton kernel's for every tile height, hence identical sums. Masked copies
+read out of bounds, which the buffer loads turn into zeros; absent routes
+feed only accumulator columns that are never stored.
 
 Three details keep the copies pipelined. The expert index goes through
 `readfirstlane`, since buffer descriptors built from a value the compiler
