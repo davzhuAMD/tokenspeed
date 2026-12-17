@@ -66,7 +66,11 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.dims import (
 )
 
 MAX_ROWS = 16
+ROWS = gl.constexpr(MAX_ROWS)
 MAX_ROUTES = gl.constexpr(MAX_ROWS * TOP_K)
+# Slot table: [0] the union's size, [1 + i] slot i's expert, then per slot the
+# route of each row (or -1): every row picks an expert at most once.
+TABLE = 1 + LOCAL_EXPERTS.value * (1 + MAX_ROWS)
 # Output columns and packed weight bytes per GEMV program step: 16 bytes of
 # FP4 per lane (one buffer load) and one E8M0 scale per lane per row.
 BLOCK_N = gl.constexpr(8)
@@ -90,8 +94,12 @@ def _gemv_layouts(block_n, block_kb, num_warps):
 
 @gluon.jit
 def ergo_experts_slots_gfx950(ids_ptr, slots_ptr, routes, expert_start):
-    """Write the union of selected local experts: ``slots[0]`` is its size and
-    ``slots[1 + i]`` its ``i``-th expert by ID."""
+    """Write the slot table of the union of selected local experts.
+
+    ``slots[0]`` is the union's size, ``slots[1 + i]`` its ``i``-th expert by
+    ID, and ``slots[1 + LOCAL_EXPERTS + i * ROWS + r]`` the route of row ``r``
+    to that expert, or -1.
+    """
     layout: gl.constexpr = gl.BlockedLayout([1, 1], [2, 32], [4, 1], [1, 0])
     route = gl.arange(0, MAX_ROUTES, layout=gl.SliceLayout(1, layout))
     expert = gl.arange(0, LOCAL_EXPERTS, layout=gl.SliceLayout(0, layout))
@@ -100,9 +108,20 @@ def ergo_experts_slots_gfx950(ids_ptr, slots_ptr, routes, expert_start):
     # The selected experts as a bit mask (distinct bits, so the sum is an OR).
     bit = gl.full([LOCAL_EXPERTS], 1, gl.int64, gl.SliceLayout(0, layout))
     mask = gl.sum(gl.where(chosen, bit << expert.to(gl.int64), 0), 0)
+    tile: gl.constexpr = gl.BlockedLayout([1, 1], [8, 8], [4, 1], [1, 0])
+    row = gl.arange(0, ROWS, layout=gl.SliceLayout(1, tile))
+    slot_in_row = gl.arange(0, TOP_K, layout=gl.SliceLayout(0, tile))
+    row_route = row[:, None] * TOP_K + slot_in_row[None, :]
+    row_ids = (
+        gl.load(ids_ptr + row_route, mask=row_route < routes, other=-1) - expert_start
+    )
     seen = 0
     for e in gl.static_range(LOCAL_EXPERTS):
         hit = ((mask >> e) & 1) == 1
+        route_of_row = gl.max(gl.where(row_ids == e, row_route, -1), 1)
+        gl.store(
+            slots_ptr + 1 + LOCAL_EXPERTS + seen * ROWS + row, route_of_row, mask=hit
+        )
         gl.store(slots_ptr + 1 + seen, e, mask=hit)
         seen = seen + hit.to(gl.int32)
     gl.store(slots_ptr, seen)
@@ -174,8 +193,9 @@ def ergo_experts_up_gfx950(
         s = s_ptr + expert.to(gl.int64) * (EXPERT_INTER * (HIDDEN // MX_BLOCK))
         layouts: gl.constexpr = _gemv_layouts(BLOCK_N, BLOCK_KB, GEMV_WARPS)
         out_col = col0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, layouts[1]))
-        for route in range(routes):
-            if gl.load(ids_ptr + route) - expert_start == expert:
+        for row in range(routes // TOP_K):
+            route = gl.load(slots_ptr + 1 + LOCAL_EXPERTS + slot * ROWS + row)
+            if route >= 0:
                 acc = _route_gemv(
                     x_ptr,
                     w,
@@ -216,8 +236,9 @@ def ergo_experts_down_gfx950(
         s = s_ptr + expert.to(gl.int64) * (HIDDEN * (EXPERT_INTER // MX_BLOCK))
         layouts: gl.constexpr = _gemv_layouts(BLOCK_N, BLOCK_KB, GEMV_WARPS)
         out_col = col0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, layouts[1]))
-        for route in range(routes):
-            if gl.load(ids_ptr + route) - expert_start == expert:
+        for row in range(routes // TOP_K):
+            route = gl.load(slots_ptr + 1 + LOCAL_EXPERTS + slot * ROWS + row)
+            if route >= 0:
                 acc = _route_gemv(
                     act_ptr,
                     w,
@@ -320,7 +341,7 @@ def ergo_experts_stage(
     act = torch.empty((routes, inter), dtype=torch.bfloat16, device=x.device)
     y = torch.empty((routes, hidden), dtype=torch.bfloat16, device=x.device)
     partial = torch.empty((rows, hidden), dtype=torch.float32, device=x.device)
-    table = torch.empty(local + 1, dtype=torch.int32, device=x.device)
+    table = torch.empty(TABLE, dtype=torch.int32, device=x.device)
     ergo_experts_slots_gfx950[(1,)](ids, table, routes, expert_start, num_warps=4)
     # One slot per selected local expert at most: min(LOCAL_EXPERTS, routes).
     slots = min(local, routes)
