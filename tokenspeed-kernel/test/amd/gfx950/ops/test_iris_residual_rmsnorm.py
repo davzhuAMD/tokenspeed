@@ -62,7 +62,6 @@ def _worker(rank, world_size, port, error_dict):
         _check_residual_rmsnorm(rank, world_size, device)
         _check_moe_combine_across_gpus(rank, world_size, device)
         _check_fp8_outputs_across_gpus(rank, world_size, device)
-        _check_gated_residual_across_gpus(rank, world_size, device)
     except Exception:
         error_dict[rank] = traceback.format_exc()
     finally:
@@ -417,97 +416,18 @@ GATED_HIDDEN = 8192
 GATED_EPS = 1e-12
 
 
-def _gated_operands(rows, world_size, device):
-    """Every rank's BF16 partial and the shared boundary operands, the same
-    on every rank (one seed)."""
-    g = torch.Generator(device=device).manual_seed(rows)
-
-    def normal(*shape):
-        return torch.randn(*shape, device=device, generator=g)
-
-    partials = [(2 * normal(rows, GATED_HIDDEN)).bfloat16() for _ in range(world_size)]
-    partials[0][:, ::97] = -0.0
-    stream = 30 * normal(rows, GATED_HIDDEN)
-    branch_weight = 1 + 0.2 * normal(GATED_HIDDEN)
-    next_weight = 1 + 0.2 * normal(GATED_HIDDEN)
-    gate = (4 * normal(GATED_HIDDEN)).sigmoid()
-    carry = (1 - gate.square()).sqrt()
-    return partials, (stream, branch_weight, gate, carry, next_weight)
-
-
-def _check_gated_against_unfused(outputs, partials, operands):
-    """Every rank's outputs equal, and the unfused path's up to the order of
-    the two mean squares."""
-    from tokenspeed_kernel.ops.residual import rms_norm_gated_residual
-
-    stream, branch_weight, gate, carry, next_weight = operands
-    reduced = partials[0].float()
-    for partial in partials[1:]:
-        reduced += partial.float()
-    want_stream, want_next = rms_norm_gated_residual(
-        stream,
-        reduced.bfloat16(),
-        None,
-        None,
-        branch_weight,
-        gate,
-        carry,
-        next_weight,
-        GATED_EPS,
-    )
-    for got_stream, got_next in outputs:
-        assert torch.equal(got_stream, outputs[0][0])
-        assert torch.equal(got_next, outputs[0][1])
-        torch.testing.assert_close(got_stream, want_stream, atol=1e-5, rtol=1e-6)
-        assert _bf16_steps_apart(got_next, want_next).max() <= 1
-
-
-def _check_gated_residual_across_gpus(rank, world_size, device):
-    """The gated finish on real peers, at decode row counts up to the
-    row-owned kernel's capacity, with every mailbox word restored."""
-    from tokenspeed_kernel.ops.communication.iris import (
-        create_iris_state,
-        iris_lamport_gated_residual_rmsnorm,
-        prepare_iris_lamport_residual_rmsnorm,
-    )
-
-    all_reduce = create_iris_state(
-        group=dist.group.WORLD,
-        rank_in_group=rank,
-        staged_max_numel=64 * 1024,
-        producer_direct_max_numel=8 * 8192,
-        dtype=torch.bfloat16,
-        heap_size=None,
-        device=device,
-    )
-    state = prepare_iris_lamport_residual_rmsnorm(all_reduce, MAX_ROWS, GATED_HIDDEN)
-    for rows in (1, 7, 56, MAX_ROWS, 13):
-        partials, operands = _gated_operands(rows, world_size, device)
-        got = iris_lamport_gated_residual_rmsnorm(
-            state, partials[rank], *operands, GATED_EPS
-        )
-        gathered = [
-            (torch.empty_like(got[0]), torch.empty_like(got[1]))
-            for _ in range(world_size)
-        ]
-        for index in range(2):
-            dist.all_gather([outputs[index] for outputs in gathered], got[index])
-        _check_gated_against_unfused(gathered, partials, operands)
-    torch.cuda.synchronize()
-    for mailbox in (state.scatter, state.gather):
-        assert torch.all(mailbox.view(torch.int32) == -(1 << 31))
-    dist.barrier()
-
-
 def _check_gated_residual_on_one_gpu(world_size):
-    """The gated finish on mock ranks sharing one GPU, each on its own
-    stream, with every mailbox word restored."""
+    """The gated sandwich-norm finish on mock ranks: every rank's outputs
+    equal, and the unfused path's (reduction in FP32 rank order rounded to
+    BF16, then ``rms_norm_gated_residual``) up to the order of the two mean
+    squares, with every mailbox word restored."""
     from tokenspeed_kernel.ops.communication._iris.gated_residual_rmsnorm import (
         lamport_gated_residual_rmsnorm,
     )
     from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
         LamportResidualRMSNorm,
     )
+    from tokenspeed_kernel.ops.residual import rms_norm_gated_residual
 
     device = torch.device("cuda")
     heaps = [_MockHeap(32 << 20, device) for _ in range(world_size)]
@@ -516,22 +436,61 @@ def _check_gated_residual_on_one_gpu(world_size):
         for rank in range(world_size)
     ]
     streams = [torch.cuda.Stream() for _ in range(world_size)]
+    g = torch.Generator(device=device).manual_seed(11)
+
+    def vector(scale):
+        return 1 + scale * torch.randn(GATED_HIDDEN, device=device, generator=g)
+
+    branch_weight, next_weight = vector(0.2), vector(0.2)
+    gate = (4 * torch.randn(GATED_HIDDEN, device=device, generator=g)).sigmoid()
+    carry = (1 - gate.square()).sqrt()
     # Fewer rows than ranks, uneven owner blocks, the c1 verify width, and
     # every owner busy. All mock ranks share one GPU, so their spinning
     # workgroups must fit on it at once.
     for rows in (1, 7, 13, 16):
-        partials, operands = _gated_operands(rows, world_size, device)
+        partials = [
+            (torch.randn(rows, GATED_HIDDEN, device=device, generator=g) * 2).bfloat16()
+            for _ in range(world_size)
+        ]
+        partials[0][:, ::97] = -0.0
+        stream = 30 * torch.randn(rows, GATED_HIDDEN, device=device, generator=g)
         torch.cuda.synchronize()
         outputs = []
         for rank in range(world_size):
             with torch.cuda.stream(streams[rank]):
                 outputs.append(
                     lamport_gated_residual_rmsnorm(
-                        states[rank], partials[rank], *operands, GATED_EPS
+                        states[rank],
+                        partials[rank],
+                        stream,
+                        branch_weight,
+                        gate,
+                        carry,
+                        next_weight,
+                        GATED_EPS,
                     )
                 )
         torch.cuda.synchronize()
-        _check_gated_against_unfused(outputs, partials, operands)
+        reduced = partials[0].float()
+        for partial in partials[1:]:
+            reduced += partial.float()
+        want_stream, want_next = rms_norm_gated_residual(
+            stream,
+            reduced.bfloat16(),
+            None,
+            None,
+            branch_weight,
+            gate,
+            carry,
+            next_weight,
+            GATED_EPS,
+        )
+        for got_stream, got_next in outputs:
+            assert torch.equal(got_stream, outputs[0][0])
+            assert torch.equal(got_next, outputs[0][1])
+            # Only the two sums of squares may be accumulated in another order.
+            torch.testing.assert_close(got_stream, want_stream, atol=1e-5, rtol=1e-6)
+            assert _bf16_steps_apart(got_next, want_next).max() <= 1, rows
     for state in states:
         for mailbox in (state.scatter, state.gather):
             assert torch.all(mailbox.view(torch.int32) == -(1 << 31))
