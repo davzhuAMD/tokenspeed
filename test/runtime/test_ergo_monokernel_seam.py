@@ -241,11 +241,3 @@ def test_a_model_the_kernels_cannot_pack_fails_startup() -> None:
         assert re.search(re.escape(reason) + r": layers 1, 2\b", message), message
     assert BOUNDARY_LAYER not in message
     assert all(layer.fused is None for layer in model.model.layers)
-
-
-def test_the_ffn_split_is_refused_until_the_kernels_have_it(monkeypatch) -> None:
-    """--decode-monokernel-ffn-split never silently runs the one-launch layer."""
-    monkeypatch.setitem(global_server_args_dict, "decode_monokernel_ffn_split", True)
-    model = _tiny_model()
-    with pytest.raises(ValueError, match="ffn-split"):
-        enable_decode_monokernels(model.model)

@@ -869,9 +869,6 @@ class ServerArgs:
     # larger steps keep the regular path. None: every row count the model's
     # kernels serve. Only models whose seam reads it accept it (Ergo).
     decode_monokernel_max_rows: int | None = None
-    # Run Ergo's per-layer monokernel as two launches with the regular routed
-    # expert ops between them (front + shared expert, experts, FFN boundary).
-    decode_monokernel_ffn_split: bool = False
     # A directory for each rank's decode monokernel stuck-poll record file
     # (None: the records stay in pinned memory).
     monokernel_stuck_record_dir: str | None = None
@@ -1503,19 +1500,15 @@ class ServerArgs:
             refusal = decode_monokernel_refusal(architectures)
             if refusal is not None:
                 raise ValueError(refusal)
-        if (
-            self.decode_monokernel_max_rows is not None
-            or self.decode_monokernel_ffn_split
-        ):
+        if self.decode_monokernel_max_rows is not None:
             if not self.decode_monokernel:
                 raise ValueError(
-                    "--decode-monokernel-max-rows and --decode-monokernel-ffn-split "
-                    "need --decode-monokernel"
+                    "--decode-monokernel-max-rows needs --decode-monokernel"
                 )
             if architectures is not None and "ErgoForCausalLM" not in architectures:
                 raise ValueError(
-                    "--decode-monokernel-max-rows and --decode-monokernel-ffn-split "
-                    f"apply to Ergo only; this checkpoint is {architectures}"
+                    "--decode-monokernel-max-rows applies to Ergo only; this "
+                    f"checkpoint is {architectures}"
                 )
             if (
                 self.decode_monokernel_max_rows is not None
@@ -5805,15 +5798,6 @@ class ServerArgs:
                 "that takes the monokernels (a DSpark-6 verify is 7 rows a "
                 "request); larger steps keep the regular path. Default: every "
                 "row count the kernels serve. Ergo only."
-            ),
-        )
-        parser.add_argument(
-            "--decode-monokernel-ffn-split",
-            action="store_true",
-            default=ServerArgs.decode_monokernel_ffn_split,
-            help=(
-                "With --decode-monokernel on Ergo: run each MoE layer as two "
-                "launches with the regular routed-expert ops between them."
             ),
         )
         parser.add_argument(

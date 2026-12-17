@@ -387,16 +387,6 @@ class ErgoMonokernelLayer(MonokernelLayer):
 def enable_decode_monokernels(model: torch.nn.Module) -> None:
     """Pack every launching layer of ``model`` (an ``ErgoModel``), or fail
     startup naming each layer that cannot launch, with its reasons."""
-    from tokenspeed.runtime.utils.env import global_server_args_dict
-
-    if global_server_args_dict["decode_monokernel_ffn_split"]:
-        # The two-launch layer (front + shared, regular experts, FFN boundary)
-        # is not in the layer kernel yet: refuse rather than run the one-launch
-        # layer under the switch.
-        raise ValueError(
-            "--decode-monokernel-ffn-split: Ergo's split layer launches are not "
-            "available in this build. Serve without it."
-        )
     unserved: dict[int, list[str]] = {}
     last = len(model.layers) - 1
     max_rows = row_gate()
