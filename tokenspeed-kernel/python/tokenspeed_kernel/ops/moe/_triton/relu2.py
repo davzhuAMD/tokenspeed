@@ -179,16 +179,32 @@ def _route_plan(
     if tl.program_id(1) == 0:
         experts = tl.arange(0, BLOCK_E)
         local = (experts < EXPERTS)[None, :]
-        counts = tl.zeros((BLOCK_E,), tl.int32)
-        earlier = tl.zeros((BLOCK_E,), tl.int32)
+        # Histogram bins [0, BLOCK_E) count every local route by expert and
+        # [BLOCK_E, 2 * BLOCK_E) those before this program's slice; nonlocal
+        # routes land in the last bin, which is dropped.
+        BINS: tl.constexpr = 4 * BLOCK_E
+        binned = tl.zeros((BINS,), tl.int32)
         for first in range(0, routes, COUNT_BLOCK):
             counted = first + tl.arange(0, COUNT_BLOCK)
             counted_expert = (
                 tl.load(Ids + counted, mask=counted < routes, other=-1) - expert_start
             )
-            hits = ((counted_expert[:, None] == experts[None, :]) & local).to(tl.int32)
-            counts += tl.sum(hits, 0)
-            earlier += tl.sum(hits * (counted < first_route).to(tl.int32)[:, None], 0)
+            counted_local = (counted_expert >= 0) & (counted_expert < EXPERTS)
+            binned += tl.histogram(
+                tl.where(counted_local, counted_expert, BINS - 1).to(tl.int32), BINS
+            )
+            binned += tl.histogram(
+                tl.where(
+                    counted_local & (counted < first_route),
+                    BLOCK_E + counted_expert,
+                    BINS - 1,
+                ).to(tl.int32),
+                BINS,
+            )
+        bin_rows = tl.reshape(binned, (4, BLOCK_E))
+        row = tl.arange(0, 4)[:, None]
+        counts = tl.sum(tl.where(row == 0, bin_rows, 0), 0)
+        earlier = tl.sum(tl.where(row == 1, bin_rows, 0), 0)
         starts = tl.cumsum(counts, 0) - counts
         if block == 0:
             tl.store(ExpertStarts + experts, starts, mask=experts < EXPERTS)
