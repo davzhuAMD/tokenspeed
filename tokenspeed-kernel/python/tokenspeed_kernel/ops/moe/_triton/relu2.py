@@ -129,6 +129,61 @@ def _route_projection(
         )
 
 
+@triton.jit
+def _route_plan(
+    Ids,
+    SortedRoutes,
+    ExpertStarts,
+    TileEnds,
+    routes,
+    expert_start,
+    EXPERTS: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """Group the local routes by expert for _route_projection.
+
+    Ids holds the flattened global expert ID of each of the routes. Program b
+    places routes [b * BLOCK_R, (b + 1) * BLOCK_R) into SortedRoutes, ordered by
+    local expert and then by route index. It counts every block to find the
+    expert boundaries, so the order needs no communication between programs.
+    Program zero also writes ExpertStarts (EXPERTS + 1 entries) and TileEnds,
+    each expert's exclusive end in the grid of BLOCK_M-row tiles.
+    """
+    block = tl.program_id(0)
+    experts = tl.arange(0, BLOCK_E)
+    offsets = tl.arange(0, BLOCK_R)
+    counts = tl.zeros((BLOCK_E,), tl.int32)
+    earlier = tl.zeros((BLOCK_E,), tl.int32)
+    for first in range(0, routes, BLOCK_R):
+        route = first + offsets
+        expert = tl.load(Ids + route, mask=route < routes, other=-1) - expert_start
+        hits = (expert[:, None] == experts[None, :]) & (experts < EXPERTS)[None, :]
+        block_counts = tl.sum(hits.to(tl.int32), 0)
+        counts += block_counts
+        earlier += tl.where(first < block * BLOCK_R, block_counts, 0)
+    starts = tl.cumsum(counts, 0) - counts
+    if block == 0:
+        tl.store(ExpertStarts + experts, starts, mask=experts < EXPERTS)
+        tl.store(ExpertStarts + EXPERTS, tl.sum(counts, 0))
+        tiles = (counts + BLOCK_M - 1) // BLOCK_M
+        tl.store(TileEnds + experts, tl.cumsum(tiles, 0), mask=experts < EXPERTS)
+    route = block * BLOCK_R + offsets
+    expert = tl.load(Ids + route, mask=route < routes, other=-1) - expert_start
+    hits = ((expert[:, None] == experts[None, :]) & (experts < EXPERTS)[None, :]).to(
+        tl.int32
+    )
+    # A route's slot is its expert's start, the expert's routes in earlier
+    # blocks, and those before it in this block.
+    rank = tl.cumsum(hits, 0) - hits + (starts + earlier)[None, :]
+    tl.store(
+        SortedRoutes + tl.sum(rank * hits, 1),
+        route,
+        mask=tl.sum(hits, 1) > 0,
+    )
+
+
 @register_kernel(
     "moe",
     "relu2_routes",
@@ -175,13 +230,23 @@ def triton_relu2_moe_routes(
     if routes == 0:
         return outputs
     block_rows = 16
-    ids, sorted_routes = topk_ids.flatten().sort()
-    experts = torch.arange(
-        expert_start, expert_start + local_experts + 1, device=x.device, dtype=ids.dtype
+    block_experts = triton.next_power_of_2(local_experts)
+    sorted_routes = torch.empty(routes, dtype=torch.int32, device=x.device)
+    starts = torch.empty(local_experts + 1, dtype=torch.int32, device=x.device)
+    tile_ends = torch.empty(local_experts, dtype=torch.int32, device=x.device)
+    plan_block = 256
+    _route_plan[(triton.cdiv(routes, plan_block),)](
+        topk_ids.reshape(-1).contiguous(),
+        sorted_routes,
+        starts,
+        tile_ends,
+        routes,
+        expert_start,
+        EXPERTS=local_experts,
+        BLOCK_E=block_experts,
+        BLOCK_M=block_rows,
+        BLOCK_R=plan_block,
     )
-    starts = torch.searchsorted(ids, experts)
-    counts = starts.diff()
-    tile_ends = ((counts + block_rows - 1) // block_rows).cumsum(0)
     # Each nonempty expert has at most one partial tile. A static upper bound
     # keeps the launch graph-capturable even when routes change every step.
     tile_bound = min(routes, routes // block_rows + local_experts)
@@ -207,7 +272,7 @@ def triton_relu2_moe_routes(
             ROUTES_PER_INPUT=routes_per_input,
             APPLY_RELU2=relu2,
             MXFP4=mxfp4,
-            BLOCK_E=triton.next_power_of_2(local_experts),
+            BLOCK_E=block_experts,
             BLOCK_M=block_rows,
             BLOCK_N=64,
             BLOCK_K=block_k,
