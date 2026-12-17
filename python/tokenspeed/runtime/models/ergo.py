@@ -142,7 +142,7 @@ class ErgoResidualGate(nn.Module):
 
         Args:
             residual: FP32 residual rows entering the gate.
-            branch: BF16 branch output.
+            branch: Branch output, BF16 or FP32 rounded to BF16 first.
             shared: BF16 shared-expert rows that ``shared_norm`` normalizes
                 and the branch adds in BF16, or None.
             shared_norm: Norm of ``shared``; None exactly when it is None.

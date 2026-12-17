@@ -78,7 +78,8 @@ can change greedy tokens. Exact-numerics execution retains the standard mixer.
 ## Output-gain RMSNorm boundary
 
 `rms_norm_gated_residual` fuses an Ergo-style layer boundary into one row
-program: an optional shared-expert RMSNorm added to the branch in BF16, the
+program: an FP32 branch (such as an FP32 all-reduced routed sum) rounded to
+BF16, an optional shared-expert RMSNorm added to the branch in BF16, the
 branch RMSNorm, the per-channel gate on the FP32 stream with precomputed
 coefficients, and the next input's RMSNorm rounded to BF16. Gains multiply
 after the normalization, in FP32, as `F.rms_norm` applies them. Each mean

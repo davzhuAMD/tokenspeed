@@ -91,7 +91,12 @@ def _rms_norm_gated_residual_kernel(
         + tl.arange(0, 4)[None, None, :]
     )
     mask = offsets < width
-    branch = tl.load(branch_ptr + row + offsets, mask=mask, other=0.0).to(tl.float32)
+    # An FP32 branch rounds to BF16 first; a BF16 branch passes through.
+    branch = (
+        tl.load(branch_ptr + row + offsets, mask=mask, other=0.0)
+        .to(tl.bfloat16)
+        .to(tl.float32)
+    )
     if HAS_SHARED:
         shared = tl.load(shared_ptr + row + offsets, mask=mask, other=0.0).to(
             tl.float32
@@ -123,12 +128,11 @@ def _rms_norm_gated_residual_kernel(
     name="triton_rms_norm_gated_residual",
     solution="triton",
     signatures=frozenset(
-        {
-            format_signature(
-                stream=dense_tensor_format(torch.float32),
-                branch=dense_tensor_format(torch.bfloat16),
-            )
-        }
+        format_signature(
+            stream=dense_tensor_format(torch.float32),
+            branch=dense_tensor_format(branch_dtype),
+        )
+        for branch_dtype in (torch.bfloat16, torch.float32)
     ),
     priority=Priority.PORTABLE,
 )
@@ -147,8 +151,11 @@ def triton_rms_norm_gated_residual(
     if stream.ndim != 2 or stream.dtype != torch.float32:
         raise ValueError("the residual stream must be FP32 [rows, width]")
     rows, width = stream.shape
-    if branch.shape != stream.shape or branch.dtype != torch.bfloat16:
-        raise ValueError("the branch must be BF16 with the stream's shape")
+    if branch.shape != stream.shape or branch.dtype not in (
+        torch.bfloat16,
+        torch.float32,
+    ):
+        raise ValueError("the branch must be BF16 or FP32 with the stream's shape")
     if (shared is None) != (shared_weight is None):
         raise ValueError("shared rows and their norm weight come together")
     if shared is not None and (

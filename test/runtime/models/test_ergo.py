@@ -558,7 +558,8 @@ def test_residual_gate_coefficients_follow_live_updates():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("with_shared", [False, True])
-def test_residual_gate_matches_unfused_boundary(with_shared):
+@pytest.mark.parametrize("branch_dtype", [torch.bfloat16, torch.float32])
+def test_residual_gate_matches_unfused_boundary(with_shared, branch_dtype):
     from tokenspeed.runtime.models.ergo import ErgoResidualGate, ErgoRMSNorm
 
     hidden, eps, rows = 8192, 1e-12, 7
@@ -577,7 +578,8 @@ def test_residual_gate_matches_unfused_boundary(with_shared):
     gate.scale.data.copy_(4 * rand(hidden))
     gate.refresh_coefficients()
     residual = 30 * rand(rows, hidden)
-    branch = (3 * rand(rows, hidden)).bfloat16()
+    # An FP32 branch stands for the FP32 all-reduced routed sum.
+    branch = (3 * rand(rows, hidden)).to(branch_dtype)
     shared = (0.5 * rand(rows, hidden)).bfloat16() if with_shared else None
 
     def rms(norm, x):
@@ -585,7 +587,9 @@ def test_residual_gate_matches_unfused_boundary(with_shared):
 
     # The unfused layer: shared norm and BF16 add in ErgoMoE, branch norm,
     # gate, then the next layer's input norm.
-    total = branch + rms(shared_norm, shared).bfloat16() if with_shared else branch
+    total = branch.bfloat16()
+    if with_shared:
+        total = total + rms(shared_norm, shared).bfloat16()
     coefficient, carry = _gate_coefficients(gate.scale)
     want_residual = coefficient * rms(branch_norm, total) + carry * residual
     want_next = rms(next_norm, want_residual).bfloat16()

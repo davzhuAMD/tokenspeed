@@ -39,6 +39,7 @@ def _unfused(
 ):
     """The PyTorch composition the fused boundary replaces, op for op."""
     width = (stream.size(1),)
+    branch = branch.to(torch.bfloat16)
     if shared is not None:
         branch = branch + F.rms_norm(shared.float(), width, shared_weight, EPS).to(
             torch.bfloat16
@@ -48,7 +49,7 @@ def _unfused(
     return stream, F.rms_norm(stream, width, next_weight, EPS).to(torch.bfloat16)
 
 
-def _operands(rows, width, with_shared, seed):
+def _operands(rows, width, with_shared, seed, branch_dtype=torch.bfloat16):
     generator = torch.Generator(device="cuda").manual_seed(seed)
 
     def normal(*shape, scale=1.0):
@@ -56,7 +57,7 @@ def _operands(rows, width, with_shared, seed):
 
     # Rows of very different magnitudes, as residual streams grow with depth.
     stream = normal(rows, width) * normal(rows, 1).abs().mul(40).add(0.1)
-    branch = normal(rows, width, scale=3.0).to(torch.bfloat16)
+    branch = normal(rows, width, scale=3.0).to(branch_dtype)
     shared = normal(rows, width, scale=0.5).to(torch.bfloat16) if with_shared else None
     gains = [1 + normal(width, scale=0.2) for _ in range(3)]
     shared_weight = 1 + normal(width, scale=0.2) if with_shared else None
@@ -69,8 +70,11 @@ def _operands(rows, width, with_shared, seed):
 @pytest.mark.parametrize("width", [8192, 3072, 1000])
 @pytest.mark.parametrize("rows", [0, 1, 7, 56, 129])
 @pytest.mark.parametrize("with_shared", [False, True])
-def test_matches_unfused_pytorch_boundary(rows, width, with_shared):
-    operands = _operands(rows, width, with_shared, seed=rows * 7 + width)
+@pytest.mark.parametrize("branch_dtype", [torch.bfloat16, torch.float32])
+def test_matches_unfused_pytorch_boundary(rows, width, with_shared, branch_dtype):
+    operands = _operands(
+        rows, width, with_shared, seed=rows * 7 + width, branch_dtype=branch_dtype
+    )
     got_stream, got_next = rms_norm_gated_residual(*operands, EPS)
     want_stream, want_next = _unfused(*operands)
     assert got_stream.dtype == torch.float32 and got_next.dtype == torch.bfloat16
