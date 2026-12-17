@@ -610,6 +610,26 @@ def test_residual_gate_matches_unfused_boundary(with_shared):
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_mlp_squared_relu_matches_unfused_activation():
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+    from tokenspeed.runtime.models.ergo import ErgoMLP
+
+    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+        mlp = ErgoMLP(256, 192, Mapping(rank=0, world_size=1), "mlp")
+    rng = torch.Generator(device="cuda").manual_seed(3)
+    for linear in (mlp.up, mlp.down):
+        linear.weight.data.copy_(
+            torch.randn(linear.weight.shape, generator=rng, device="cuda") / 16
+        )
+    x = torch.randn(7, 256, generator=rng, device="cuda").bfloat16()
+    with torch.inference_mode():
+        want = mlp.down(mlp.up(x)[0].relu().square())[0]
+        got = mlp(x)
+    torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
 def test_interleaved_rope_at_end_of_million_token_context():
     from tokenspeed.runtime.models.ergo import ErgoRotaryEmbedding
 

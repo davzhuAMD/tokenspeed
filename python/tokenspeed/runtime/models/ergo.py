@@ -24,6 +24,7 @@ from collections.abc import Iterable
 
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel.ops.activation import relu2
 from tokenspeed_kernel.ops.attention.prologue import HeadNorm
 from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.residual import rms_norm_gated_residual
@@ -280,7 +281,9 @@ class ErgoMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         projected, _ = self.up(x)
-        return self.down(projected.relu().square())[0]
+        # One launch squares the positive part in FP32 and rounds it to BF16
+        # once, as relu().square() does.
+        return self.down(relu2(projected, projected, fp8_scale=None))[0]
 
 
 class ErgoMoE(nn.Module):
