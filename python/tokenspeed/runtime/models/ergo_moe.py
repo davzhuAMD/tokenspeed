@@ -26,7 +26,11 @@ from functools import partial
 
 import torch
 from tokenspeed_kernel.ops.gemm import mm
-from tokenspeed_kernel.ops.moe import expert_norm_combine, relu2_moe_routes
+from tokenspeed_kernel.ops.moe import (
+    expert_norm_combine,
+    relu2_moe_routes,
+    sigmoid_bias_topk_fp32,
+)
 from torch import nn
 
 from tokenspeed.runtime.configs.ergo_config import ErgoConfig
@@ -201,14 +205,10 @@ class ErgoRoutedExperts(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         logits = mm(x, self.gate_kernel, out_dtype=torch.float32)
-        scores = logits.sigmoid()
-        ids = (scores + self.router_bias).topk(self.top_k, sorted=False).indices
-        weights = scores.gather(1, ids)
-        weights = (
-            weights
-            / (weights.sum(1, keepdim=True) + 1e-20)
-            * self.routed_scaling_factor
-        ).to(x.dtype)
+        # Sigmoid, biased top-k, gather and renormalization in one launch.
+        weights, ids = sigmoid_bias_topk_fp32(
+            logits, self.router_bias, self.top_k, self.routed_scaling_factor, x.dtype
+        )
         routes = relu2_moe_routes(
             x,
             ids,

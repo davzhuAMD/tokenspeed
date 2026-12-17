@@ -48,6 +48,7 @@ __all__ = [
     "bf16_moe_routes",
     "relu2_moe_routes",
     "expert_norm_combine",
+    "sigmoid_bias_topk_fp32",
     "bf16_moe_routes_warmup",
     "gather_moe_routes",
     "moe_finalize_add_shared",
@@ -2318,6 +2319,49 @@ def expert_norm_combine(
     return kernel(routes, ids, weights, scale, expert_start, eps)
 
 
+def sigmoid_bias_topk_fp32(
+    router_logits: torch.Tensor,
+    correction_bias: torch.Tensor,
+    topk: int,
+    routed_scaling_factor: float,
+    weights_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select sigmoid-scored experts from FP32 logits in one launch.
+
+    Equals, bit for bit on ROCm, the torch composition::
+
+        scores = router_logits.sigmoid()
+        ids = (scores + correction_bias).topk(topk).indices
+        weights = scores.gather(1, ids)
+        weights = (weights / (weights.sum(1, keepdim=True) + 1e-20)
+                   * routed_scaling_factor).to(weights_dtype)
+
+    with the slots in descending biased score (ties to the lower id), the
+    order ``topk`` returns, and the slot weights summed as an adjacent
+    pairwise tree, the order of torch's ROCm row sum for eight slots.
+
+    Args:
+        router_logits: FP32 ``[tokens, experts]`` logits with contiguous rows.
+        correction_bias: FP32 ``[experts]`` bias added to the scores only
+            for selection.
+        topk: Experts per token, a power of two up to 16.
+        routed_scaling_factor: Multiplier of the normalized weights.
+        weights_dtype: Dtype the weights round to.
+
+    Returns:
+        ``(weights, ids)``: ``[tokens, topk]`` weights in ``weights_dtype``
+        and int64 expert ids.
+    """
+    kernel = select_kernel(
+        "moe",
+        "sigmoid_bias_topk_fp32",
+        dense_format_signature(("router_logits",), (router_logits.dtype,)),
+    )
+    return kernel(
+        router_logits, correction_bias, topk, routed_scaling_factor, weights_dtype
+    )
+
+
 def bf16_moe_routes(
     x: torch.Tensor,
     w13: torch.Tensor,
@@ -3295,6 +3339,7 @@ import tokenspeed_kernel.ops.moe.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.marlin  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.native  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.triton  # noqa: E402,F401
+import tokenspeed_kernel.ops.moe._triton.sigmoid_bias_topk_fp32  # noqa: E402,F401
 from tokenspeed_kernel.ops.moe.native import (
     torch_softmax_topk,
     torch_softmax_bias_topk,

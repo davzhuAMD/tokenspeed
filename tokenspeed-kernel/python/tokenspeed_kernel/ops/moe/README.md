@@ -16,6 +16,13 @@ weighted FP32 sum. With TP, the runtime first reduces the FP32 partial
 projections across the TP/EP group. With pure EP, it reduces the per-token
 weighted sum.
 
+`sigmoid_bias_topk_fp32` is Ergo's router after its FP32 logits GEMM in one
+launch: torch's FP32 sigmoid, biased top-k in descending order with ties to
+the lower id, the gathered scores summed as an adjacent pairwise tree (torch's
+ROCm order for eight slots), division by the sum plus 1e-20, the scaling
+factor, and one rounding to the weight dtype. On ROCm it equals the torch
+composition bit for bit.
+
 ## Original block-scaled expert rows
 
 `block_scaled_moe_routes` consumes original NVFP4 or MXFP8 weights and returns
