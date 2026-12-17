@@ -33,7 +33,10 @@ Each figure is the median replay per launch, max over the ranks. The GPUs
 must be otherwise idle.
 
 Run from ``tokenspeed-kernel/`` on 8 GPUs:
-``python3 benchmarks/amd/gfx950/ergo/monokernel/experts_ranks_bench.py [rows ...]``.
+``python3 benchmarks/amd/gfx950/ergo/monokernel/experts_ranks_bench.py [rows ...]
+[--routing DIR]``. With ``--routing``, each launch replays a recorded
+production step (``DIR/ergo_topk_c{rows // 7}.pt``) instead of uniform
+routing.
 """
 
 from __future__ import annotations
@@ -136,6 +139,20 @@ def _rows(seed: int, rows: int):
     return x, ids, weights
 
 
+def _recorded(path: str, rows: int, launch: int):
+    """Launch ``launch``'s FFN input and recorded production top-8: a step
+    and MoE layer of ``path`` (R's ``bench/routing`` capture, every rank
+    routes alike), spread over the capture; random BF16 input rows."""
+    steps = [s for s in torch.load(path)["steps"] if s["rows"] == rows]
+    step = steps[(launch * 37) % len(steps)]
+    layer = (launch * 7) % step["ids"].shape[0]
+    g = torch.Generator().manual_seed(4000 + launch)
+    x = (torch.randn(rows, HIDDEN, generator=g) * 0.5).bfloat16()
+    ids = step["ids"][layer].long()
+    weights = step["weights"][layer].float().bfloat16()
+    return x, ids, weights
+
+
 def _stage(me: int, rows: int, weights, inputs, ctx, group) -> float:
     device = torch.device(f"cuda:{me}")
     plan = _plan(rows)
@@ -226,7 +243,7 @@ def _regular(me: int, rows: int, weights, inputs) -> float:
     return _timed(fills, launches)
 
 
-def _worker(me: int, port: int, all_rows, results) -> None:
+def _worker(me: int, port: int, all_rows, routing, results) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -242,7 +259,11 @@ def _worker(me: int, port: int, all_rows, results) -> None:
         weights = _rank_weights(me, device)
         times = []
         for rows in all_rows:
-            inputs = [_rows(100 * rows + k, rows) for k in range(LAUNCHES)]
+            if routing:
+                path = os.path.join(routing, f"ergo_topk_c{rows // 7}.pt")
+                inputs = [_recorded(path, rows, k) for k in range(LAUNCHES)]
+            else:
+                inputs = [_rows(100 * rows + k, rows) for k in range(LAUNCHES)]
             times.append(_stage(me, rows, weights, inputs, ctx, group))
             times.append(_regular(me, rows, weights, inputs))
         gathered = [torch.empty(len(times), dtype=torch.float64) for _ in range(WORLD)]
@@ -261,17 +282,26 @@ def _port() -> int:
 
 def main() -> None:
     assert torch.cuda.device_count() >= WORLD, f"requires {WORLD} GPUs"
-    all_rows = [int(a) for a in sys.argv[1:]] or [7, 14]
+    args = sys.argv[1:]
+    routing = ""
+    if "--routing" in args:
+        # A directory of R's captures: ergo_topk_c1.pt (7 rows), _c2.pt (14).
+        routing = args[args.index("--routing") + 1]
+        args = args[: args.index("--routing")] + args[args.index("--routing") + 2 :]
+    all_rows = [int(a) for a in args] or [7, 14]
     with mp.Manager() as manager:
         results = manager.dict()
-        mp.spawn(_worker, args=(_port(), all_rows, results), nprocs=WORLD, join=True)
+        mp.spawn(
+            _worker, args=(_port(), all_rows, routing, results), nprocs=WORLD, join=True
+        )
         times = results["times"]
     for i, rows in enumerate(all_rows):
         stage, regular = times[2 * i], times[2 * i + 1]
         print(
             f"BENCH8 experts rows={rows}: stages {max(stage):.2f} us | regular "
             f"relu2_moe_routes + expert_norm_combine {max(regular):.2f} us "
-            "(8 ranks, max over ranks, cold-ish weights)",
+            f"(8 ranks, max over ranks, cold-ish weights, "
+            f"{'recorded' if routing else 'uniform'} routing)",
             flush=True,
         )
         print(
