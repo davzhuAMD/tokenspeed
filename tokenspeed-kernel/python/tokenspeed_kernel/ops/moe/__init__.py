@@ -2274,6 +2274,7 @@ def expert_norm_combine(
     scale: torch.Tensor,
     expert_start: int,
     eps: float,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return the FP32 weighted sum of RMS-normalized expert rows.
 
@@ -2287,9 +2288,11 @@ def expert_norm_combine(
         scale: Per-expert FP32 RMSNorm weights [local_experts, hidden].
         expert_start: First global expert owned by this rank.
         eps: Additive variance epsilon for RMS normalization.
+        out: Contiguous FP32 [tokens, hidden] destination, such as memory a
+            later all-reduce reads in place, or None to allocate one.
 
     Returns:
-        FP32 [tokens, hidden] sum for the local experts.
+        FP32 [tokens, hidden] sum for the local experts, in ``out`` when given.
     """
     if (
         ids.ndim != 2
@@ -2313,10 +2316,19 @@ def expert_norm_combine(
         raise ValueError(
             "Routed normalization requires contiguous tensors on the same device"
         )
+    if out is not None and (
+        out.shape != (ids.size(0), scale.size(1))
+        or out.dtype != torch.float32
+        or out.device != routes.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            "Routed normalization writes a contiguous FP32 [tokens, hidden] output"
+        )
     kernel = select_kernel(
         "moe", "expert_norm_combine", dense_format_signature(("x",), (routes.dtype,))
     )
-    return kernel(routes, ids, weights, scale, expert_start, eps)
+    return kernel(routes, ids, weights, scale, expert_start, eps, out)
 
 
 def sigmoid_bias_topk_fp32(

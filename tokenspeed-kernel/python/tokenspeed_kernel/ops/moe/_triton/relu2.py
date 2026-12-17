@@ -411,6 +411,7 @@ def triton_expert_norm_combine(
     scale: torch.Tensor,
     expert_start: int,
     eps: float,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Normalize complete expert outputs and sum their weighted contributions.
 
@@ -423,13 +424,18 @@ def triton_expert_norm_combine(
             expert_start; IDs outside this table contribute zero.
         expert_start: First global expert ID represented in scale.
         eps: Term added to each route's mean square before normalization.
+        out: Contiguous FP32 [tokens, hidden] destination, such as memory a
+            later all-reduce reads in place, or None to allocate one.
 
     Returns:
-        FP32 [tokens, hidden] weighted sum over the experts represented on this rank.
+        FP32 [tokens, hidden] weighted sum over the experts represented on this
+        rank, in ``out`` when given.
     """
     hidden = scale.size(1)
-    outputs = torch.empty(
-        (ids.size(0), hidden), dtype=torch.float32, device=routes.device
+    outputs = (
+        torch.empty((ids.size(0), hidden), dtype=torch.float32, device=routes.device)
+        if out is None
+        else out
     )
     if ids.size(0):
         _expert_norm_combine[(ids.size(0),)](
