@@ -141,6 +141,7 @@ def _route_plan(
     Out,
     routes,
     expert_start,
+    routes_per_program,
     H: tl.constexpr,
     EXPERTS: tl.constexpr,
     BLOCK_E: tl.constexpr,
@@ -151,27 +152,30 @@ def _route_plan(
 ):
     """Group the local routes by expert and zero the other routes' output rows.
 
-    Ids holds the flattened global expert ID of each of the routes. Program
-    (b, c) zeroes columns [c * BLOCK_H, (c + 1) * BLOCK_H) of the H-wide Out
-    rows of the nonlocal routes among [b * BLOCK_R, (b + 1) * BLOCK_R).
-    Program (b, 0) also places the block's local routes into SortedRoutes,
-    ordered by local expert and then by route index. It counts all routes,
-    COUNT_BLOCK at a time, to find the expert boundaries, so the order needs no
-    communication between programs. Program (0, 0) also writes ExpertStarts
-    (EXPERTS + 1 entries) and TileEnds, each expert's exclusive end in the grid
-    of BLOCK_M-row tiles.
+    Ids holds the flattened global expert ID of each of the routes. Program b
+    owns routes [b * routes_per_program, (b + 1) * routes_per_program).
+    Program (b, c) zeroes columns [c * BLOCK_H, (c + 1) * BLOCK_H) of the H-wide
+    Out rows of its nonlocal routes. Program (b, 0) also places its local routes
+    into SortedRoutes, ordered by local expert and then by route index. It
+    counts all routes, COUNT_BLOCK at a time, to find the expert boundaries, so
+    the order needs no communication between programs; the launch caps the
+    program count, which keeps the total work linear in the route count.
+    Program (0, 0) also writes ExpertStarts (EXPERTS + 1 entries) and TileEnds,
+    each expert's exclusive end in the grid of BLOCK_M-row tiles.
     """
     block = tl.program_id(0)
-    first_route = block * BLOCK_R
-    route = first_route + tl.arange(0, BLOCK_R)
-    expert = tl.load(Ids + route, mask=route < routes, other=-1) - expert_start
-    nonlocal_route = (route < routes) & ((expert < 0) | (expert >= EXPERTS))
+    first_route = block * routes_per_program
+    end_route = tl.minimum(first_route + routes_per_program, routes)
     col = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-    tl.store(
-        Out + route[:, None].to(tl.int64) * H + col[None, :],
-        tl.zeros((BLOCK_R, BLOCK_H), Out.dtype.element_ty),
-        mask=nonlocal_route[:, None] & (col < H)[None, :],
-    )
+    for first in range(first_route, end_route, BLOCK_R):
+        route = first + tl.arange(0, BLOCK_R)
+        expert = tl.load(Ids + route, mask=route < end_route, other=-1) - expert_start
+        nonlocal_route = (route < end_route) & ((expert < 0) | (expert >= EXPERTS))
+        tl.store(
+            Out + route[:, None].to(tl.int64) * H + col[None, :],
+            tl.zeros((BLOCK_R, BLOCK_H), Out.dtype.element_ty),
+            mask=nonlocal_route[:, None] & (col < H)[None, :],
+        )
     if tl.program_id(1) == 0:
         experts = tl.arange(0, BLOCK_E)
         local = (experts < EXPERTS)[None, :]
@@ -191,15 +195,22 @@ def _route_plan(
             tl.store(ExpertStarts + EXPERTS, tl.sum(counts, 0))
             tiles = (counts + BLOCK_M - 1) // BLOCK_M
             tl.store(TileEnds + experts, tl.cumsum(tiles, 0), mask=experts < EXPERTS)
-        hits = ((expert[:, None] == experts[None, :]) & local).to(tl.int32)
-        # A route's slot is its expert's start, the expert's routes in earlier
-        # blocks, and those before it in this block.
-        rank = tl.cumsum(hits, 0) - hits + (starts + earlier)[None, :]
-        tl.store(
-            SortedRoutes + tl.sum(rank * hits, 1),
-            route,
-            mask=tl.sum(hits, 1) > 0,
-        )
+        # A route's slot is its expert's start, the expert's routes before this
+        # BLOCK_R-route step, and those before it within the step.
+        offsets = starts + earlier
+        for first in range(first_route, end_route, BLOCK_R):
+            route = first + tl.arange(0, BLOCK_R)
+            expert = (
+                tl.load(Ids + route, mask=route < end_route, other=-1) - expert_start
+            )
+            hits = ((expert[:, None] == experts[None, :]) & local).to(tl.int32)
+            rank = tl.cumsum(hits, 0) - hits + offsets[None, :]
+            tl.store(
+                SortedRoutes + tl.sum(rank * hits, 1),
+                route,
+                mask=tl.sum(hits, 1) > 0,
+            )
+            offsets += tl.sum(hits, 0)
 
 
 def _plan_routes(
@@ -223,11 +234,17 @@ def _plan_routes(
     sorted_routes = torch.empty(routes, dtype=torch.int32, device=device)
     starts = torch.empty(local_experts + 1, dtype=torch.int32, device=device)
     tile_ends = torch.empty(local_experts, dtype=torch.int32, device=device)
-    # Every block recounts all routes, so the plan's work grows with the route
-    # count times the number of blocks. Large (prefill) batches take wider
-    # route blocks, with narrower zeroed column chunks, to bound the block count.
-    block_routes, block_hidden = (32, 1024) if routes <= 4096 else (128, 256)
-    _route_plan[(triton.cdiv(routes, block_routes), triton.cdiv(hidden, block_hidden))](
+    # Every program counts all routes, so capping the program count keeps the
+    # plan linear in the route count; the programs count in parallel. Each
+    # owns a slice of whole 32-route steps: decode batches keep one step each.
+    # Prefill-size batches count in wider steps on more warps.
+    block_routes, max_programs, block_hidden = 32, 256, 1024
+    count_block, num_warps = (512, 4) if routes <= 4096 else (2048, 8)
+    steps = triton.cdiv(routes, block_routes)
+    routes_per_program = triton.cdiv(steps, min(steps, max_programs)) * block_routes
+    _route_plan[
+        (triton.cdiv(routes, routes_per_program), triton.cdiv(hidden, block_hidden))
+    ](
         topk_ids.reshape(-1).contiguous(),
         sorted_routes,
         starts,
@@ -235,14 +252,15 @@ def _plan_routes(
         outputs,
         routes,
         expert_start,
+        routes_per_program,
         H=hidden,
         EXPERTS=local_experts,
         BLOCK_E=triton.next_power_of_2(local_experts),
         BLOCK_M=block_rows,
         BLOCK_R=block_routes,
-        COUNT_BLOCK=512,
+        COUNT_BLOCK=count_block,
         BLOCK_H=block_hidden,
-        num_warps=4,
+        num_warps=num_warps,
     )
     return outputs, sorted_routes, starts, tile_ends
 
