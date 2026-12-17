@@ -324,7 +324,9 @@ def triton_relu2_moe_routes(
     intermediate = up.size(1) if up_scale is not None else up.size(2)
     if routes == 0:
         return torch.empty((0, hidden), dtype=output_dtype, device=x.device)
-    block_rows = 16
+    # Each row tile streams its expert's weights once: decode batches (a few
+    # routes per expert) take 16-row tiles, prefill batches 64-row tiles.
+    block_rows = 16 if routes <= 4096 else 64
     # Nonlocal routes have zero contribution on this EP rank.
     outputs, sorted_routes, starts, tile_ends = _plan_routes(
         topk_ids, expert_start, local_experts, block_rows, hidden, output_dtype
@@ -334,10 +336,16 @@ def triton_relu2_moe_routes(
     tile_bound = min(routes, routes // block_rows + local_experts)
     activated = torch.empty((routes, intermediate), device=x.device, dtype=x.dtype)
     mxfp4 = up_scale is not None
-    # Measured on gfx950 for MXFP4: the up projection streams 512-wide K
-    # tiles of 64 rows in two stages, the down projection 256-wide K tiles of
-    # 128 rows in three.
-    up_tile, down_tile = ((64, 512, 2), (128, 256, 3)) if mxfp4 else ((64, 64, 2),) * 2
+    # (BLOCK_N, BLOCK_K, stages) measured on gfx950 for MXFP4. With 16-row
+    # tiles the up projection streams 512-wide K tiles of 64 columns in two
+    # stages, the down projection 256-wide K tiles of 128 columns in three;
+    # 64-row tiles take 128x128 tiles in two stages for both.
+    if not mxfp4:
+        up_tile = down_tile = (64, 64, 2)
+    elif block_rows == 16:
+        up_tile, down_tile = (64, 512, 2), (128, 256, 3)
+    else:
+        up_tile = down_tile = (128, 128, 2)
     for inp, w, scale, out, routes_per_input, relu2, (block_n, block_k, stages) in (
         (x, up, up_scale, activated, topk_ids.size(1), True, up_tile),
         (activated, down, down_scale, outputs, 1, False, down_tile),
