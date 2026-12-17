@@ -27,8 +27,9 @@ reduces together with the routed experts' partials (the regular path's
 joint FP32 all-reduce).
 
 * shu, 256 tasks: intermediate columns ``32 b ..`` over K slice ``s`` of
-  1024 (task ``s * 32 + b``). One GEMV of the launch's rows of ``x`` (the
-  BF16 FFN input, which the router also reads) by the rank's up projection
+  1024 (task ``s * 32 + b``). One GEMV of the launch's rows of the BF16 FFN
+  input (``xin``, read as the router reads it: ``route.load_xin_slice``) by
+  the rank's up projection
   (BF16 ``[1024, 8192]``, 64 KiB a task) publishes FP32 partials in ``su``
   ``[slice][column]``.
 * sha, one task a row: adds the 8 slices' partials in slice order, rounds to
@@ -52,6 +53,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, mx, schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import route
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.dims import (
     HIDDEN,
     OWNED,
@@ -86,10 +88,10 @@ def regions() -> tuple[tuple[str, int], ...]:
 
 def stages(base: int, rows: int) -> tuple[Stage, ...]:
     """Shu, sha and shd of ``rows`` token rows, task 0 of each on CTA
-    ``base``. Shu reads ``x``, the BF16 FFN input: ``HIDDEN // 2`` BF16
-    pairs a row."""
+    ``base``. Shu reads ``xin`` and ``xflag``, the attention boundary's peer
+    regions (``attn_boundary``)."""
     return (
-        Stage("shu", int(UP_TASKS), base, reads=("x",), writes=("su",)),
+        Stage("shu", int(UP_TASKS), base, reads=("xin", "xflag"), writes=("su",)),
         Stage("sha", rows, base, reads=("su",), writes=("sh",)),
         Stage("shd", int(DOWN_TASKS), base, reads=("sh",), writes=("red2",)),
     )
@@ -105,7 +107,8 @@ def shu_stage(mb, task, w, STAGE: gl.constexpr):
     """Shu task ``task``: FP32 partials of 32 intermediate columns over one K slice.
 
     Args:
-        mb: The launch's mailbox. ``x`` holds the FFN input rows (BF16 pairs).
+        mb: The launch's mailbox, with the attention boundary's ``xin`` and
+            ``xflag`` peer regions.
         task: The task index, ``0 .. UP_TASKS - 1``.
         w: The rank's shared up projection, BF16 ``[1024, 8192]`` in
             ``weights.bf16_tiles`` order.
@@ -127,7 +130,8 @@ def shu_stage(mb, task, w, STAGE: gl.constexpr):
         GROUP=NW,
         GROUP_STRIDE=0,
     )
-    x_smem, _ = bf16.load_rows(mb, "x", s * UP_SLICE_K, UP_SLICE_K, R)
+    gl.static_assert(UP_SLICE_K == route.SLICE_K)
+    x_smem = route.load_xin_slice(mb, s, R)
     mb.stamp(STAGE, trace.READY)
     out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, 32]
     mb.stamp(STAGE, trace.COMPUTED)

@@ -21,12 +21,16 @@
 
 Every rank routes every row by itself. The router weight is replicated, as
 in the regular path: BF16 ``[256, 8192]``, 4 MiB. Each rank holds the whole
-BF16 MoE input ``x``, the FFN input norm's output.
+BF16 MoE input, the FFN input norm's output, in ``xin``: the attention
+boundary (``attn_boundary.bnd2``) puts each rank's 1024 owned columns there
+as plain words and raises one ``xflag`` flag per task.
 
 * router, 128 tasks: experts ``16 b ..`` over K slice ``s`` of 1024 (task
-  ``s * 16 + b``). One GEMV of the launch's rows splits the slice over the
-  waves and adds the waves' chains at the end. The tasks publish FP32
-  partial logits in ``lg``, ``[slice][expert]``.
+  ``s * 16 + b``). K slice ``s`` is rank ``s``'s owned columns: the task
+  waits for that rank's 8 ``xflag`` flags of every row, then reads the
+  words. One GEMV of the launch's rows splits the slice over the waves and
+  adds the waves' chains at the end. The tasks publish FP32 partial logits
+  in ``lg``, ``[slice][expert]``.
 * topk, one task a row, matching the regular path's
   ``sigmoid_bias_topk_fp32`` on these logits:
   - The logits are the 8 slices' partials, added in slice order.
@@ -48,7 +52,15 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, schedule, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.dims import EXPERTS, HIDDEN, TOP_K
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.attn_boundary import (
+    TASKS as XIN_TASKS,
+)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.dims import (
+    EXPERTS,
+    HIDDEN,
+    OWNED,
+    TOP_K,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage
 
 ROUTER_SLICES = gl.constexpr(8)
@@ -70,12 +82,39 @@ def regions() -> tuple[tuple[str, int], ...]:
 
 
 def stages(router_base: int, topk_base: int, rows: int) -> tuple[Stage, ...]:
-    """Router and topk of ``rows`` token rows. Router reads ``x``, the BF16
-    MoE input: ``HIDDEN // 2`` BF16 pairs a row."""
+    """Router and topk of ``rows`` token rows. Router reads ``xin`` and
+    ``xflag``, the attention boundary's peer regions (``attn_boundary``)."""
     return (
-        Stage("router", int(ROUTER_TASKS), router_base, reads=("x",), writes=("lg",)),
+        Stage(
+            "router",
+            int(ROUTER_TASKS),
+            router_base,
+            reads=("xin", "xflag"),
+            writes=("lg",),
+        ),
         Stage("topk", rows, topk_base, reads=("lg",), writes=("route",)),
     )
+
+
+@gluon.jit
+def load_xin_slice(mb, s, R: gl.constexpr):
+    """Rows ``0 .. R - 1`` of FFN-input values ``1024 s .. 1024 s + 1023``
+    (rank ``s``'s owned columns) from ``xin``, into LDS for ``bf16.gemv``.
+
+    It first waits for the ``XIN_TASKS`` flags that rank ``s``'s boundary
+    tasks raise in ``xflag`` for every row (``[rank][task]``), then reads the
+    plain words (``bf16.load_local_word_rows``).
+    """
+    gl.static_assert(SLICE_K == OWNED)  # K slice s is rank s's owned columns
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
+    n = gl.arange(0, 64 * gl.num_warps(), lanes)
+    gl.static_assert(R * XIN_TASKS <= 64 * gl.num_warps())
+    flag = (
+        mb.row_offset(gl.minimum(n // XIN_TASKS, R - 1)) + s * XIN_TASKS + n % XIN_TASKS
+    )
+    mb.poll_flags("xflag", flag)
+    gl.barrier()
+    return bf16.load_local_word_rows(mb, "xin", s * SLICE_K, SLICE_K, R)
 
 
 @gluon.jit
@@ -83,7 +122,8 @@ def router_stage(mb, task, w, STAGE: gl.constexpr):
     """Router task ``task``: partial logits of 16 experts over one K slice.
 
     Args:
-        mb: The launch's mailbox. ``x`` holds the MoE input rows (BF16 pairs).
+        mb: The launch's mailbox, with the attention boundary's ``xin`` and
+            ``xflag`` peer regions.
         task: The task index, ``0 .. ROUTER_TASKS - 1``.
         w: The router weight, BF16 ``[256, 8192]`` in ``weights.bf16_tiles``
             order.
@@ -104,7 +144,7 @@ def router_stage(mb, task, w, STAGE: gl.constexpr):
         GROUP=1,
         GROUP_STRIDE=0,
     )
-    x_smem, _ = bf16.load_rows(mb, "x", s * SLICE_K, SLICE_K, R)
+    x_smem = load_xin_slice(mb, s, R)
     mb.stamp(STAGE, trace.READY)
     out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, 16]
     mb.stamp(STAGE, trace.COMPUTED)
@@ -188,6 +228,7 @@ def topk_stage(mb, task, bias, scaling, STAGE: gl.constexpr):
 
 __all__ = [
     "ROUTER_TASKS",
+    "load_xin_slice",
     "regions",
     "router_stage",
     "stages",

@@ -1,0 +1,76 @@
+# Ergo decode monokernel
+
+These kernels run the post-attention half of one Ergo MoE decoder layer as one
+persistent launch per rank of a TP8 group (attention TP8, routed experts EP8,
+shared expert TP8), for the rows of a decode step: one decode row each, or
+the consecutive tokens of a DSpark verify (`Plan.chain`). The row count is a
+compile-time parameter up to two requests' rows (16). Attention runs on the
+regular path before the launch. They use the building blocks in
+[`../README.md`](../README.md), which also gives the launch contract and the
+rules for writing a stage.
+
+## Kernels
+
+| Kernel | Layer |
+|---|---|
+| `gluon_ergo_layer_gfx950` | The post-attention half of an MoE layer, sliding or global: the two halves are the same. |
+
+`layer.py` holds the kernel, its plans (`layer_plan`), the packing
+(`pack_layer`) and the launcher (`launch_gluon_ergo_layer_gfx950`).
+`tokenspeed_kernel/ops/model/ergo/monokernel/` registers them as
+`prepare_ergo_layer`, `ergo_layer_compile` and `ergo_layer_decode`.
+
+## Stages
+
+In plan order; each module's docstring gives the details.
+
+| Stage | Module | Work |
+|---|---|---|
+| code | `code_warm` | Read the launch's own code into every XCD's L2. |
+| oproj | `oproj` | The rank's o_proj slice of the attention output `z` (global memory), BF16 partials put to each owner's `red`. |
+| bnd1, bnd2 | `attn_boundary` | AR1 in rank order, the post-attention norm, the gated FP32 residual, the FFN-input norm (one exchange of partial sums), then the FFN input as words + flags in every rank's `xin` / `xflag`. |
+| router, topk | `route` | The replicated router over 8 slices of `xin`, then the top-8 of every row into `route`. |
+| shu, sha, shd | `shared` | The TP8 shared expert: up, ReLU², down; FP32 partials to each owner's `red2` (kind 0). |
+| eup, edown, ecomb | `experts` | The rank's 32 EP8 experts: up GEMV + ReLU², down GEMV, per-expert norm, weighted FP32 sum to each owner's `red2` (kind 1). A rank with no local route puts zeros. |
+| fb1, fb2, fb3 | `ffn_boundary` | AR2/AR3 in rank order, the shared norm, the post-FFN norm, the gated residual (`h_out`) and the next layer's input norm (two exchanges of partial sums); the next input as words + flags in every rank's `xnext` / `nflag`. |
+| xout | `ffn_boundary` | Copy every owner's part of the next input into `a_out` once its flags are up. |
+
+`red` and `red2` are declared once in the plan. Every value passes from stage
+to stage through mailbox puts and polls.
+
+## Contract
+
+- Rank `r` owns hidden columns `1024 r ..`. The launch reads each row's
+  attention output of the rank's 8 heads (`z`, BF16 `[rows, 1024]`) and its
+  owned FP32 residual (`h`, `[rows, 1024]`). It writes the owned FP32
+  residual after the layer (`h_out`) and the next layer's whole BF16 input
+  (`a_out`, `[rows, 8192]`), normed with the next layer's input gain.
+- The mailbox tag is `step * 64 + layer + 1`. The peer regions' copy is
+  `layer & 1`. Layers 1 to 62 launch every step (an even count), so the copy
+  alternates from one launch to the next, across steps too.
+- The step counter is a device tensor and the layer index a runtime argument:
+  one binary per (rows, chain) serves every layer, and the decode graph
+  captures the launches.
+- The launcher's docstring lists every operand.
+
+## Placement
+
+`BASES` in `layer.py` is the first cut:
+- o_proj runs on CTAs 0-127 and the boundary tasks from CTA 128, so their
+  polls do not wait behind o_proj's weight streams.
+- The router and the shared expert's up projection issue their weight loads
+  on o_proj's CTAs while the boundary runs.
+- The experts run in rounds over the whole grid.
+
+A trace of a steady-state launch (a graph of back-to-back launches with cold
+weights) shows where to move a stage. At 7 rows the front, through the
+top-8, ends about 20 µs in. Under EP8 the launch then waits for the rank
+with the most local routes.
+
+## Tests and benchmarks
+
+- `tokenspeed-kernel/test/amd/gfx950/ops/monokernel/test_ergo_layer_gfx950.py`:
+  8 ranks, each stage against the regular path, the test and the served
+  variants, back-to-back launches bit for bit, a rank with no routes.
+- `tokenspeed-kernel/benchmarks/amd/gfx950/ergo/monokernel/layer_bench.py`:
+  the launch against the regular chain on 8 ranks, cold weights.

@@ -247,6 +247,7 @@ def _checkpoint_architectures(
 # model adds its architecture here with its monokernel seam.
 DECODE_MONOKERNEL_ARCHITECTURES = (
     "DeepseekV41ForCausalLM",
+    "ErgoForCausalLM",
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
@@ -864,6 +865,13 @@ class ServerArgs:
     # Run each decoder layer's small decode steps as one persistent
     # monokernel launch (DECODE_MONOKERNEL_ARCHITECTURES). Off by default.
     decode_monokernel: bool = False
+    # The most token rows of a decode step that takes the decode monokernel;
+    # larger steps keep the regular path. None: every row count the model's
+    # kernels serve. Only models whose seam reads it accept it (Ergo).
+    decode_monokernel_max_rows: int | None = None
+    # Run Ergo's per-layer monokernel as two launches with the regular routed
+    # expert ops between them (front + shared expert, experts, FFN boundary).
+    decode_monokernel_ffn_split: bool = False
     # A directory for each rank's decode monokernel stuck-poll record file
     # (None: the records stay in pinned memory).
     monokernel_stuck_record_dir: str | None = None
@@ -1495,6 +1503,25 @@ class ServerArgs:
             refusal = decode_monokernel_refusal(architectures)
             if refusal is not None:
                 raise ValueError(refusal)
+        if (
+            self.decode_monokernel_max_rows is not None
+            or self.decode_monokernel_ffn_split
+        ):
+            if not self.decode_monokernel:
+                raise ValueError(
+                    "--decode-monokernel-max-rows and --decode-monokernel-ffn-split "
+                    "need --decode-monokernel"
+                )
+            if architectures is not None and "ErgoForCausalLM" not in architectures:
+                raise ValueError(
+                    "--decode-monokernel-max-rows and --decode-monokernel-ffn-split "
+                    f"apply to Ergo only; this checkpoint is {architectures}"
+                )
+            if (
+                self.decode_monokernel_max_rows is not None
+                and self.decode_monokernel_max_rows < 1
+            ):
+                raise ValueError("--decode-monokernel-max-rows must be at least 1")
         if architectures is not None:
             for flag, value in self._draft_quantization_options():
                 if value == "none":
@@ -5767,6 +5794,26 @@ class ServerArgs:
                 "use on that host. writer: keep them on the NUMA node of the "
                 "GPU of the rank that loads them. A single rank's table stays "
                 "on its own GPU's node either way."
+            ),
+        )
+        parser.add_argument(
+            "--decode-monokernel-max-rows",
+            type=int,
+            default=ServerArgs.decode_monokernel_max_rows,
+            help=(
+                "With --decode-monokernel: the most token rows of a decode step "
+                "that takes the monokernels (a DSpark-6 verify is 7 rows a "
+                "request); larger steps keep the regular path. Default: every "
+                "row count the kernels serve. Ergo only."
+            ),
+        )
+        parser.add_argument(
+            "--decode-monokernel-ffn-split",
+            action="store_true",
+            default=ServerArgs.decode_monokernel_ffn_split,
+            help=(
+                "With --decode-monokernel on Ergo: run each MoE layer as two "
+                "launches with the regular routed-expert ops between them."
             ),
         )
         parser.add_argument(

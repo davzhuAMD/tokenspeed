@@ -1,0 +1,565 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Ergo's post-attention layer launch on 8 ranks, against the regular path.
+
+Every rank runs its rank program on its own GPU, with real peers. Each
+launch is checked stage by stage, every stage against the regular path's op
+on the inputs that the launch itself handed that stage (read back from the
+mailbox), so a near tie in one stage neither hides nor excuses an error in a
+later one:
+
+* the o_proj partials each owner received, against ``mm``;
+* ``h'`` and the FFN input, against ``rms_norm_gated_residual`` of those
+  partials (AR1 in rank order);
+* the router's logits against ``mm``, and the top-8 bit for bit against
+  ``sigmoid_bias_topk_fp32`` of them;
+* the shared expert's partials against ``relu2`` and ``mm``, the routed
+  partials against ``relu2_moe_routes`` and ``expert_norm_combine`` of the
+  launch's routes;
+* ``h_out`` and ``a_out`` against ``rms_norm_gated_residual`` of the FP32
+  partials each owner received (AR2, AR3).
+
+Launches run one at a time (a host barrier after each, so the mailbox can be
+read), then the same launches back to back on a cleared scratch, with no host
+barrier: two layers of two steps. Their outputs must be equal bit for bit. One
+case routes no row to rank 5's experts, whose launch must still publish its
+zero partials. No poll may leave a stuck record.
+
+The served variant runs through the kernel-boundary ops, as serving calls them
+(``prepare_ergo_layer`` from the regular modules' tensors, then
+``ergo_layer_compile`` and ``ergo_layer_decode``): the binary without the
+parity check and the stuck-poll records, checked the same way.
+"""
+
+from __future__ import annotations
+
+import socket
+from datetime import timedelta
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from utils import is_cdna4
+
+if not is_cdna4():
+    pytest.skip("AMD CDNA4 is required", allow_module_level=True)
+
+from monokernel_testing import payloads, words  # noqa: E402
+from tokenspeed_kernel.ops.activation import relu2  # noqa: E402
+from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+    IrisGroup,
+    get_or_create_context,
+)
+from tokenspeed_kernel.ops.gemm import mm  # noqa: E402
+from tokenspeed_kernel.ops.model.ergo.monokernel import (  # noqa: E402
+    ergo_layer_compile,
+    ergo_layer_decode,
+    prepare_ergo_layer,
+)
+from tokenspeed_kernel.ops.moe import (  # noqa: E402
+    expert_norm_combine,
+    relu2_moe_routes,
+    sigmoid_bias_topk_fp32,
+)
+from tokenspeed_kernel.ops.residual import rms_norm_gated_residual  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import layer  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
+
+WORLD, HIDDEN, OWNED, ATTN, EPS = 8, 8192, 1024, 1024, 1e-12
+EXPERTS, LOCAL, TOP_K, INTER, SHARED_OWNED = 256, 32, 8, 4096, 1024
+SCALING = 2 * 2**0.5
+# The launches of a case: (step, layer). Two layers of two steps; the peer
+# copy (layer & 1) alternates from one launch to the next.
+LAUNCHES = ((7, 0), (7, 1), (8, 0), (8, 1))
+ZERO_RANK = 5
+MAX_ROWS = 16
+
+
+class Weights:
+    """One layer's weights on one rank: the replicated ones (router, gains)
+    the same on every rank, the sharded ones the rank's own."""
+
+    def __init__(self, layer_index: int, rank: int, no_route_rank, device):
+        g = torch.Generator(device=device).manual_seed(1000 + layer_index)
+
+        def gain():
+            return 1 + 0.2 * torch.randn(HIDDEN, generator=g, device=device)
+
+        def gate():
+            scale = 4 * torch.randn(HIDDEN, generator=g, device=device)
+            branch = scale.sigmoid()
+            return branch, (1 - branch.square()).sqrt()
+
+        self.router = (
+            torch.randn(EXPERTS, HIDDEN, generator=g, device=device) * 2 / HIDDEN**0.5
+        ).bfloat16()
+        self.router_bias = torch.randn(EXPERTS, generator=g, device=device) * 0.05
+        if no_route_rank is not None:
+            # No row picks this rank's experts.
+            self.router_bias[no_route_rank * LOCAL : (no_route_rank + 1) * LOCAL] = -1e4
+        # input_gain: this layer's attention-input norm, the previous
+        # launch's next_gain.
+        self.input_gain, self.post_attn_gain, self.ffn_gain = gain(), gain(), gain()
+        self.attn_branch, self.attn_stream = gate()
+        self.shared_gain, self.post_ffn_gain = gain(), gain()
+        self.ffn_branch, self.ffn_stream = gate()
+        r = torch.Generator(device=device).manual_seed(100 * layer_index + rank)
+        self.o_proj = (
+            torch.randn(HIDDEN, ATTN, generator=r, device=device) / ATTN**0.5
+        ).bfloat16()
+        self.shared_up = (
+            torch.randn(SHARED_OWNED, HIDDEN, generator=r, device=device) / HIDDEN**0.5
+        ).bfloat16()
+        self.shared_down = (
+            torch.randn(HIDDEN, SHARED_OWNED, generator=r, device=device)
+            / SHARED_OWNED**0.5
+        ).bfloat16()
+
+        def bank(n, k):
+            packed = torch.randint(
+                256, (LOCAL, n, k // 2), dtype=torch.uint8, device=device, generator=r
+            )
+            scale = torch.randint(
+                120,
+                124,
+                (LOCAL, n, k // 32),
+                dtype=torch.uint8,
+                device=device,
+                generator=r,
+            )
+            return packed, scale
+
+        self.up, self.up_scale = bank(INTER, HIDDEN)
+        self.down, self.down_scale = bank(HIDDEN, INTER)
+        self.expert_gain = 1 + 0.1 * torch.randn(
+            LOCAL, HIDDEN, generator=r, device=device
+        )
+        self.expert_start = rank * LOCAL
+        self.packed = layer.pack_layer(
+            rank=rank,
+            o_proj=self.o_proj,
+            post_attn_gain=self.post_attn_gain,
+            attn_branch=self.attn_branch,
+            attn_stream=self.attn_stream,
+            ffn_gain=self.ffn_gain,
+            router=self.router,
+            router_bias=self.router_bias,
+            routed_scaling=SCALING,
+            shared_up=self.shared_up,
+            shared_down=self.shared_down,
+            expert_up=self.up,
+            expert_up_scale=self.up_scale,
+            expert_down=self.down,
+            expert_down_scale=self.down_scale,
+            expert_gain=self.expert_gain,
+            shared_gain=self.shared_gain,
+            post_ffn_gain=self.post_ffn_gain,
+            ffn_branch=self.ffn_branch,
+            ffn_stream=self.ffn_stream,
+        )
+
+
+def layer_tensors(w: Weights) -> dict:
+    """The roles of ``prepare_ergo_layer``, as the regular modules hold them."""
+    return {
+        "o_proj": w.o_proj,
+        "post_attn_gain": w.post_attn_gain,
+        "attn_branch": w.attn_branch,
+        "attn_stream": w.attn_stream,
+        "ffn_gain": w.ffn_gain,
+        "router": w.router,
+        "router_bias": w.router_bias,
+        "routed_scaling": SCALING,
+        "up_proj": w.up,
+        "up_proj_scale": w.up_scale,
+        "down_proj": w.down,
+        "down_proj_scale": w.down_scale,
+        "expert_output_norm": w.expert_gain,
+        "expert_start": w.expert_start,
+        "shared_up": w.shared_up,
+        "shared_down": w.shared_down,
+        "shared_gain": w.shared_gain,
+        "post_ffn_gain": w.post_ffn_gain,
+        "ffn_branch": w.ffn_branch,
+        "ffn_stream": w.ffn_stream,
+    }
+
+
+def _gather(t: torch.Tensor) -> torch.Tensor:
+    """Every process's CPU tensor ``t``, stacked by rank."""
+    parts = [torch.empty_like(t) for _ in range(dist.get_world_size())]
+    dist.all_gather(parts, t.contiguous())
+    return torch.stack(parts)
+
+
+def _whole(own: torch.Tensor) -> torch.Tensor:
+    """Every rank's owned columns ``[..., 1024]`` as whole rows."""
+    return torch.cat(list(_gather(own)), dim=-1)
+
+
+def _rank_order_sum(parts: torch.Tensor) -> torch.Tensor:
+    total = parts[0].float()
+    for p in range(1, parts.shape[0]):
+        total = total + parts[p].float()
+    return total
+
+
+def _check_launch(me, plan, scratch, w, z, h, h_out, a_out, next_gain, step, lay):
+    """Check one launch stage by stage (see the module docstring). ``h`` is
+    the whole FP32 stream before the layer, on the CPU; ``next_gain`` the
+    whole next input gain, on the device. Returns the whole stream after the
+    layer."""
+    device = z.device
+    rows = z.shape[0]
+    tag, copy = launch_tag(step, lay), lay & 1
+    own = slice(me * OWNED, (me + 1) * OWNED)
+
+    def regions(name, count, peer):
+        return torch.stack(
+            [
+                payloads(
+                    scratch, plan, name, count, tag, row=r, copy=copy if peer else 0
+                )
+                for r in range(rows)
+            ]
+        ).cpu()
+
+    # 1. The o_proj partials: [owner, source, rows, owned] -> [source, rows, 8192].
+    red = regions("red", WORLD * OWNED // 2, True).view(torch.bfloat16)
+    parts = torch.cat(list(_gather(red.view(rows, WORLD, OWNED).transpose(0, 1))), -1)
+    want = mm(z, w.o_proj).cpu()
+    spread = (z.float().abs() @ w.o_proj.float().abs().T).cpu()
+    err = (parts[me].float() - want.float()).abs()
+    assert torch.all(err <= 2**-7 * want.float().abs() + 2**-20 * spread), "o_proj"
+    # 2. The attention boundary on those partials.
+    b = _rank_order_sum(parts).to(torch.bfloat16)
+    cpu = {
+        k: getattr(w, k).cpu()
+        for k in (
+            "post_attn_gain",
+            "attn_branch",
+            "attn_stream",
+            "ffn_gain",
+            "router",
+            "shared_gain",
+            "post_ffn_gain",
+            "ffn_branch",
+            "ffn_stream",
+        )
+    }
+    want_hp, want_x = (
+        t.cpu()
+        for t in rms_norm_gated_residual(
+            h.to(device),
+            b.to(device),
+            None,
+            None,
+            w.post_attn_gain,
+            w.attn_branch,
+            w.attn_stream,
+            w.ffn_gain,
+            EPS,
+        )
+    )
+    rstd = torch.rsqrt(b.float().square().mean(-1, keepdim=True) + EPS)
+    size = (cpu["attn_branch"] * cpu["post_attn_gain"] * rstd * b.float()).abs() + (
+        cpu["attn_stream"] * h
+    ).abs()
+    hp = _whole(regions("hp", OWNED, False).view(torch.float32))
+    assert torch.all((hp - want_hp).abs() <= 2**-20 * size + 1e-30), "h'"
+    x = (
+        torch.stack(
+            [
+                words(scratch, plan, "xin", HIDDEN // 2, row=r, copy=copy)
+                for r in range(rows)
+            ]
+        )
+        .view(torch.bfloat16)
+        .cpu()
+    )
+    own_x = torch.nn.functional.rms_norm(hp, (HIDDEN,), cpu["ffn_gain"], EPS).to(
+        torch.bfloat16
+    )
+    assert torch.all(
+        (own_x.float() - x.float()).abs() <= 2**-7 * own_x.float().abs()
+    ), "FFN input: self-consistency"
+    carried = cpu["ffn_gain"].abs() * torch.rsqrt(
+        want_hp.square().mean(-1, keepdim=True) + EPS
+    )
+    bound = 2**-7 * want_x.float().abs() + carried * 2**-20 * size
+    assert torch.all((x.float() - want_x.float()).abs() <= bound), "FFN input"
+    # 3. The router and the top-8 on that input.
+    x_dev = x.to(device)
+    lg = regions("lg", 8 * EXPERTS, False).view(torch.float32).view(rows, 8, EXPERTS)
+    logits = _rank_order_sum(lg.transpose(0, 1))
+    want_logits = mm(x_dev, w.router, out_dtype=torch.float32).cpu()
+    spread = x.float().abs() @ cpu["router"].float().abs().T
+    assert torch.all((logits - want_logits).abs() <= 2**-14 * spread), "router"
+    route = regions("route", 2 * TOP_K, False)
+    ids, route_w = route[:, :TOP_K].long(), route[:, TOP_K:].view(torch.float32)
+    own_w, own_ids = sigmoid_bias_topk_fp32(
+        logits.to(device), w.router_bias, TOP_K, SCALING, torch.bfloat16
+    )
+    assert torch.equal(ids, own_ids.cpu()), "top-8 ids"
+    assert torch.equal(route_w, own_w.float().cpu()), "top-8 weights"
+    # 4. Both FFN partials: [owner, rows, source, kind, owned] -> [source, kind, rows, 8192].
+    red2 = regions("red2", WORLD * 2 * OWNED, True).view(torch.float32)
+    red2 = red2.view(rows, WORLD, 2, OWNED).permute(1, 2, 0, 3)
+    ffn_parts = torch.cat(list(_gather(red2.contiguous())), -1)
+    sh = torch.stack(
+        [
+            payloads(scratch, plan, "sh", SHARED_OWNED // 2, tag, row=r)
+            for r in range(rows)
+        ]
+    ).view(torch.bfloat16)
+    regular_sh = relu2(
+        mm(x_dev, w.shared_up),
+        torch.empty(rows, SHARED_OWNED, dtype=torch.bfloat16, device=device),
+        fp8_scale=None,
+    )
+    torch.testing.assert_close(sh.float(), regular_sh.float(), rtol=2**-5, atol=1e-6)
+    want_shared = mm(sh, w.shared_down, out_dtype=torch.float32).cpu()
+    spread = (sh.float().abs() @ w.shared_down.float().abs().T).cpu()
+    err = (ffn_parts[me, 0] - want_shared).abs()
+    assert torch.all(err <= 2**-16 * spread), "shared partial"
+    want_routed = expert_norm_combine(
+        relu2_moe_routes(
+            x_dev,
+            ids.to(device),
+            w.expert_start,
+            w.up,
+            w.down,
+            w.up_scale,
+            w.down_scale,
+            output_dtype=torch.bfloat16,
+        ),
+        ids.to(device),
+        route_w.to(device).bfloat16(),
+        w.expert_gain,
+        w.expert_start,
+        EPS,
+    ).cpu()
+    scale = max(want_routed.abs().max().item(), 1.0)
+    torch.testing.assert_close(
+        ffn_parts[me, 1], want_routed, atol=5e-3 * scale, rtol=8e-3
+    )
+    local = (ids >= w.expert_start) & (ids < w.expert_start + LOCAL)
+    assert torch.all(ffn_parts[me, 1][~local.any(1)] == 0), "rows with no local route"
+    # 5. The FFN boundary on the partials every owner received.
+    shared_sum = _rank_order_sum(ffn_parts[:, 0])
+    routed_sum = _rank_order_sum(ffn_parts[:, 1])
+    want_out, want_next = (
+        t.cpu()
+        for t in rms_norm_gated_residual(
+            hp.to(device),
+            routed_sum.to(device),
+            shared_sum.to(device),
+            w.shared_gain,
+            w.post_ffn_gain,
+            w.ffn_branch,
+            w.ffn_stream,
+            next_gain,
+            EPS,
+        )
+    )
+    s = shared_sum.to(torch.bfloat16).float()
+    q = (
+        cpu["shared_gain"] * (torch.rsqrt(s.square().mean(-1, keepdim=True) + EPS) * s)
+    ).to(torch.bfloat16)
+    a = (routed_sum.to(torch.bfloat16).float() + q.float()).to(torch.bfloat16)
+    inv = torch.rsqrt(a.float().square().mean(-1, keepdim=True) + EPS)
+    gb = (cpu["ffn_branch"] * cpu["post_ffn_gain"] * inv).abs()
+    size = gb * a.float().abs() + (cpu["ffn_stream"] * hp).abs()
+    bound = gb * 2**-7 * (a.float().abs() + q.float().abs()) + 2**-20 * size
+    stream = _whole(h_out.cpu())
+    assert torch.all((stream - want_out).abs() <= bound), "h_out"
+    nxt = a_out.cpu()
+    own_next = torch.nn.functional.rms_norm(stream, (HIDDEN,), next_gain.cpu(), EPS).to(
+        torch.bfloat16
+    )
+    assert torch.all(
+        (own_next.float() - nxt.float()).abs() <= 2**-7 * own_next.float().abs()
+    ), "a_out: self-consistency"
+    carried = next_gain.cpu().abs() * torch.rsqrt(
+        want_out.square().mean(-1, keepdim=True) + EPS
+    )
+    bound = 2**-7 * want_next.float().abs() + carried * bound
+    assert torch.all((nxt.float() - want_next.float()).abs() <= bound), "a_out"
+    published = torch.stack(
+        [
+            words(scratch, plan, "xnext", HIDDEN // 2, row=r, copy=copy)
+            for r in range(rows)
+        ]
+    ).cpu()
+    assert torch.equal(nxt.view(torch.int32), published), "a_out holds xnext"
+    return stream
+
+
+def _worker(
+    me: int, port: int, rows: int, chain: int, no_route_rank, served: bool
+) -> None:
+    torch.cuda.set_device(me)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://localhost:{port}",
+        rank=me,
+        world_size=WORLD,
+        timeout=timedelta(seconds=600),
+    )
+    try:
+        device = torch.device(f"cuda:{me}")
+        ctx = get_or_create_context(heap_size=1 << 30)
+        group = IrisGroup(ctx, dist.group.WORLD, me, device)
+        # The served binary has no parity check, so no parity region.
+        plan = layer.layer_plan(rows=rows, chain=chain, check_parity=not served)
+        weights = [Weights(i, me, no_route_rank, device) for i in range(2)]
+        fused = [
+            prepare_ergo_layer(MAX_ROWS, layer_tensors(w), WORLD, me) for w in weights
+        ]
+        scratch = ctx.zeros(
+            (max(plan.scratch_pairs, fused[0].scratch_pairs),), dtype=torch.int64
+        )
+        group.finish_prepare()
+        own = slice(me * OWNED, (me + 1) * OWNED)
+        rec = stuck.stuck_buffer(layer.GRID, layer.WAVES, None, scratch.data_ptr(), me)
+        # Each rank's attention output; the stream is the same on every rank.
+        g = torch.Generator().manual_seed(1000 * me + rows)
+        z = [
+            torch.randn(rows, ATTN, generator=g).bfloat16().to(device) for _ in LAUNCHES
+        ]
+        h0 = (
+            torch.randn(rows, HIDDEN, generator=torch.Generator().manual_seed(rows)) * 4
+        )
+        step_t = torch.zeros(1, dtype=torch.int32, device=device)
+
+        def launch(i, h_in, h_out, a_out, compile_only=False):
+            step, lay = LAUNCHES[i]
+            step_t.fill_(step)
+            operands = dict(
+                z=z[i],
+                h=h_in,
+                h_out=h_out,
+                a_out=a_out,
+                next_gain=weights[1 - lay].input_gain[own].contiguous(),
+                scratch=scratch,
+                step=step_t,
+                chain=chain,
+            )
+            if served:
+                op = ergo_layer_compile if compile_only else ergo_layer_decode
+                op(fused[lay], bases=group.bases, layer_index=lay, **operands)
+                return
+            layer.launch_gluon_ergo_layer_gfx950(
+                weights[lay].packed,
+                peer_bases=group.bases,
+                layer=lay,
+                trace_buf=None,
+                stuck_rec=rec.tensor,
+                check_parity=True,
+                compile_only=compile_only,
+                **operands,
+            )
+
+        def outputs():
+            return (
+                [torch.empty(rows, OWNED, device=device) for _ in LAUNCHES],
+                [
+                    torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=device)
+                    for _ in LAUNCHES
+                ],
+            )
+
+        # Compile on every rank before any launches: a launch polls its peers.
+        launch(0, h0[:, own].contiguous().to(device), *[o[0] for o in outputs()], True)
+        dist.barrier()
+        # One at a time, each checked.
+        hs, ys = outputs()
+        h_in = h0[:, own].contiguous().to(device)
+        h_whole = h0
+        for i, (step, lay) in enumerate(LAUNCHES):
+            launch(i, h_in, hs[i], ys[i])
+            torch.cuda.synchronize()
+            dist.barrier()
+            w = weights[lay]
+            h_whole = _check_launch(
+                me,
+                plan,
+                scratch,
+                w,
+                z[i],
+                h_whole,
+                hs[i],
+                ys[i],
+                weights[1 - lay].input_gain,
+                step,
+                lay,
+            )
+            dist.barrier()
+            h_in = hs[i]
+        # Back to back on a cleared scratch: the same bits.
+        scratch.zero_()
+        torch.cuda.synchronize()
+        dist.barrier()
+        hb, yb = outputs()
+        h_in = h0[:, own].contiguous().to(device)
+        for i in range(len(LAUNCHES)):
+            launch(i, h_in, hb[i], yb[i])
+            h_in = hb[i]
+        torch.cuda.synchronize()
+        dist.barrier()
+        for i in range(len(LAUNCHES)):
+            assert torch.equal(hb[i], hs[i]), f"launch {i}: h_out back to back"
+            assert torch.equal(yb[i], ys[i]), f"launch {i}: a_out back to back"
+        assert not stuck.records(rec.tensor.cpu()), "stuck-poll records"
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def _port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("", 0))
+        return sock.getsockname()[1]
+
+
+# (rows, chain): decode rows, and one or two requests of a DSpark-6 verify
+# (7 tokens each). Every row of this half is independent of the others; the
+# chain only selects the plan.
+@pytest.mark.parametrize("rows,chain", [(1, 1), (7, 1), (7, 7), (14, 7), (16, 1)])
+def test_layer_matches_the_regular_path_on_8_ranks(rows: int, chain: int):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(_worker, args=(_port(), rows, chain, None, False), nprocs=WORLD, join=True)
+
+
+@pytest.mark.parametrize("rows,chain", [(1, 1), (7, 7), (14, 7), (16, 1)])
+def test_served_layer_matches_the_regular_path_on_8_ranks(rows: int, chain: int):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(_worker, args=(_port(), rows, chain, None, True), nprocs=WORLD, join=True)
+
+
+def test_layer_with_a_rank_without_routes():
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(_worker, args=(_port(), 7, 7, ZERO_RANK, False), nprocs=WORLD, join=True)

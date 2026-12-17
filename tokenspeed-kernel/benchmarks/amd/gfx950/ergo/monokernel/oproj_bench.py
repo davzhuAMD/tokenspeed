@@ -19,8 +19,8 @@
 # SOFTWARE.
 """Screening microbench: the Ergo o_proj stage against the regular path's o_proj.
 
-One rank's program, launched alone with the attention output already in its
-mailbox; eight mailbox buffers on one GPU stand in for the ranks' heaps (as
+One rank's program, launched alone, reading the attention output from a
+tensor; eight mailbox buffers on one GPU stand in for the ranks' heaps (as
 in ``test_ergo_oproj_gfx950.py``). The regular path's o_proj is the decode
 GEMM ``mm`` (BF16 out, written in place as into the Iris all-reduce buffer).
 Each is timed in a CUDA graph of 100 back-to-back launches, median of 5
@@ -42,7 +42,7 @@ from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import oproj
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan, launch_tag
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import bf16_tiles
 
 WORLD, HIDDEN, ATTN = 8, 8192, 1024
@@ -50,12 +50,12 @@ REP = 100
 
 
 @gluon.jit
-def oproj_kernel(scratch, step, bases, w, PLAN: gl.constexpr, RANK: gl.constexpr):
+def oproj_kernel(scratch, step, bases, w, z, PLAN: gl.constexpr, RANK: gl.constexpr):
     peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 8)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     task, active = schedule.stage_task(PLAN, "oproj")
     if active:
-        oproj.oproj_stage(mb, task, w, RANK, "oproj")
+        oproj.oproj_stage(mb, task, w, z, RANK, "oproj")
 
 
 COPIES = 24
@@ -89,10 +89,9 @@ def main(rows_list: list[int]) -> None:
         plan = Plan(
             grid=int(oproj.OPROJ_TASKS),
             stages=oproj.stages(0),
-            regions=(("z", ATTN // 2),) + oproj.regions(),
+            regions=oproj.regions(),
             rows=rows,
             chain=7 if rows % 7 == 0 else 1,
-            external=("z",),
             world=WORLD,
             peers=oproj.PEERS,
         )
@@ -110,12 +109,6 @@ def main(rows_list: list[int]) -> None:
             for _ in range(COPIES)
         ]
         tiles = [bf16_tiles(w) for w in ws]
-        tag = launch_tag(step, 0)
-        start = plan.offset("z")
-        for row in range(rows):
-            words = z[row].view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-            at = start + row * plan.row_pairs
-            scratch[rank, at : at + ATTN // 2] = (tag << 32) | words
         step_t = torch.full((1,), step, dtype=torch.int32, device="cuda")
 
         def stage(i):
@@ -124,6 +117,7 @@ def main(rows_list: list[int]) -> None:
                 step_t,
                 bases,
                 tiles[i],
+                z,
                 plan.key,
                 rank,
                 num_warps=8,

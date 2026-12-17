@@ -46,7 +46,7 @@ from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import shared
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import attn_boundary, shared
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan, launch_tag
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import bf16_tiles
 
@@ -64,6 +64,10 @@ def shd_kernel(scratch, step, bases, w, PLAN: gl.constexpr, RANK: gl.constexpr):
 
 
 COPIES = 24
+# The attention boundary's FFN-input regions that the router and shared-up
+# stages read (plain BF16 words, and a flag per [rank][task]).
+XIN_REGIONS = tuple(r for r in attn_boundary.regions() if r[0] in ("xin", "xflag"))
+XIN_PEERS = ("xin", "xflag")
 
 
 @gluon.jit
@@ -81,6 +85,24 @@ def shared_kernel(
     task, active = schedule.stage_task(PLAN, "shd")
     if active:
         shared.shd_stage(mb, task, w_down, RANK, "shd")
+
+
+def fill_xin(scratch: torch.Tensor, plan: Plan, x: torch.Tensor, step: int) -> None:
+    """Publish BF16 rows ``x`` in ``xin`` (plain words) with every rank's
+    boundary flags raised in ``xflag``, as the attention boundaries would for
+    the launch at ``step`` (its parity's copy of the peer regions)."""
+    copy = step & 1
+    tag = launch_tag(step, 0)
+    for name, _ in XIN_REGIONS:
+        start = plan.offset(name) + (copy * plan.peer_copy(name) if copy else 0)
+        for row in range(x.shape[0]):
+            at = start + row * plan.row_pairs
+            if name == "xin":
+                words = x[row].contiguous().view(torch.int32)
+                scratch.view(torch.int32)[2 * at : 2 * at + words.numel()] = words
+            else:
+                flags = dict(XIN_REGIONS)["xflag"]
+                scratch[at : at + flags] = (tag << 32) | 1
 
 
 def graph_us(fn) -> float:
@@ -191,12 +213,13 @@ def main_full(rows_list: list[int]) -> None:
         plan = Plan(
             grid=int(shared.UP_TASKS),
             stages=shared.stages(0, rows),
-            regions=(("x", HIDDEN // 2),) + shared.regions(),
+            regions=XIN_REGIONS + shared.regions(),
             rows=rows,
             chain=7 if rows % 7 == 0 else 1,
-            external=("x",),
+            external=XIN_PEERS,
             world=WORLD,
-            peers=shared.PEERS,
+            peers=shared.PEERS + XIN_PEERS,
+            flags=("xflag",),
         )
         scratch = torch.zeros(
             (WORLD, plan.scratch_pairs), dtype=torch.int64, device="cuda"
@@ -207,11 +230,7 @@ def main_full(rows_list: list[int]) -> None:
             device="cuda",
         )
         x = torch.randn(rows, HIDDEN, device="cuda").to(torch.bfloat16)
-        tag = launch_tag(step, 0)
-        for row in range(rows):
-            words = x[row].view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-            at = plan.offset("x") + row * plan.row_pairs
-            scratch[rank, at : at + HIDDEN // 2] = (tag << 32) | words
+        fill_xin(scratch[rank], plan, x, step)
         step_t = torch.full((1,), step, dtype=torch.int32, device="cuda")
         up_out = torch.empty(rows, ATTN, dtype=torch.bfloat16, device="cuda")
         down_out = torch.empty(rows, HIDDEN, dtype=torch.float32, device="cuda")

@@ -25,7 +25,9 @@ of the output projection, a reduce-scatter as in Muse Spark's attention tail.
 
 * oproj, 128 tasks of 64 output columns: the rank's ``o_proj`` partial of
   the attention output ``z``. ``z`` is ``[rows, 1024]`` BF16, the rank's 8
-  heads; the weight is BF16 ``[8192, 1024]``, 128 KiB a task.
+  heads, in global memory: attention runs on the regular path before the
+  launch, whose boundary makes it visible. The weight is BF16
+  ``[8192, 1024]``, 128 KiB a task.
 * Each FP32 sum rounds to BF16, like the regular path's partial: there the
   decode GEMM writes BF16 into the Iris all-reduce buffer.
 * A task puts its 64 columns of every row into the owner rank's ``red``
@@ -53,29 +55,29 @@ def regions() -> tuple[tuple[str, int], ...]:
 
 
 def stages(base: int) -> tuple[Stage, ...]:
-    """The oproj stage, with task 0 on CTA ``base``. It reads ``z``, the
-    attention output: ``ATTN // 2`` BF16 pairs a row."""
-    return (Stage("oproj", int(OPROJ_TASKS), base, reads=("z",), writes=("red",)),)
+    """The oproj stage, with task 0 on CTA ``base``. Its input ``z`` is a
+    tensor, not a mailbox region."""
+    return (Stage("oproj", int(OPROJ_TASKS), base, writes=("red",)),)
 
 
 @gluon.jit
-def oproj_stage(mb, task, w, RANK: gl.constexpr, STAGE: gl.constexpr):
+def oproj_stage(mb, task, w, z, RANK: gl.constexpr, STAGE: gl.constexpr):
     """Oproj task ``task``: output columns ``64 task ..`` of every row.
 
     Args:
-        mb: The launch's mailbox. ``z`` holds the attention output rows
-            (BF16 pairs), and ``red`` is a peer region (:func:`regions`).
+        mb: The launch's mailbox. ``red`` is a peer region (:func:`regions`).
         task: The task index, ``0 .. OPROJ_TASKS - 1``.
         w: The rank's ``o_proj``, BF16 ``[8192, 1024]`` in
             ``weights.bf16_tiles`` order.
+        z: The attention output, BF16 ``[rows, 1024]`` (contiguous), written
+            by an earlier launch on this GPU.
         RANK: This rank, ``0 .. WORLD - 1``.
         STAGE: The stage name in the plan.
     """
     R: gl.constexpr = schedule.rows(mb.plan)
     mb.stamp(STAGE, trace.START)
     NW: gl.constexpr = OPROJ_COLS // 16
-    # Issue all 128 KiB of the task's weight before polling z, so the loads
-    # overlap the wait for attention.
+    # Issue all 128 KiB of the task's weight before loading z.
     tiles = bf16.load_weight_tiles(
         w,
         nb0=task * NW,
@@ -87,7 +89,7 @@ def oproj_stage(mb, task, w, RANK: gl.constexpr, STAGE: gl.constexpr):
         GROUP=NW,
         GROUP_STRIDE=0,
     )
-    x_smem, _ = bf16.load_rows(mb, "z", 0, ATTN, R)
+    x_smem = bf16.load_global_rows(z, ATTN, 0, ATTN, R)
     mb.stamp(STAGE, trace.READY)
     out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, 64]
     mb.stamp(STAGE, trace.COMPUTED)

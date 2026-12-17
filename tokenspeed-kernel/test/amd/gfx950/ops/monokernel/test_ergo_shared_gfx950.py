@@ -35,6 +35,7 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
+import ergo_standins as standins  # noqa: E402
 from monokernel_testing import fill, payloads  # noqa: E402
 from tokenspeed_kernel.ops.activation import relu2  # noqa: E402
 from tokenspeed_kernel.ops.gemm import mm  # noqa: E402
@@ -81,16 +82,18 @@ def shared_kernel(
 
 
 def shared_plan(rows: int) -> Plan:
-    """Shu, sha and shd, the FFN input ``x`` filled by the host."""
+    """Shu, sha and shd, the FFN input ``xin`` (and its flags) filled by the
+    host as the eight ranks' attention boundaries would."""
     return Plan(
         grid=int(shared.UP_TASKS),
         stages=shared.stages(0, rows),
-        regions=(("x", HIDDEN // 2),) + shared.regions(),
+        regions=standins.XIN_REGIONS + shared.regions(),
         rows=rows,
         chain=VERIFY_ROWS if rows % VERIFY_ROWS == 0 else 1,
-        external=("x",),
+        external=standins.XIN_PEERS,
         world=WORLD,
-        peers=shared.PEERS,
+        peers=shared.PEERS + standins.XIN_PEERS,
+        flags=standins.XIN_FLAGS,
     )
 
 
@@ -237,15 +240,7 @@ def test_shared_expert_matches_the_regular_up_relu2_down(rows: int):
             .cuda()
         )
         _, w_down = _rank_inputs(rank, launch, rows)
-        for row in range(rows):
-            fill(
-                scratch[rank],
-                plan,
-                "x",
-                x[row].contiguous().view(torch.int32),
-                tag,
-                row=row,
-            )
+        standins.fill_xin(scratch[rank], plan, x, step)
         shared_kernel[(plan.grid,)](
             scratch[rank],
             torch.full((1,), step, dtype=torch.int32, device="cuda"),
