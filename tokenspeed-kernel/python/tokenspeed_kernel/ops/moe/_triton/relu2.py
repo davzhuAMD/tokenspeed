@@ -272,13 +272,14 @@ def triton_relu2_moe_routes(
     tile_bound = min(routes, routes // block_rows + local_experts)
     activated = torch.empty((routes, intermediate), device=x.device, dtype=x.dtype)
     mxfp4 = up_scale is not None
-    # Wide MXFP4 K tiles keep more weight bytes in flight per program.
-    block_k = 512 if mxfp4 else 64
-    for inp, w, scale, out, routes_per_input, relu2 in (
-        (x, up, up_scale, activated, topk_ids.size(1), True),
-        (activated, down, down_scale, outputs, 1, False),
+    # Measured on gfx950 for MXFP4: the up projection streams 512-wide K
+    # tiles of 64 rows, the down projection 256-wide K tiles of 128 rows.
+    up_tile, down_tile = ((64, 512), (128, 256)) if mxfp4 else ((64, 64), (64, 64))
+    for inp, w, scale, out, routes_per_input, relu2, (block_n, block_k) in (
+        (x, up, up_scale, activated, topk_ids.size(1), True, up_tile),
+        (activated, down, down_scale, outputs, 1, False, down_tile),
     ):
-        _route_projection[(tile_bound * triton.cdiv(out.size(1), 64),)](
+        _route_projection[(tile_bound * triton.cdiv(out.size(1), block_n),)](
             inp,
             w,
             scale,
@@ -294,7 +295,7 @@ def triton_relu2_moe_routes(
             MXFP4=mxfp4,
             BLOCK_E=triton.next_power_of_2(local_experts),
             BLOCK_M=block_rows,
-            BLOCK_N=64,
+            BLOCK_N=block_n,
             BLOCK_K=block_k,
         )
     return outputs
