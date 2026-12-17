@@ -3958,6 +3958,31 @@ Taking over the A4W4 prep saves its launch but puts the sort after the
 routing, on the router's critical path, which gives back part of the saved
 launch.
 
+### gfx950 FP32 sigmoid router selection
+
+`gluon_sigmoid_bias_topk_fp32_gfx950` (`moe/sigmoid_bias_topk_fp32.py`)
+serves `sigmoid_bias_topk_fp32`, Ergo's router after its FP32 logits GEMM.
+
+#### Contract
+
+- Same arguments, checks and outputs as the portable Triton kernel
+  (`tokenspeed_kernel/ops/moe/_triton/sigmoid_bias_topk_fp32.py`): FP32
+  `[tokens, experts]` logits with contiguous rows (any row stride), an FP32
+  bias, `topk` a power of two up to 16; weights in the requested dtype and
+  int64 ids, slots in descending biased score with ties to the lower id.
+- Bit for bit the Triton kernel's result (and on ROCm the torch ops'): the
+  same libdevice `exp` and IEEE division for the sigmoid, the same selection
+  passes, the adjacent pairwise sum, no FMA contraction.
+- The token count is the grid size; the expert count and `topk` are
+  compile-time constants.
+
+#### Algorithm
+
+One wave selects one row, each lane holding consecutive experts, so every
+reduction stays inside the wave. Slot `s` lives in lane `s`, so each lane
+divides one weight. On MI350X (CUDA graph, 256 experts, top-8) it runs at
+0.97-1.00x the Triton kernel's time from 7 to 448 rows, 3.2-3.4 us.
+
 ### gfx950 softmax top-k routing
 
 `gluon_softmax_topk_gfx950` serves `moe_topk(score_function="softmax")`

@@ -26,7 +26,9 @@ launch: torch's FP32 sigmoid, biased top-k in descending order with ties to
 the lower id, the gathered scores summed as an adjacent pairwise tree (torch's
 ROCm order for eight slots), division by the sum plus 1e-20, the scaling
 factor, and one rounding to the weight dtype. On ROCm it equals the torch
-composition bit for bit.
+composition bit for bit. On gfx950 the Gluon solution
+`gluon_sigmoid_bias_topk_fp32_gfx950` runs the same steps (one wave a row), so
+its bits equal the Triton kernel's.
 
 ## Original block-scaled expert rows
 

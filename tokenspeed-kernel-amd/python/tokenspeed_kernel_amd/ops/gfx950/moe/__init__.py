@@ -27,6 +27,9 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.finalize import (
 from tokenspeed_kernel_amd.ops.gfx950.moe.router_gemv import (
     launch_gluon_router_sqrt_softplus_topk_gemv_gfx950,
 )
+from tokenspeed_kernel_amd.ops.gfx950.moe.sigmoid_bias_topk_fp32 import (
+    launch_gluon_sigmoid_bias_topk_fp32_gfx950,
+)
 from tokenspeed_kernel_amd.ops.gfx950.moe.softmax_topk import (
     launch_gluon_softmax_topk_gfx950,
 )
@@ -38,6 +41,7 @@ __all__ = [
     "gluon_moe_finalize_add_shared_supported_gfx950",
     "launch_gluon_moe_finalize_add_shared_gfx950",
     "launch_gluon_router_sqrt_softplus_topk_gemv_gfx950",
+    "launch_gluon_sigmoid_bias_topk_fp32_gfx950",
     "launch_gluon_softmax_topk_gfx950",
     "launch_gluon_sqrt_softplus_topk_gfx950",
 ]
