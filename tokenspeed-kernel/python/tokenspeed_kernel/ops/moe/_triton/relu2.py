@@ -223,7 +223,10 @@ def _plan_routes(
     sorted_routes = torch.empty(routes, dtype=torch.int32, device=device)
     starts = torch.empty(local_experts + 1, dtype=torch.int32, device=device)
     tile_ends = torch.empty(local_experts, dtype=torch.int32, device=device)
-    block_routes, block_hidden = 32, 1024
+    # Every block recounts all routes, so the plan's work grows with the route
+    # count times the number of blocks. Large (prefill) batches take wider
+    # route blocks, with narrower zeroed column chunks, to bound the block count.
+    block_routes, block_hidden = (32, 1024) if routes <= 4096 else (128, 256)
     _route_plan[(triton.cdiv(routes, block_routes), triton.cdiv(hidden, block_hidden))](
         topk_ids.reshape(-1).contiguous(),
         sorted_routes,

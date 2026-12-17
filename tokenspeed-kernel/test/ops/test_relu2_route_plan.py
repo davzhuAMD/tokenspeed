@@ -55,7 +55,8 @@ def test_route_plan_groups_local_routes_across_blocks(dtype):
     # 24 local experts leave the power-of-two expert lanes 24..31 unused; IDs
     # just above the local range must not land in them.
     experts, expert_start, top_k = 24, 40, 8
-    for tokens in (1, 7, 56, 131):
+    # 600 tokens exceed 4096 routes and take the wide plan blocks.
+    for tokens in (1, 7, 56, 131, 600):
         ids = torch.randint(expert_start - 8, expert_start + 40, (tokens, top_k))
         _check(ids.to(dtype=dtype, device="cuda"), expert_start, experts)
     # Every route on one expert spans several plan and count blocks and tiles.
