@@ -46,7 +46,10 @@ zero partials. No poll may leave a stuck record.
 The served variant runs through the kernel-boundary ops, as serving calls them
 (``prepare_ergo_layer`` from the regular modules' tensors, then
 ``ergo_layer_compile`` and ``ergo_layer_decode``): the binary without the
-parity check and the stuck-poll records, checked the same way.
+parity check and the stuck-poll records, checked the same way. The split
+runs the half as two launches around the regular path's EP8 experts
+(``relu2_moe_routes``, ``expert_norm_combine``), checked the same way: its
+routed partials are those ops' output.
 """
 
 from __future__ import annotations
@@ -416,8 +419,12 @@ def _check_launch(me, plan, scratch, w, z, h, h_out, a_out, next_gain, step, lay
 
 
 def _worker(
-    me: int, port: int, rows: int, chain: int, no_route_rank, served: bool
+    me: int, port: int, rows: int, chain: int, no_route_rank, mode: str
 ) -> None:
+    """``mode``: "test" (the launch with the parity check and stuck
+    records), "served" (through the kernel-boundary ops) or "split" (two
+    launches around the regular experts)."""
+    served = mode == "served"
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -452,9 +459,75 @@ def _worker(
         )
         step_t = torch.zeros(1, dtype=torch.int32, device=device)
 
+        # The split's hand-off buffers, one set a launch.
+        x_bufs = [
+            torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=device)
+            for _ in LAUNCHES
+        ]
+        id_bufs = [
+            torch.empty(rows, TOP_K, dtype=torch.int32, device=device) for _ in LAUNCHES
+        ]
+        weight_bufs = [torch.empty(rows, TOP_K, device=device) for _ in LAUNCHES]
+        routed_bufs = [torch.empty(rows, HIDDEN, device=device) for _ in LAUNCHES]
+
+        def split(i, h_in, h_out, a_out, compile_only):
+            step, lay = LAUNCHES[i]
+            w = weights[lay]
+            shared = dict(
+                scratch=scratch,
+                step=step_t,
+                peer_bases=group.bases,
+                layer=lay,
+                chain=chain,
+                trace_buf=None,
+                stuck_rec=rec.tensor,
+                check_parity=True,
+                compile_only=compile_only,
+            )
+            layer.launch_gluon_ergo_layer_front_gfx950(
+                w.packed,
+                z=z[i],
+                h=h_in,
+                x_out=x_bufs[i],
+                ids_out=id_bufs[i],
+                weights_out=weight_bufs[i],
+                **shared,
+            )
+            if not compile_only:
+                ids = id_bufs[i].long()
+                expert_norm_combine(
+                    relu2_moe_routes(
+                        x_bufs[i],
+                        ids,
+                        w.expert_start,
+                        w.up,
+                        w.down,
+                        w.up_scale,
+                        w.down_scale,
+                        output_dtype=torch.bfloat16,
+                    ),
+                    ids,
+                    weight_bufs[i],
+                    w.expert_gain,
+                    w.expert_start,
+                    EPS,
+                    out=routed_bufs[i],
+                )
+            layer.launch_gluon_ergo_layer_back_gfx950(
+                w.packed,
+                routed=routed_bufs[i],
+                h_out=h_out,
+                a_out=a_out,
+                next_gain=weights[1 - lay].input_gain[own].contiguous(),
+                **shared,
+            )
+
         def launch(i, h_in, h_out, a_out, compile_only=False):
             step, lay = LAUNCHES[i]
             step_t.fill_(step)
+            if mode == "split":
+                split(i, h_in, h_out, a_out, compile_only)
+                return
             operands = dict(
                 z=z[i],
                 h=h_in,
@@ -549,17 +622,31 @@ def _port() -> int:
 def test_layer_matches_the_regular_path_on_8_ranks(rows: int, chain: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    mp.spawn(_worker, args=(_port(), rows, chain, None, False), nprocs=WORLD, join=True)
+    mp.spawn(
+        _worker, args=(_port(), rows, chain, None, "test"), nprocs=WORLD, join=True
+    )
 
 
 @pytest.mark.parametrize("rows,chain", [(1, 1), (7, 7), (14, 7), (16, 1)])
 def test_served_layer_matches_the_regular_path_on_8_ranks(rows: int, chain: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    mp.spawn(_worker, args=(_port(), rows, chain, None, True), nprocs=WORLD, join=True)
+    mp.spawn(
+        _worker, args=(_port(), rows, chain, None, "served"), nprocs=WORLD, join=True
+    )
 
 
-def test_layer_with_a_rank_without_routes():
+@pytest.mark.parametrize("rows,chain", [(1, 1), (7, 7), (14, 7), (16, 1)])
+def test_split_layer_matches_the_regular_path_on_8_ranks(rows: int, chain: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    mp.spawn(_worker, args=(_port(), 7, 7, ZERO_RANK, False), nprocs=WORLD, join=True)
+    mp.spawn(
+        _worker, args=(_port(), rows, chain, None, "split"), nprocs=WORLD, join=True
+    )
+
+
+@pytest.mark.parametrize("mode", ["test", "split"])
+def test_layer_with_a_rank_without_routes(mode: str):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(_worker, args=(_port(), 7, 7, ZERO_RANK, mode), nprocs=WORLD, join=True)
