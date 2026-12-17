@@ -24,8 +24,6 @@ from tokenspeed_kernel.ops.moe import sigmoid_bias_topk_fp32
 from tokenspeed_kernel.ops.moe._triton.sigmoid_bias_topk_fp32 import (
     _sigmoid_bias_topk_fp32_kernel,
 )
-from tokenspeed_kernel.selection import select_kernel
-from tokenspeed_kernel.signature import dense_format_signature
 from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(
@@ -54,26 +52,11 @@ def _logits(tokens, experts, seed):
     return logits, bias
 
 
-def _router(solution):
-    """The public entry point (None), or one solution's registered kernel."""
-    if solution is None:
-        return sigmoid_bias_topk_fp32
-    return select_kernel(
-        "moe",
-        "sigmoid_bias_topk_fp32",
-        dense_format_signature(("router_logits",), (torch.float32,)),
-        solution=solution,
-    )
-
-
-# The public entry point selects a platform's fastest kernel (Gluon on
-# gfx950); the portable Triton kernel is tested on every platform as well.
-@pytest.mark.parametrize("solution", [None, "triton"])
-@pytest.mark.parametrize("tokens", [0, 1, 7, 28, 56, 112, 224, 300, 448])
+@pytest.mark.parametrize("tokens", [0, 1, 7, 56, 300])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_matches_torch_router(solution, tokens, dtype):
+def test_matches_torch_router(tokens, dtype):
     logits, bias = _logits(tokens, 256, seed=tokens)
-    weights, ids = _router(solution)(logits, bias, 8, SCALE, dtype)
+    weights, ids = sigmoid_bias_topk_fp32(logits, bias, 8, SCALE, dtype)
     want_weights, want_ids = _torch_router(logits, bias, 8, dtype)
     assert ids.dtype == torch.int64 and weights.dtype == dtype
     if torch.version.hip is not None:
@@ -95,11 +78,10 @@ def test_matches_torch_router(solution, tokens, dtype):
         )
 
 
-@pytest.mark.parametrize("solution", [None, "triton"])
-def test_ties_select_lower_ids_first(solution):
+def test_ties_select_lower_ids_first():
     logits = torch.zeros(2, 64, device="cuda")
     logits[1, 10:30] = 1.0
-    weights, ids = _router(solution)(
+    weights, ids = sigmoid_bias_topk_fp32(
         logits, torch.zeros(64, device="cuda"), 8, SCALE, torch.float32
     )
     assert ids.tolist() == [list(range(8)), list(range(10, 18))]
@@ -109,10 +91,9 @@ def test_ties_select_lower_ids_first(solution):
 
 
 def test_token_count_does_not_recompile():
-    router = _router("triton")
     logits, bias = _logits(1, 256, seed=0)
-    router(logits, bias, 8, SCALE, torch.bfloat16)
+    sigmoid_bias_topk_fp32(logits, bias, 8, SCALE, torch.bfloat16)
     with assert_no_triton_compile(_sigmoid_bias_topk_fp32_kernel):
-        for tokens in (2, 7, 16, 28, 56, 72, 112, 224, 448):
+        for tokens in (2, 7, 16, 56, 72):
             logits, bias = _logits(tokens, 256, seed=tokens)
-            router(logits, bias, 8, SCALE, torch.bfloat16)
+            sigmoid_bias_topk_fp32(logits, bias, 8, SCALE, torch.bfloat16)

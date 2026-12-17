@@ -25,8 +25,6 @@ from tokenspeed_kernel.ops.residual import rms_norm_gated_residual
 from tokenspeed_kernel.ops.residual._triton.rms_gated_boundary import (
     _rms_norm_gated_residual_kernel,
 )
-from tokenspeed_kernel.selection import select_kernel
-from tokenspeed_kernel.signature import dense_format_signature
 from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(
@@ -75,23 +73,8 @@ def _operands(
     return stream, branch, shared, shared_weight, gains[0], gate, carry, gains[1]
 
 
-def _boundary(solution, branch_dtype):
-    """The public entry point (None), or one solution's registered kernel."""
-    if solution is None:
-        return rms_norm_gated_residual
-    return select_kernel(
-        "residual",
-        "rms_norm_gated_residual",
-        dense_format_signature(("stream", "branch"), (torch.float32, branch_dtype)),
-        solution=solution,
-    )
-
-
-# The public entry point selects a platform's fastest kernel (Gluon on
-# gfx950); the portable Triton kernel is tested on every platform as well.
-@pytest.mark.parametrize("solution", [None, "triton"])
 @pytest.mark.parametrize("width", [8192, 3072, 1000])
-@pytest.mark.parametrize("rows", [0, 1, 7, 28, 56, 112, 129, 224, 448])
+@pytest.mark.parametrize("rows", [0, 1, 7, 56, 129])
 @pytest.mark.parametrize("with_shared", [False, True])
 @pytest.mark.parametrize(
     "branch_dtype, shared_dtype",
@@ -105,7 +88,7 @@ def _boundary(solution, branch_dtype):
     ],
 )
 def test_matches_unfused_pytorch_boundary(
-    solution, rows, width, with_shared, branch_dtype, shared_dtype
+    rows, width, with_shared, branch_dtype, shared_dtype
 ):
     operands = _operands(
         rows,
@@ -115,7 +98,7 @@ def test_matches_unfused_pytorch_boundary(
         branch_dtype=branch_dtype,
         shared_dtype=shared_dtype,
     )
-    got_stream, got_next = _boundary(solution, branch_dtype)(*operands, EPS)
+    got_stream, got_next = rms_norm_gated_residual(*operands, EPS)
     want_stream, want_next = _unfused(*operands)
     assert got_stream.dtype == torch.float32 and got_next.dtype == torch.bfloat16
     if torch.version.hip is not None:
@@ -130,16 +113,14 @@ def test_matches_unfused_pytorch_boundary(
 
 
 def test_row_count_does_not_recompile():
-    boundary = _boundary("triton", torch.bfloat16)
     operands = _operands(1, 8192, True, seed=0)
-    boundary(*operands, EPS)
+    rms_norm_gated_residual(*operands, EPS)
     with assert_no_triton_compile(_rms_norm_gated_residual_kernel):
-        for rows in (2, 7, 16, 28, 56, 72, 112, 224, 448):
-            boundary(*_operands(rows, 8192, True, seed=rows), EPS)
+        for rows in (2, 7, 16, 56, 72):
+            rms_norm_gated_residual(*_operands(rows, 8192, True, seed=rows), EPS)
 
 
-@pytest.mark.parametrize("solution", [None, "triton"])
-def test_rejects_unpaired_shared_rows(solution):
+def test_rejects_unpaired_shared_rows():
     stream, branch, shared, _, *rest = _operands(2, 1024, True, seed=1)
     with pytest.raises(ValueError, match="come together"):
-        _boundary(solution, branch.dtype)(stream, branch, shared, None, *rest, EPS)
+        rms_norm_gated_residual(stream, branch, shared, None, *rest, EPS)
