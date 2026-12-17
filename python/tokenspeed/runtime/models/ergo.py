@@ -26,6 +26,7 @@ import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.attention.prologue import HeadNorm
 from tokenspeed_kernel.ops.gemm import mm
+from tokenspeed_kernel.ops.residual import rms_norm_gated_residual
 from torch import nn
 
 from tokenspeed.runtime.configs.ergo_config import ErgoConfig
@@ -44,7 +45,10 @@ from tokenspeed.runtime.layers.paged_attention import (
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.layers.rotary_embedding import RotaryEmbedding
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
+from tokenspeed.runtime.model_loader.weight_utils import (
+    bind_or_copy,
+    default_weight_loader,
+)
 from tokenspeed.runtime.models.base import BaseCausalLM
 from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.models.ergo_moe import ErgoRoutedExperts
@@ -74,21 +78,68 @@ class ErgoRMSNorm(nn.Module):
 class ErgoResidualGate(nn.Module):
     """Mix a normalized branch and FP32 residual with a gate per channel.
 
+    One fused launch normalizes the branch, updates the residual and
+    normalizes the result for the next projection (``rms_norm_gated_residual``)
+    with the rounding of the unfused FP32 ops.
+
     Attributes:
         scale: Learned logits. Their sigmoid weights the branch, and the
             complementary coefficient ``sqrt(1 - sigmoid(scale)**2)`` weights
             the incoming residual.
+        eps: Epsilon of the norms around the gate.
+        branch_coefficient, stream_coefficient: FP32 ``sigmoid(scale)`` and
+            its complement, derived from ``scale`` after each load, or None
+            before the first load.
     """
 
-    def __init__(self, hidden_size: int):
+    def __init__(self, hidden_size: int, eps: float):
         super().__init__()
         self.scale = nn.Parameter(torch.empty(hidden_size, dtype=torch.float32))
+        self.eps = eps
+        self.branch_coefficient: torch.Tensor | None = None
+        self.stream_coefficient: torch.Tensor | None = None
 
-    def forward(self, branch: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
-        gate = self.scale.sigmoid()
+    def refresh_coefficients(self) -> None:
+        """Derive the gate coefficients from the loaded logits in place."""
+        gate = self.scale.detach().sigmoid()
         # Stable sqrt(1 - gate**2) when sigmoid rounds to one.
-        carry = (1 + gate).sqrt() * (-0.5 * F.softplus(self.scale)).exp()
-        return gate * branch + carry * residual
+        carry = (1 + gate).sqrt() * (-0.5 * F.softplus(self.scale.detach())).exp()
+        self.branch_coefficient = bind_or_copy(self.branch_coefficient, gate)
+        self.stream_coefficient = bind_or_copy(self.stream_coefficient, carry)
+
+    def forward(
+        self,
+        residual: torch.Tensor,
+        branch: torch.Tensor,
+        shared: torch.Tensor | None,
+        shared_norm: ErgoRMSNorm | None,
+        branch_norm: ErgoRMSNorm,
+        next_norm: ErgoRMSNorm,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the updated FP32 residual and the next BF16 input.
+
+        Args:
+            residual: FP32 residual rows entering the gate.
+            branch: BF16 branch output.
+            shared: BF16 shared-expert rows that ``shared_norm`` normalizes
+                and the branch adds in BF16, or None.
+            shared_norm: Norm of ``shared``; None exactly when it is None.
+            branch_norm: Norm applied to the branch before gating.
+            next_norm: Input norm of the next attention or of the final head.
+        """
+        if self.branch_coefficient is None or self.stream_coefficient is None:
+            raise RuntimeError("Ergo gate coefficients are derived after loading")
+        return rms_norm_gated_residual(
+            residual,
+            branch,
+            shared,
+            shared_norm.weight if shared_norm is not None else None,
+            branch_norm.weight,
+            self.branch_coefficient,
+            self.stream_coefficient,
+            next_norm.weight,
+            self.eps,
+        )
 
 
 class ErgoRotaryEmbedding(RotaryEmbedding):
@@ -254,9 +305,14 @@ class ErgoMoE(nn.Module):
         self.shared_norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.routed = ErgoRoutedExperts(config, mapping, mxfp4=mxfp4)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        shared = self.shared_norm(self.shared(x)).to(x.dtype)
-        return self.routed(x) + shared
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the BF16 routed sum and the unnormalized shared-expert rows.
+
+        The layer boundary normalizes the shared rows with ``shared_norm``,
+        rounds them to BF16 and adds them to the routed sum.
+        """
+        shared = self.shared(x)
+        return self.routed(x), shared
 
 
 class ErgoDecoderLayer(nn.Module):
@@ -287,7 +343,7 @@ class ErgoDecoderLayer(nn.Module):
             config, mapping, layer_id, add_prefix("attention", prefix), rotary
         )
         self.post_attention_norm = ErgoRMSNorm(hidden, eps)
-        self.post_attention_residual = ErgoResidualGate(hidden)
+        self.post_attention_residual = ErgoResidualGate(hidden, eps)
         self.ffn_norm = ErgoRMSNorm(hidden, eps)
         ffn_prefix = add_prefix("feed_forward", prefix)
         self.feed_forward = (
@@ -296,18 +352,33 @@ class ErgoDecoderLayer(nn.Module):
             else ErgoMoE(config, mapping, ffn_prefix, mxfp4=mxfp4)
         )
         self.post_ffn_norm = ErgoRMSNorm(hidden, eps)
-        self.post_ffn_residual = ErgoResidualGate(hidden)
+        self.post_ffn_residual = ErgoResidualGate(hidden, eps)
 
     def forward(
-        self, residual: torch.Tensor, positions: torch.Tensor, ctx: ForwardContext
-    ) -> torch.Tensor:
-        hidden = self.attention_norm(residual).to(torch.bfloat16)
+        self,
+        residual: torch.Tensor,
+        hidden: torch.Tensor,
+        positions: torch.Tensor,
+        ctx: ForwardContext,
+        next_norm: ErgoRMSNorm,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one layer on ``hidden``, the BF16 ``attention_norm`` of ``residual``.
+
+        Returns the FP32 residual leaving the layer and ``next_norm`` of it
+        in BF16, the input of the next layer or of the vocabulary head.
+        """
         attended = self.attention(hidden, positions, ctx)
-        residual = self.post_attention_residual(
-            self.post_attention_norm(attended), residual
+        residual, hidden = self.post_attention_residual(
+            residual, attended, None, None, self.post_attention_norm, self.ffn_norm
         )
-        projected = self.feed_forward(self.ffn_norm(residual).to(torch.bfloat16))
-        return self.post_ffn_residual(self.post_ffn_norm(projected), residual)
+        if isinstance(self.feed_forward, ErgoMoE):
+            branch, shared = self.feed_forward(hidden)
+            shared_norm = self.feed_forward.shared_norm
+        else:
+            branch, shared, shared_norm = self.feed_forward(hidden), None, None
+        return self.post_ffn_residual(
+            residual, branch, shared, shared_norm, self.post_ffn_norm, next_norm
+        )
 
 
 class ErgoModel(nn.Module):
@@ -415,9 +486,16 @@ class ErgoModel(nn.Module):
             if input_embeds is None
             else input_embeds.float()
         )
+        # Each layer boundary also applies the next input norm.
+        hidden = self.layers[0].attention_norm(residual).to(torch.bfloat16)
         taps = []
         for i, layer in enumerate(self.layers):
-            residual = layer(residual, positions, ctx)
+            next_norm = (
+                self.layers[i + 1].attention_norm
+                if i + 1 < len(self.layers)
+                else self.norm
+            )
+            residual, hidden = layer(residual, hidden, positions, ctx, next_norm)
             # The base capture API numbers the residual entering the next layer.
             capture_id = i + 1 if i + 1 < len(self.layers) else len(self.layers) + 1
             if capture_id in self.layers_to_capture:
@@ -429,7 +507,7 @@ class ErgoModel(nn.Module):
                         capture_id,
                         taps,
                     )
-        return self.norm(residual).to(torch.bfloat16), taps or None
+        return hidden, taps or None
 
 
 class ErgoLogitsProcessor(LogitsProcessor):
@@ -512,7 +590,13 @@ class ErgoForCausalLM(BaseCausalLM):
             missing = parameters.keys() - loaded
             if missing:
                 raise ValueError(f"Missing Ergo checkpoint tensors: {sorted(missing)}")
+        self.post_load_weights()
         return loaded
+
+    def post_load_weights(self) -> None:
+        for layer in self.model.layers:
+            layer.post_attention_residual.refresh_coefficients()
+            layer.post_ffn_residual.refresh_coefficients()
 
 
 EntryClass = ErgoForCausalLM

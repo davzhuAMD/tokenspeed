@@ -75,6 +75,18 @@ rank 256 (Qwen4-35B-A3B), or 6.9 MiB at width 2,560 and rank 320.
 The fused reduction changes BF16 rounding and
 can change greedy tokens. Exact-numerics execution retains the standard mixer.
 
+## Output-gain RMSNorm boundary
+
+`rms_norm_gated_residual` fuses an Ergo-style layer boundary into one row
+program: an optional shared-expert RMSNorm added to the branch in BF16, the
+branch RMSNorm, the per-channel gate on the FP32 stream with precomputed
+coefficients, and the next input's RMSNorm rounded to BF16. Gains multiply
+after the normalization, in FP32, as `F.rms_norm` applies them. Each mean
+square adds its squares in the order of PyTorch's vectorized FP32 RMSNorm on
+ROCm (256 threads of 4-value vectors, a wave64 shuffle tree, then a halving
+tree over the four waves), so ROCm results equal the unfused torch ops bit
+for bit. Products and sums round separately (no FMA contraction).
+
 ## Engram gate
 
 `normalized_dot_gate` uses a shared Triton kernel on NVIDIA, AMD and Ascend.

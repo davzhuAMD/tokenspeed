@@ -168,6 +168,66 @@ def post_norm_residual_pre_norm(
     )
 
 
+def rms_norm_gated_residual(
+    stream: torch.Tensor,
+    branch: torch.Tensor,
+    shared: torch.Tensor | None,
+    shared_weight: torch.Tensor | None,
+    branch_weight: torch.Tensor,
+    branch_coefficient: torch.Tensor,
+    stream_coefficient: torch.Tensor,
+    next_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse a sandwich-norm layer boundary with output-gain FP32 RMSNorms.
+
+    In FP32, with every product and sum rounded separately::
+
+        branch = bf16(branch + bf16(rms_norm(shared) * shared_weight))  # with shared
+        new_stream = branch_coefficient * (rms_norm(branch) * branch_weight)
+                     + stream_coefficient * stream
+        next_input = bf16(rms_norm(new_stream) * next_weight)
+
+    where ``rms_norm(x) = rsqrt(mean(x**2) + eps) * x`` and each gain
+    multiplies last, as ``F.rms_norm`` does. Each mean square adds its squares
+    in the order of PyTorch's vectorized FP32 RMSNorm on ROCm, so there the
+    result matches the unfused PyTorch composition bitwise.
+
+    Args:
+        stream: FP32 residual stream ``[rows, width]``.
+        branch: BF16 branch output ``[rows, width]``.
+        shared: BF16 rows ``[rows, width]`` normalized and added to the branch
+            in BF16 before its norm, or None.
+        shared_weight: FP32 gain ``[width]`` of the ``shared`` norm; None
+            exactly when ``shared`` is None.
+        branch_weight: FP32 gain ``[width]`` of the branch norm.
+        branch_coefficient: FP32 ``[width]`` weight of the normalized branch.
+        stream_coefficient: FP32 ``[width]`` weight of the incoming stream.
+        next_weight: FP32 gain ``[width]`` of the norm of the next input.
+        eps: Term added to each mean square.
+
+    Returns:
+        ``(new_stream, next_input)``: the FP32 stream and the BF16 normalized
+        rows for the next projection, both ``[rows, width]``.
+    """
+    kernel = select_kernel(
+        "residual",
+        "rms_norm_gated_residual",
+        dense_format_signature(("stream", "branch"), (stream.dtype, branch.dtype)),
+    )
+    return kernel(
+        stream,
+        branch,
+        shared,
+        shared_weight,
+        branch_weight,
+        branch_coefficient,
+        stream_coefficient,
+        next_weight,
+        eps,
+    )
+
+
 def post_norm_residual_pre_norm_bf16(
     stream: torch.Tensor,
     branch: torch.Tensor,
@@ -307,4 +367,5 @@ __all__ = [
     "post_norm_residual_pre_norm",
     "post_norm_residual_pre_norm_bf16",
     "residual_gate_coefficients",
+    "rms_norm_gated_residual",
 ]

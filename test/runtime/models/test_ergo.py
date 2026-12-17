@@ -511,6 +511,105 @@ def test_incomplete_startup_checkpoint_and_partial_live_update():
     torch.testing.assert_close(model.lm_head.weight, -weights["output.weight"])
 
 
+def _gate_coefficients(scale):
+    # The unfused gate's per-forward expressions.
+    gate = scale.sigmoid()
+    return gate, (1 + gate).sqrt() * (-0.5 * F.softplus(scale)).exp()
+
+
+def test_residual_gate_coefficients_follow_live_updates():
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+    from tokenspeed.runtime.models.base.weight_update import weight_update_session
+    from tokenspeed.runtime.models.ergo import ErgoForCausalLM
+
+    config = _config()
+    weights = _weights(config)
+    with set_default_torch_dtype(torch.bfloat16):
+        model = ErgoForCausalLM(
+            config, Mapping(rank=0, world_size=1), quant_config=None
+        )
+    model.load_weights(weights.items())
+    for i, layer in enumerate(model.model.layers):
+        for name in ("post_attention_residual", "post_ffn_residual"):
+            gate = getattr(layer, name)
+            want = _gate_coefficients(weights[f"layers.{i}.{name}.scale"])
+            got = (gate.branch_coefficient, gate.stream_coefficient)
+            for g, w in zip(got, want, strict=True):
+                torch.testing.assert_close(g, w, atol=0, rtol=0)
+
+    gate = model.model.layers[1].post_ffn_residual
+    addresses = (gate.branch_coefficient.data_ptr(), gate.stream_coefficient.data_ptr())
+    scale = -2 * weights["layers.1.post_ffn_residual.scale"]
+    with weight_update_session([model], require_complete=False, cpu_group=None):
+        model.load_weights([("layers.1.post_ffn_residual.scale", scale)])
+    # Captured graphs keep reading the same coefficient storage.
+    assert (
+        gate.branch_coefficient.data_ptr(),
+        gate.stream_coefficient.data_ptr(),
+    ) == addresses
+    for g, w in zip(
+        (gate.branch_coefficient, gate.stream_coefficient),
+        _gate_coefficients(scale),
+        strict=True,
+    ):
+        torch.testing.assert_close(g, w, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_residual_gate_matches_unfused_boundary(with_shared):
+    from tokenspeed.runtime.models.ergo import ErgoResidualGate, ErgoRMSNorm
+
+    hidden, eps, rows = 8192, 1e-12, 7
+    rng = torch.Generator(device="cuda").manual_seed(int(with_shared))
+
+    def rand(*shape):
+        return torch.randn(shape, generator=rng, device="cuda")
+
+    norms = []
+    for _ in range(3):
+        norm = ErgoRMSNorm(hidden, eps).cuda()
+        norm.weight.data.copy_(1 + 0.2 * rand(hidden))
+        norms.append(norm)
+    shared_norm, branch_norm, next_norm = norms
+    gate = ErgoResidualGate(hidden, eps).cuda()
+    gate.scale.data.copy_(4 * rand(hidden))
+    gate.refresh_coefficients()
+    residual = 30 * rand(rows, hidden)
+    branch = (3 * rand(rows, hidden)).bfloat16()
+    shared = (0.5 * rand(rows, hidden)).bfloat16() if with_shared else None
+
+    def rms(norm, x):
+        return F.rms_norm(x.float(), (hidden,), norm.weight, eps)
+
+    # The unfused layer: shared norm and BF16 add in ErgoMoE, branch norm,
+    # gate, then the next layer's input norm.
+    total = branch + rms(shared_norm, shared).bfloat16() if with_shared else branch
+    coefficient, carry = _gate_coefficients(gate.scale)
+    want_residual = coefficient * rms(branch_norm, total) + carry * residual
+    want_next = rms(next_norm, want_residual).bfloat16()
+    with torch.inference_mode():
+        got_residual, got_next = gate(
+            residual,
+            branch,
+            shared,
+            shared_norm if with_shared else None,
+            branch_norm,
+            next_norm,
+        )
+    exact = torch.version.hip is not None
+    torch.testing.assert_close(
+        got_residual,
+        want_residual,
+        atol=0 if exact else 1e-6,
+        rtol=0 if exact else 1e-6,
+    )
+    torch.testing.assert_close(
+        got_next.float(), want_next.float(), atol=0, rtol=0 if exact else 2**-7
+    )
+
+
 def test_interleaved_rope_at_end_of_million_token_context():
     from tokenspeed.runtime.models.ergo import ErgoRotaryEmbedding
 

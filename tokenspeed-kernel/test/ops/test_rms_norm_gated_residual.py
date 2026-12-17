@@ -1,0 +1,99 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+import pytest
+import torch
+import torch.nn.functional as F
+from tokenspeed_kernel.ops.residual import rms_norm_gated_residual
+from tokenspeed_kernel.ops.residual._triton.rms_gated_boundary import (
+    _rms_norm_gated_residual_kernel,
+)
+from utils import assert_no_triton_compile
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="the boundary kernel needs a GPU"
+)
+
+EPS = 1e-12
+
+
+def _unfused(
+    stream, branch, shared, shared_weight, branch_weight, gate, carry, next_weight
+):
+    """The PyTorch composition the fused boundary replaces, op for op."""
+    width = (stream.size(1),)
+    if shared is not None:
+        branch = branch + F.rms_norm(shared.float(), width, shared_weight, EPS).to(
+            torch.bfloat16
+        )
+    normalized = F.rms_norm(branch.float(), width, branch_weight, EPS)
+    stream = gate * normalized + carry * stream
+    return stream, F.rms_norm(stream, width, next_weight, EPS).to(torch.bfloat16)
+
+
+def _operands(rows, width, with_shared, seed):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+
+    def normal(*shape, scale=1.0):
+        return torch.randn(*shape, device="cuda", generator=generator) * scale
+
+    # Rows of very different magnitudes, as residual streams grow with depth.
+    stream = normal(rows, width) * normal(rows, 1).abs().mul(40).add(0.1)
+    branch = normal(rows, width, scale=3.0).to(torch.bfloat16)
+    shared = normal(rows, width, scale=0.5).to(torch.bfloat16) if with_shared else None
+    gains = [1 + normal(width, scale=0.2) for _ in range(3)]
+    shared_weight = 1 + normal(width, scale=0.2) if with_shared else None
+    scale = normal(width, scale=4.0)
+    gate = scale.sigmoid()
+    carry = (1 + gate).sqrt() * (-0.5 * F.softplus(scale)).exp()
+    return stream, branch, shared, shared_weight, gains[0], gate, carry, gains[1]
+
+
+@pytest.mark.parametrize("width", [8192, 3072, 1000])
+@pytest.mark.parametrize("rows", [0, 1, 7, 56, 129])
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_matches_unfused_pytorch_boundary(rows, width, with_shared):
+    operands = _operands(rows, width, with_shared, seed=rows * 7 + width)
+    got_stream, got_next = rms_norm_gated_residual(*operands, EPS)
+    want_stream, want_next = _unfused(*operands)
+    assert got_stream.dtype == torch.float32 and got_next.dtype == torch.bfloat16
+    if torch.version.hip is not None:
+        # The kernel adds squares in the order of ROCm's F.rms_norm.
+        torch.testing.assert_close(got_stream, want_stream, atol=0, rtol=0)
+        torch.testing.assert_close(got_next, want_next, atol=0, rtol=0)
+    else:
+        torch.testing.assert_close(got_stream, want_stream, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(
+            got_next.float(), want_next.float(), atol=0, rtol=2**-7
+        )
+
+
+def test_row_count_does_not_recompile():
+    operands = _operands(1, 8192, True, seed=0)
+    rms_norm_gated_residual(*operands, EPS)
+    with assert_no_triton_compile(_rms_norm_gated_residual_kernel):
+        for rows in (2, 7, 16, 56, 72):
+            rms_norm_gated_residual(*_operands(rows, 8192, True, seed=rows), EPS)
+
+
+def test_rejects_unpaired_shared_rows():
+    stream, branch, shared, _, *rest = _operands(2, 1024, True, seed=1)
+    with pytest.raises(ValueError, match="come together"):
+        rms_norm_gated_residual(stream, branch, shared, None, *rest, EPS)

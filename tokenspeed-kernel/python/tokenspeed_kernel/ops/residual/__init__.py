@@ -1568,6 +1568,7 @@ import tokenspeed_kernel.ops.residual.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._cute_dsl.gated_boundary  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._triton.gated_boundary  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._triton.gated_boundary_fp8  # noqa: E402,F401
+import tokenspeed_kernel.ops.residual._triton.rms_gated_boundary  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.cute_fused  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.deep_gemm  # noqa: E402,F401
@@ -1583,6 +1584,7 @@ from tokenspeed_kernel.ops.residual.gated_boundary import (  # noqa: E402
     post_norm_residual_pre_norm_bf16,
     post_norm_residual_pre_norm_bf16_fp8,
     residual_gate_coefficients,
+    rms_norm_gated_residual,
 )
 
 # isort: on
@@ -1609,6 +1611,7 @@ __all__ = [
     "prepare_mhc_decode_weight",
     "prepare_mhc_shifted_weight",
     "residual_gate_coefficients",
+    "rms_norm_gated_residual",
     "set_gated_residual_workspace_region",
     "try_gated_residual_prefill",
     "try_mhc_decode_boundary",
