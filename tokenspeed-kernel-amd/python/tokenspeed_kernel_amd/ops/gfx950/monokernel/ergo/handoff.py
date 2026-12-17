@@ -22,31 +22,45 @@
 around the regular path's routed experts.
 
 The front launch runs o_proj, the attention boundary, the router and top-8
-and the shared expert. The regular path's EP8 experts (``relu2_moe_routes``,
-``expert_norm_combine``) then run on the front launch's FFN input and top-8.
-The back launch runs the FFN boundary on their FP32 local sum. These stages
-carry the values across:
+and the shared expert's up projection. The regular path's EP8 expert
+projections (``relu2_moe_routes``) then run on the front launch's FFN input
+and top-8. The back launch normalizes and sums their routes, then runs the
+FFN boundary. These stages carry the values across:
 
 * xcopy (front), 8 tasks a row, one per owner rank: waits for that owner's 8
   ``xflag`` flags of the row and copies its 1024 columns of the FFN input
   from ``xin`` into ``x_out`` (BF16 ``[rows, 8192]``, global memory).
 * rcopy (front), one task a row: the row's top-8 from ``route`` into
-  ``ids_out`` (int32 ``[rows, 8]``) and ``weights_out`` (FP32 ``[rows, 8]``).
-* rsum (back), 8 tasks a row, one per owner rank: this rank's FP32 routed
-  local sum of the owner's 1024 columns (the regular experts' output, read
-  from global memory) put into the owner's ``red2`` as kind 1, as the
-  in-launch experts' ecomb puts it.
+  ``topk_ids`` (int64 ``[rows, 8]``, the regular top-k's id dtype, so the
+  experts take them without a cast) and ``topk_weights`` (FP32
+  ``[rows, 8]``).
+* rplan (front), one task: the route table of the rank's experts that the
+  regular projections (``project_relu2_moe_routes_gfx950``) read, so they
+  run without their plan launch. It is ``plan_relu2_routes_gfx950``'s
+  output bit for bit, for ``relu2_routes_block_rows`` row tiles: the local
+  routes sorted by expert and then by route index (``sorted_routes``), each
+  expert's start in that order (``expert_starts``, 33 entries) and its
+  exclusive end in the grid of row tiles (``tile_ends``). It zeroes no
+  route rows: rsum reads only the local routes.
+* rsum (back), 8 tasks a row, one per owner rank: the owner's 1024 columns
+  of this rank's FP32 routed local sum, ``expert_norm_combine`` of the
+  routes bit for bit, put into the owner's ``red2`` as kind 1, as the
+  in-launch experts' ecomb puts it. Spread over 8 tasks a row, the norm and
+  the sum take no launch of their own.
 
 The same ``copy_published`` copies the FFN boundary's next input (``xout``).
 """
 
 from __future__ import annotations
 
+from tokenspeed_kernel_amd import _extern
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.dims import (
     HIDDEN,
+    LOCAL_EXPERTS,
     OWNED,
+    RMS_EPS,
     TOP_K,
     WORLD,
 )
@@ -56,11 +70,13 @@ TASKS = gl.constexpr(8)  # flags a row of one owner: its boundary tasks
 ROUTED_KIND = gl.constexpr(1)  # red2 kind of the routed local sum
 
 
-def front_stages(base: int, rows: int) -> tuple[Stage, ...]:
-    """xcopy and rcopy of ``rows`` token rows, task 0 of each on CTA ``base``."""
+def front_stages(base: int, plan_base: int, rows: int) -> tuple[Stage, ...]:
+    """xcopy and rcopy of ``rows`` token rows, task 0 of each on CTA
+    ``base``, and rplan's one task on CTA ``plan_base``."""
     return (
         Stage("xcopy", int(WORLD) * rows, base, reads=("xin", "xflag"), writes=()),
         Stage("rcopy", rows, base, reads=("route",), writes=()),
+        Stage("rplan", 1, plan_base, reads=("route",), writes=()),
     )
 
 
@@ -97,33 +113,159 @@ def xcopy_stage(mb, task, x_out, STAGE: gl.constexpr):
 
 
 @gluon.jit
-def rcopy_stage(mb, task, ids_out, weights_out, STAGE: gl.constexpr):
+def rcopy_stage(mb, task, topk_ids, topk_weights, STAGE: gl.constexpr):
     """Task ``task`` of rcopy: row ``task``'s top-8 ids and weights."""
     mb.stamp(STAGE, trace.START)
     mb = mb.row(task)
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
     k = gl.arange(0, TOP_K, lanes)
     ids, weights = mb.poll_many(("route", "route"), (k, TOP_K + k))
-    gl.store(ids_out + task * TOP_K + k, ids)
-    gl.store(weights_out + task * TOP_K + k, weights.to(gl.float32, bitcast=True))
+    gl.store(topk_ids + task * TOP_K + k, ids.to(gl.int64))
+    gl.store(topk_weights + task * TOP_K + k, weights.to(gl.float32, bitcast=True))
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.constexpr_function
+def _route_block(routes):
+    """Routes of the table's one pass: ``routes`` rounded up to a power of
+    two."""
+    return 1 << (routes - 1).bit_length()
+
+
+@gluon.jit
+def rplan_stage(
+    mb,
+    sorted_routes,
+    expert_starts,
+    tile_ends,
+    RANK: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """rplan's one task: the route table of the launch's top-8 on the rank's
+    experts (see the module docstring), as ``plan_relu2_routes_gfx950``
+    computes it for ``BLOCK_M``-row tiles.
+
+    Args:
+        sorted_routes: int32 ``[>= rows * 8]``: the local routes' flattened
+            indices (``8 row + slot``), by local expert, then by route.
+        expert_starts: int32 ``[33]``: each local expert's first entry in
+            ``sorted_routes``, then the local route count.
+        tile_ends: int32 ``[32]``: each local expert's exclusive end in the
+            grid of ``BLOCK_M``-row tiles.
+    """
+    mb.stamp(STAGE, trace.START)
+    nw: gl.constexpr = gl.num_warps()
+    ROWS: gl.constexpr = schedule.rows(mb.plan)
+    ROUTES: gl.constexpr = ROWS * TOP_K
+    BLOCK_R: gl.constexpr = _route_block(ROUTES)
+    # [route, local expert] hits: the 32 experts along the lanes, the routes
+    # over the lane pairs and the waves.
+    hl: gl.constexpr = gl.BlockedLayout([1, 1], [2, 32], [nw, 1], [1, 0])
+    q = gl.arange(0, BLOCK_R, gl.SliceLayout(1, hl))
+    # Route q is slot q % 8 of row q // 8's route; routes past the launch's
+    # poll its last row again (the padding of Mailbox.row_offset).
+    row = gl.minimum(q // TOP_K, ROWS - 1)
+    ids = mb.poll_pairs(
+        (row * schedule.row_pairs(mb.plan) + mb.pairs("route", q % TOP_K),)
+    )[0]
+    expert = ids - RANK * LOCAL_EXPERTS
+    local = (q < ROUTES) & (expert >= 0) & (expert < LOCAL_EXPERTS)
+    el: gl.constexpr = gl.SliceLayout(0, hl)
+    e = gl.arange(0, LOCAL_EXPERTS, el)
+    hits = ((expert[:, None] == e[None, :]) & local[:, None]).to(gl.int32)
+    # Per-expert scans on a 1-D layout (a slice layout's scan does not
+    # lower), as the regular plan runs them.
+    vl: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
+    counts = gl.convert_layout(gl.sum(hits, 0), vl)
+    starts = gl.cumsum(counts, 0) - counts
+    ev = gl.arange(0, LOCAL_EXPERTS, vl)
+    gl.store(expert_starts + ev, starts)
+    gl.store(expert_starts + LOCAL_EXPERTS, gl.sum(counts, 0))
+    gl.store(tile_ends + ev, gl.cumsum((counts + BLOCK_M - 1) // BLOCK_M, 0))
+    # A local route's entry: its expert's start plus the expert's routes
+    # before it.
+    starts = gl.convert_layout(starts, el)
+    entry = gl.sum((gl.cumsum(hits, 0) - hits + starts[None, :]) * hits, 1)
+    gl.store(sorted_routes + entry, q, mask=local)
     mb.stamp(STAGE, trace.END)
 
 
 @gluon.jit
-def rsum_stage(mb, task, routed, RANK: gl.constexpr, STAGE: gl.constexpr):
+def rsum_stage(
+    mb,
+    task,
+    routes,
+    topk_ids,
+    topk_weights,
+    gain,
+    RANK: gl.constexpr,
+    STAGE: gl.constexpr,
+):
     """Task ``task`` of rsum: owner rank ``task % 8``'s 1024 columns of row
-    ``task // 8`` of this rank's routed local sum ``routed`` (FP32 ``[rows,
-    8192]``, written by an earlier launch on this GPU) into the owner's
-    ``red2``."""
+    ``task // 8`` of this rank's routed local sum into the owner's ``red2``.
+
+    The sum is ``expert_norm_combine``'s, bit for bit. Each route of one of
+    the rank's experts rounds to BF16, is RMS-normalized over its 8192
+    columns with that expert's gain and rounds to BF16 again; the routes are
+    weighted and summed in FP32 in slot order.
+
+    Args:
+        routes: BF16 ``[rows * 8, 8192]``, ``relu2_moe_routes``' output (an
+            earlier launch on this GPU): route ``8 row + slot``.
+        topk_ids, topk_weights: int64 and FP32 ``[rows, 8]``, the routes'
+            expert ids and weights (rcopy's).
+        gain: FP32 ``[32, 8192]``, the rank's experts' output-norm gains.
+    """
     mb.stamp(STAGE, trace.START)
     row, owner, _ = schedule.row_task(mb.plan, task, WORLD)
     mb = mb.row(row)
     nw: gl.constexpr = gl.num_warps()
-    cl: gl.constexpr = gl.BlockedLayout([OWNED // (64 * nw)], [64], [nw], [0])
-    c = gl.arange(0, OWNED, cl)
-    values = gl.load(routed + row * HIDDEN + owner * OWNED + c)
+    # The mean square of every route, two routes at a time on the 8 waves.
+    # A route spreads over 4 waves, 8 consecutive columns a lane: the layout
+    # of expert_norm_combine's row load (a 4-wave program), so each sum takes
+    # that kernel's reduction tree. Routes of other ranks' experts load
+    # nothing.
+    # Route offsets stay int32: a plan holds at most 16 rows, so ``routes``
+    # holds at most 2^20 values.
+    rl: gl.constexpr = gl.BlockedLayout([1, 8], [1, 64], [nw // 4, 4], [1, 0])
+    k = gl.arange(0, TOP_K, gl.SliceLayout(1, rl))
+    expert = gl.load(topk_ids + row * TOP_K + k) - RANK * LOCAL_EXPERTS
+    local = (expert >= 0) & (expert < LOCAL_EXPERTS)
+    col = gl.arange(0, HIDDEN, gl.SliceLayout(0, rl))
+    y = gl.load(
+        routes + (row * TOP_K + k)[:, None] * HIDDEN + col[None, :],
+        mask=local[:, None],
+        other=0.0,
+    ).to(gl.float32)
+    # Products unfused from the sums, as expert_norm_combine compiles them.
+    rstd = gl.rsqrt(gl.sum(_extern.arithmetic_fence(y * y), axis=1) / HIDDEN + RMS_EPS)
+    # The owner's columns of every route: the routes in each thread's
+    # registers, the columns over the lanes.
+    ol: gl.constexpr = gl.BlockedLayout(
+        [1, OWNED // (64 * nw)], [1, 64], [1, nw], [1, 0]
+    )
+    kl: gl.constexpr = gl.SliceLayout(1, ol)
+    k = gl.arange(0, TOP_K, kl)
+    expert = gl.convert_layout(expert, kl)
+    local = ((expert >= 0) & (expert < LOCAL_EXPERTS))[:, None]
+    rstd = gl.convert_layout(rstd, kl)[:, None]
+    weight = gl.load(topk_weights + row * TOP_K + k)[:, None]
+    c = gl.arange(0, OWNED, gl.SliceLayout(0, ol))
+    cols = owner * OWNED + c[None, :]
+    y = gl.load(
+        routes + (row * TOP_K + k)[:, None] * HIDDEN + cols, mask=local, other=0.0
+    ).to(gl.float32)
+    g = gl.load(gain + expert[:, None] * HIDDEN + cols, mask=local, other=0.0)
+    n = (y * rstd * g).to(gl.bfloat16).to(gl.float32)
+    terms = _extern.arithmetic_fence(n * weight)
+    # In slot order from +0, as expert_norm_combine adds them. A route of
+    # another rank's expert adds +0, which changes no sum.
+    total = gl.zeros([OWNED], gl.float32, gl.SliceLayout(0, ol))
+    for q in gl.static_range(TOP_K):
+        total += gl.sum(gl.where(k[:, None] == q, terms, 0.0), axis=0)
     at = (RANK * 2 + ROUTED_KIND) * OWNED + c
-    mb.put_peer("red2", owner, at, values.to(gl.int32, bitcast=True))
+    mb.put_peer("red2", owner, at, total.to(gl.int32, bitcast=True))
     mb.stamp(STAGE, trace.END)
 
 
@@ -132,6 +274,7 @@ __all__ = [
     "copy_published",
     "front_stages",
     "rcopy_stage",
+    "rplan_stage",
     "rsum_stage",
     "xcopy_stage",
 ]

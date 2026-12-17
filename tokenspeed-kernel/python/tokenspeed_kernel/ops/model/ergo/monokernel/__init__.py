@@ -26,8 +26,10 @@ EP8), and the ranks exchange values through the Iris symmetric heap. See
 package for the ops.
 
 The runtime packs each layer once after weight loading
-(:func:`prepare_ergo_layer`), compiles each launch shape on every rank before
-any rank launches (:func:`ergo_layer_compile`), and then runs it per step
+(:func:`prepare_ergo_layer`), allocates the hand-off buffers that every
+layer's launches reuse once (:func:`ergo_layer_buffers`), compiles each
+launch shape on every rank before any rank launches
+(:func:`ergo_layer_compile`), and then runs it per step
 (:func:`ergo_layer_decode`). The prepare function returns None when the
 platform has no monokernel for the layer.
 """
@@ -43,6 +45,7 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
     "FusedDecodeLayer",
+    "ergo_layer_buffers",
     "ergo_layer_compile",
     "ergo_layer_decode",
     "prepare_ergo_layer",
@@ -56,6 +59,8 @@ class FusedDecodeLayer:
     Attributes:
         decode: The selected kernel; :func:`ergo_layer_decode` and
             :func:`ergo_layer_compile` call it.
+        allocate_buffers: The selected kernel's hand-off buffer allocator;
+            :func:`ergo_layer_buffers` calls it.
         weights: The kernel's packed weights (opaque to the caller).
         scratch_pairs: int64 mailbox pairs the kernel needs for any row count
             up to the packing's ``max_rows``. One scratch buffer serves every
@@ -63,6 +68,7 @@ class FusedDecodeLayer:
     """
 
     decode: Any
+    allocate_buffers: Any
     weights: Any
     scratch_pairs: int
 
@@ -118,13 +124,41 @@ def prepare_ergo_layer(
     """
     try:
         prepare = _select("ergo_layer_prepare", max_rows, world, solution)
+        allocate_buffers = _select("ergo_layer_buffers", max_rows, world, solution)
         decode = _select("ergo_layer_decode", max_rows, world, solution)
     except NoKernelFoundError:
         if solution is not None:
             raise
         return None
     weights, scratch_pairs = prepare(tensors=tensors, max_rows=max_rows, rank=rank)
-    return FusedDecodeLayer(decode=decode, weights=weights, scratch_pairs=scratch_pairs)
+    return FusedDecodeLayer(
+        decode=decode,
+        allocate_buffers=allocate_buffers,
+        weights=weights,
+        scratch_pairs=scratch_pairs,
+    )
+
+
+def ergo_layer_buffers(
+    layer: FusedDecodeLayer, max_rows: int, device: torch.device
+) -> Any:
+    """Allocate the buffers that a launch hands on between its kernels (the
+    FFN input, the top-8, the routes), for launches of up to ``max_rows``
+    rows on ``device``. Launches run one layer after another, so one set
+    serves every layer packed alike. They persist across steps: allocate
+    them once, where persistent runtime buffers belong (serving: the memory
+    saver's named region), and pass them to every :func:`ergo_layer_decode`
+    and :func:`ergo_layer_compile`.
+
+    Args:
+        layer: Any layer from :func:`prepare_ergo_layer`.
+        max_rows: The most rows a launch serves: at most the packing's.
+        device: The rank's device.
+
+    Returns:
+        The buffers (opaque to the caller).
+    """
+    return layer.allocate_buffers(max_rows=max_rows, device=device)
 
 
 def ergo_layer_decode(
@@ -140,6 +174,7 @@ def ergo_layer_decode(
     bases: torch.Tensor,
     layer_index: int,
     chain: int,
+    buffers: Any,
 ) -> None:
     """The post-attention half of one decode step of a packed layer for the
     rows of one or more requests (a decode row each, or a speculative
@@ -172,6 +207,8 @@ def ergo_layer_decode(
             forward alternate its parity, across forwards too.
         chain: Tokens a request: 1 for decode, ``k + 1`` for a verify of
             ``k`` draft tokens. The rows are whole requests.
+        buffers: From :func:`ergo_layer_buffers`, for at least ``rows``
+            rows.
     """
     layer.decode(
         weights=layer.weights,
@@ -185,6 +222,7 @@ def ergo_layer_decode(
         bases=bases,
         layer_index=layer_index,
         chain=chain,
+        buffers=buffers,
         compile_only=False,
     )
 
@@ -202,6 +240,7 @@ def ergo_layer_compile(
     bases: torch.Tensor,
     layer_index: int,
     chain: int,
+    buffers: Any,
 ) -> None:
     """Compile :func:`ergo_layer_decode`'s launch for these operands without
     launching it. A rank's launch polls its peers for about a minute before
@@ -219,6 +258,7 @@ def ergo_layer_compile(
         bases=bases,
         layer_index=layer_index,
         chain=chain,
+        buffers=buffers,
         compile_only=True,
     )
 

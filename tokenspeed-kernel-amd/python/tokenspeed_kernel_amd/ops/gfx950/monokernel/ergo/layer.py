@@ -53,6 +53,10 @@ from dataclasses import dataclass
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (
+    project_relu2_moe_routes_gfx950,
+    relu2_routes_block_rows,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
     code_warm,
     mailbox,
@@ -93,6 +97,9 @@ MAX_ROWS = 16
 # Rows of a launch's stuck-poll record buffer: a record per wave, then the
 # header.
 STUCK_ROWS = stuck.buffer_rows(GRID, WAVES)
+# The row tiles of the split's expert projections, for every launch's
+# routes (at most MAX_ROWS * 8): rplan builds their route table for them.
+ROUTE_BLOCK_ROWS = gl.constexpr(relu2_routes_block_rows(MAX_ROWS * int(TOP_K)))
 # CTAs 0 .. CODE_TASKS - 1 first read the launch's own code into the L2s
 # (code_warm.py): 8 tasks on each XCD. The experts' weight streams would
 # evict it from the L2 otherwise, and every later stage would first wait on
@@ -112,9 +119,11 @@ BASES = {
     "experts": 0,
     "fb": 128,
     "xout": 0,
-    # The split's hand-offs: the front's copies past the boundary's CTAs,
-    # the back's puts from CTA 0.
+    # The split's hand-offs: the front's copies from CTA 0, its route table
+    # on the last CTA (past the boundary's and top-8's tasks), the back's
+    # puts from CTA 0.
     "copy": 0,
+    "rplan": 255,
     "rsum": 0,
     # The split's back launch: shd's 128 tasks past rsum's.
     "shd": 128,
@@ -230,7 +239,11 @@ def front_plan(
     up_stages = tuple(
         s for s in shared.stages(BASES["shared"], rows) if s.name != "shd"
     )
-    stages = _attn_stages(rows) + up_stages + handoff.front_stages(BASES["copy"], rows)
+    stages = (
+        _attn_stages(rows)
+        + up_stages
+        + handoff.front_stages(BASES["copy"], BASES["rplan"], rows)
+    )
     return _plan(stages, rows, chain, check_parity, (), poll_check, poll_timeout_shift)
 
 
@@ -244,7 +257,8 @@ def back_plan(
     poll_timeout_shift: int = DEFAULT_POLL_TIMEOUT_SHIFT,
 ) -> Plan:
     """The split's back launch (see :func:`launch_gluon_ergo_layer_back_gfx950`):
-    the routed local sum put to its owners, then the FFN boundary. It reads
+    the routed local sum of the regular experts' routes put to its owners,
+    then the FFN boundary. It reads
     the front launch's ``red2`` kind 0 and ``hp``. ``check_parity`` lays the
     scratch out as the front plan does (the back launch shares the front
     launch's peer copy and checks no parity itself)."""
@@ -300,8 +314,9 @@ def gluon_ergo_layer_gfx950(
     ``ffn_ops``: (residual output ``h_out``, shared-norm gain, post-FFN gain,
     the gate's branch and stream coefficients, next input gain, ``a_out``).
     Every gain and coefficient holds the rank's owned columns.
-    ``split_ops``: the split's hand-offs (``x_out``, ``ids_out``,
-    ``weights_out``, ``routed``; :mod:`handoff`).
+    ``split_ops``: the split's hand-offs (``x_out``, ``topk_ids``,
+    ``topk_weights``, ``routes``, ``sorted_routes``, ``expert_starts``,
+    ``tile_ends``; :mod:`handoff`).
     ``code_offset``, ``code_quads``: this binary's ``code_warm.text_range``.
     """
     table = trace.allocate(trace_buf)
@@ -324,7 +339,10 @@ def gluon_ergo_layer_gfx950(
             "code",
         )
     w_o, z, h, post_gain, branch_coef, stream_coef, ffn_gain = attn_ops
-    x_out, ids_out, weights_out, routed = split_ops
+    w_up_e, s_up_e, w_down_e, s_down_e, expert_gain = expert_ops
+    x_out, topk_ids, topk_weights, routes, sorted_routes, expert_starts, tile_ends = (
+        split_ops
+    )
     if schedule.has_stage(PLAN, "oproj"):
         task, active = schedule.stage_task(PLAN, "oproj")
         if active:
@@ -354,7 +372,6 @@ def gluon_ergo_layer_gfx950(
         if active:
             shared.shd_stage(mb, task, w_down, RANK, "shd")
     if schedule.has_stage(PLAN, "eup"):
-        w_up_e, s_up_e, w_down_e, s_down_e, expert_gain = expert_ops
         experts.up_stage(mb, w_up_e, s_up_e, RANK)
         experts.down_stage(mb, w_down_e, s_down_e, RANK)
         experts.combine_stage(mb, expert_gain, RANK)
@@ -364,11 +381,24 @@ def gluon_ergo_layer_gfx950(
             handoff.xcopy_stage(mb, task, x_out, "xcopy")
         task, active = schedule.stage_task(PLAN, "rcopy")
         if active:
-            handoff.rcopy_stage(mb, task, ids_out, weights_out, "rcopy")
+            handoff.rcopy_stage(mb, task, topk_ids, topk_weights, "rcopy")
+        _, active = schedule.stage_task(PLAN, "rplan")
+        if active:
+            handoff.rplan_stage(
+                mb,
+                sorted_routes,
+                expert_starts,
+                tile_ends,
+                RANK,
+                ROUTE_BLOCK_ROWS,
+                "rplan",
+            )
     if schedule.has_stage(PLAN, "rsum"):
         task, active = schedule.stage_task(PLAN, "rsum")
         if active:
-            handoff.rsum_stage(mb, task, routed, RANK, "rsum")
+            handoff.rsum_stage(
+                mb, task, routes, topk_ids, topk_weights, expert_gain, RANK, "rsum"
+            )
     if schedule.has_stage(PLAN, "fb1"):
         h_out, shared_gain, post_gain2, branch_coef2, stream_coef2, next_gain, a_out = (
             ffn_ops
@@ -673,7 +703,7 @@ def launch_gluon_ergo_layer_gfx950(
         _attn_ops(weights, z, h),
         _ffn_ops(weights, h_out, a_out, next_gain),
         # No hand-offs in one launch: placeholders.
-        (a_out, z, h, h),
+        (a_out, z, h, a_out, z, z, z),
         scratch,
         step,
         peer_bases,
@@ -685,14 +715,103 @@ def launch_gluon_ergo_layer_gfx950(
     )
 
 
+@dataclass(frozen=True)
+class SplitBuffers:
+    """What the split's launches and the regular expert projections between
+    them hand on, for ``rows`` token rows (:func:`split_buffers`). Persistent
+    buffers: every layer's launches reuse them, one layer after another.
+
+    Attributes:
+        x: BF16 ``[rows, 8192]``: the FFN input, whole rows (xcopy).
+        topk_ids: int64 ``[rows, 8]``: each row's top-8 expert ids (rcopy).
+        topk_weights: FP32 ``[rows, 8]``: their routing weights (BF16
+            values, with the routed scaling; rcopy).
+        sorted_routes, expert_starts, tile_ends: int32 ``[rows * 8]``,
+            ``[33]`` and ``[32]``: the route table of the rank's experts
+            (rplan), for ``ROUTE_BLOCK_ROWS``-row tiles.
+        activated: BF16 ``[rows * 8, 4096]``: the squared-ReLU up
+            projections of the local routes.
+        routes: BF16 ``[rows * 8, 8192]``: the down projections of the local
+            routes; rsum reads no other route's row.
+    """
+
+    x: torch.Tensor
+    topk_ids: torch.Tensor
+    topk_weights: torch.Tensor
+    sorted_routes: torch.Tensor
+    expert_starts: torch.Tensor
+    tile_ends: torch.Tensor
+    activated: torch.Tensor
+    routes: torch.Tensor
+
+    def head(self, rows: int) -> "SplitBuffers":
+        """Views of the first ``rows`` rows (and their routes)."""
+        if not 1 <= rows <= self.x.shape[0]:
+            raise ValueError(f"rows: 1 to {self.x.shape[0]}, got {rows}")
+        routes = rows * int(TOP_K)
+        return SplitBuffers(
+            x=self.x[:rows],
+            topk_ids=self.topk_ids[:rows],
+            topk_weights=self.topk_weights[:rows],
+            sorted_routes=self.sorted_routes[:routes],
+            expert_starts=self.expert_starts,
+            tile_ends=self.tile_ends,
+            activated=self.activated[:routes],
+            routes=self.routes[:routes],
+        )
+
+
+def split_buffers(max_rows: int, device: torch.device) -> SplitBuffers:
+    """Allocate :class:`SplitBuffers` for launches of up to ``max_rows``
+    rows on ``device``. Callers that keep them across steps allocate them
+    where persistent buffers belong (serving: the memory saver's named
+    region)."""
+    if not 1 <= max_rows <= MAX_ROWS:
+        raise ValueError(f"max_rows: 1 to {MAX_ROWS}, got {max_rows}")
+    routes, hidden, local = max_rows * int(TOP_K), int(HIDDEN), int(LOCAL_EXPERTS)
+    return SplitBuffers(
+        x=torch.empty(max_rows, hidden, dtype=torch.bfloat16, device=device),
+        topk_ids=torch.empty(max_rows, int(TOP_K), dtype=torch.int64, device=device),
+        topk_weights=torch.empty(
+            max_rows, int(TOP_K), dtype=torch.float32, device=device
+        ),
+        sorted_routes=torch.empty(routes, dtype=torch.int32, device=device),
+        expert_starts=torch.empty(local + 1, dtype=torch.int32, device=device),
+        tile_ends=torch.empty(local, dtype=torch.int32, device=device),
+        activated=torch.empty(
+            routes, int(EXPERT_INTER), dtype=torch.bfloat16, device=device
+        ),
+        routes=torch.empty(routes, hidden, dtype=torch.bfloat16, device=device),
+    )
+
+
+def _split_ops(buffers: SplitBuffers, rows: int) -> tuple:
+    b = buffers
+    top_k, routes = int(TOP_K), rows * int(TOP_K)
+    _check("x", b.x, torch.bfloat16, (rows, int(HIDDEN)))
+    _check("topk_ids", b.topk_ids, torch.int64, (rows, top_k))
+    _check("topk_weights", b.topk_weights, torch.float32, (rows, top_k))
+    _check("sorted_routes", b.sorted_routes, torch.int32, (routes,))
+    _check("expert_starts", b.expert_starts, torch.int32, (int(LOCAL_EXPERTS) + 1,))
+    _check("tile_ends", b.tile_ends, torch.int32, (int(LOCAL_EXPERTS),))
+    _check("routes", b.routes, torch.bfloat16, (routes, int(HIDDEN)))
+    return (
+        b.x,
+        b.topk_ids,
+        b.topk_weights,
+        b.routes,
+        b.sorted_routes,
+        b.expert_starts,
+        b.tile_ends,
+    )
+
+
 def launch_gluon_ergo_layer_front_gfx950(
     weights: LayerWeights,
     *,
     z: torch.Tensor,
     h: torch.Tensor,
-    x_out: torch.Tensor,
-    ids_out: torch.Tensor,
-    weights_out: torch.Tensor,
+    buffers: SplitBuffers,
     scratch: torch.Tensor,
     step: torch.Tensor,
     peer_bases: torch.Tensor,
@@ -704,22 +823,18 @@ def launch_gluon_ergo_layer_front_gfx950(
     compile_only: bool,
 ) -> None:
     """The split's front launch: the post-attention half up to the shared
-    expert, for the regular path's EP8 experts to run next on ``x_out``,
-    ``ids_out`` and ``weights_out``, then the back launch
+    expert's up projection. It fills ``buffers``' FFN input, top-8 and route
+    table for the rank's expert projections
+    (:func:`launch_split_experts_gfx950`), then the back launch
     (:func:`launch_gluon_ergo_layer_back_gfx950`) of the same ``layer`` and
     ``step``. The two launches share the layer's peer copy.
 
     Args:
-        x_out: BF16 ``[rows, 8192]``: the FFN input, whole rows.
-        ids_out: int32 ``[rows, 8]``: each row's top-8 expert ids.
-        weights_out: FP32 ``[rows, 8]``: their routing weights (BF16 values,
-            with the routed scaling).
+        buffers: :class:`SplitBuffers` of the launch's rows
+            (:meth:`SplitBuffers.head`).
         The other arguments are :func:`launch_gluon_ergo_layer_gfx950`'s.
     """
-    rows, hidden = z.shape[0], int(HIDDEN)
-    _check("x_out", x_out, torch.bfloat16, (rows, hidden))
-    _check("ids_out", ids_out, torch.int32, (rows, int(TOP_K)))
-    _check("weights_out", weights_out, torch.float32, (rows, int(TOP_K)))
+    rows = z.shape[0]
     plan = front_plan(rows=rows, chain=chain, check_parity=check_parity)
     w = weights
     _launch(
@@ -727,8 +842,8 @@ def launch_gluon_ergo_layer_front_gfx950(
         plan,
         _attn_ops(weights, z, h),
         # No FFN boundary in the front launch: placeholders.
-        (h, w.shared_gain, w.post_ffn_gain, w.ffn_branch, w.ffn_stream, h, x_out),
-        (x_out, ids_out, weights_out, weights_out),
+        (h, w.shared_gain, w.post_ffn_gain, w.ffn_branch, w.ffn_stream, h, z),
+        _split_ops(buffers, rows),
         scratch,
         step,
         peer_bases,
@@ -740,10 +855,41 @@ def launch_gluon_ergo_layer_front_gfx950(
     )
 
 
+def launch_split_experts_gfx950(weights: LayerWeights, buffers: SplitBuffers) -> None:
+    """The split's routed experts between its launches: the regular path's
+    up and down projections (``project_relu2_moe_routes_gfx950``) of the
+    rank's experts on the front launch's FFN input, into ``buffers.routes``.
+    They run on the front launch's route table: no plan launch. The back
+    launch normalizes and sums the routes.
+
+    Bypasses the ``relu2_routes`` registry op, which plans by itself: rplan
+    builds that op's gfx950 plan, so its gfx950 projections are the ones
+    that take it.
+    """
+    up, up_scale, down, down_scale, _ = weights.experts
+    rows = buffers.x.shape[0]
+    if relu2_routes_block_rows(rows * int(TOP_K)) != ROUTE_BLOCK_ROWS:
+        raise ValueError(f"{rows} rows take other row tiles than rplan's")
+    project_relu2_moe_routes_gfx950(
+        buffers.x,
+        up,
+        down,
+        up_scale,
+        down_scale,
+        sorted_routes=buffers.sorted_routes,
+        expert_starts=buffers.expert_starts,
+        tile_ends=buffers.tile_ends,
+        activated=buffers.activated,
+        out=buffers.routes,
+        top_k=int(TOP_K),
+        block_rows=int(ROUTE_BLOCK_ROWS),
+    )
+
+
 def launch_gluon_ergo_layer_back_gfx950(
     weights: LayerWeights,
     *,
-    routed: torch.Tensor,
+    buffers: SplitBuffers,
     h_out: torch.Tensor,
     a_out: torch.Tensor,
     next_gain: torch.Tensor,
@@ -757,21 +903,21 @@ def launch_gluon_ergo_layer_back_gfx950(
     check_parity: bool,
     compile_only: bool,
 ) -> None:
-    """The split's back launch: this rank's routed local sum ``routed`` (FP32
-    ``[rows, 8192]``, the regular path's ``expert_norm_combine`` of the front
-    launch's routes) put to its owners, then the FFN boundary. Same
+    """The split's back launch: this rank's routed local sum of
+    ``buffers.routes`` (``expert_norm_combine``'s of the front launch's
+    top-8, bit for bit) put to its owners, then the FFN boundary. Same
     ``layer`` and ``step`` as the front launch, whose ``red2`` kind 0 and
     ``hp`` it reads.
 
     Args:
-        routed: FP32 ``[rows, 8192]``: this rank's routed local sum.
+        buffers: The front launch's :class:`SplitBuffers`, after
+            :func:`launch_split_experts_gfx950`.
         check_parity: As the front launch's: it lays the scratch out alike.
             The back launch shares the front launch's peer copy and checks no
             parity itself.
         The other arguments are :func:`launch_gluon_ergo_layer_gfx950`'s.
     """
-    rows = routed.shape[0]
-    _check("routed", routed, torch.float32, (rows, int(HIDDEN)))
+    rows = h_out.shape[0]
     plan = back_plan(rows=rows, chain=chain, check_parity=check_parity)
     w = weights
     _launch(
@@ -788,7 +934,7 @@ def launch_gluon_ergo_layer_back_gfx950(
             w.ffn_gain,
         ),
         _ffn_ops(weights, h_out, a_out, next_gain),
-        (a_out, a_out, routed, routed),
+        _split_ops(buffers, rows),
         scratch,
         step,
         peer_bases,
@@ -805,7 +951,9 @@ __all__ = [
     "GRID",
     "LayerWeights",
     "MAX_ROWS",
+    "ROUTE_BLOCK_ROWS",
     "STUCK_ROWS",
+    "SplitBuffers",
     "WAVES",
     "back_plan",
     "front_plan",
@@ -813,6 +961,8 @@ __all__ = [
     "launch_gluon_ergo_layer_back_gfx950",
     "launch_gluon_ergo_layer_front_gfx950",
     "launch_gluon_ergo_layer_gfx950",
+    "launch_split_experts_gfx950",
     "layer_plan",
     "pack_layer",
+    "split_buffers",
 ]

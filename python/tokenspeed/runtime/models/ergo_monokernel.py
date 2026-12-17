@@ -43,7 +43,10 @@ V4.1's launches take their attention sublayer's output.
 * ``prepare_communication_runtime`` calls :func:`prepare_monokernel_state`,
   before cache sizing and graph capture. It gives the layers and the model one
   :class:`ErgoMonokernelState`, whose mailbox scratch is on the Iris symmetric
-  heap: stages push to their peers.
+  heap: stages push to their peers. The state also holds the buffers a launch
+  hands on between its kernels, one set for every layer, in the memory
+  saver's ``workspace`` region: they keep their addresses and contents across
+  a ``weights`` release and resume.
 * ``ErgoModel.forward`` calls ``start_step()`` before its layers and
   ``finish_step()`` after them.
 
@@ -251,6 +254,7 @@ class ErgoMonokernelState(MonokernelState):
 
     Args:
         fused: Packed launches by layer index.
+        max_rows: The most rows a launch serves (the packing's row gate).
         whole_rows: Layers whose launch returns whole residual rows
             (:func:`whole_rows_layers`).
         group, cpu_group: The TP8 device process group and its CPU twin.
@@ -260,6 +264,7 @@ class ErgoMonokernelState(MonokernelState):
     def __init__(
         self,
         fused: dict[int, object],
+        max_rows: int,
         whole_rows: frozenset,
         tp_group,
         group: dist.ProcessGroup,
@@ -267,11 +272,27 @@ class ErgoMonokernelState(MonokernelState):
         rank: int,
     ) -> None:
         from tokenspeed_kernel.ops.communication.iris import iris_symmetric_heap
+        from tokenspeed_kernel.ops.model.ergo.monokernel import ergo_layer_buffers
+
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+        from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+            TorchMemorySaverAdapter,
+        )
 
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
         context, iris_group = iris_symmetric_heap(group, rank, device)
         # Nothing clears the scratch: the launch tags make old pairs stale.
         super().__init__(context.zeros(self.scratch_shape(fused), dtype=torch.int64))
+        # The launches' hand-off buffers persist across steps, so they live
+        # in the saver's CPU-backed region, not in the ordinary allocator.
+        saver = TorchMemorySaverAdapter.create(
+            enable=global_server_args_dict["enable_memory_saver"],
+            device=global_server_args_dict["device"],
+        )
+        with saver.named_region("workspace"):
+            self.buffers = ergo_layer_buffers(
+                next(iter(fused.values())), max_rows, device
+            )
         self.fused = fused
         self.whole_rows = whole_rows
         # The TP8 group (Mapping's rank tuple) that gathers whole rows, and
@@ -367,6 +388,7 @@ class ErgoMonokernelLayer(MonokernelLayer):
             bases=state.bases,
             layer_index=self.layer_id,
             chain=chain,
+            buffers=state.buffers,
         )
         key = (self.layer_id, rows, chain)
         if key not in state.compiled:
@@ -439,7 +461,13 @@ def prepare_monokernel_state(
     fused = launching_layers(model)
     whole_rows = whole_rows_layers(fused, model.layers_to_capture)
     state = ErgoMonokernelState(
-        fused, whole_rows, model.mapping.attn.tp_group, group, cpu_group, rank
+        fused,
+        max(model.layers[index].max_rows for index in fused),
+        whole_rows,
+        model.mapping.attn.tp_group,
+        group,
+        cpu_group,
+        rank,
     )
     for index in fused:
         model.layers[index].monokernel_state = state

@@ -41,7 +41,11 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes_plan import (
     plan_relu2_routes_gfx950,
 )
 
-__all__ = ["launch_gluon_relu2_moe_routes_gfx950"]
+__all__ = [
+    "launch_gluon_relu2_moe_routes_gfx950",
+    "project_relu2_moe_routes_gfx950",
+    "relu2_routes_block_rows",
+]
 
 _NUM_WARPS = 4
 _MX_BLOCK = 32
@@ -66,8 +70,10 @@ _TILES = {
 }
 
 
-def _block_rows(routes: int) -> int:
-    """Return the row-tile height for a batch of ``routes`` routes."""
+def relu2_routes_block_rows(routes: int) -> int:
+    """Return the row-tile height for a batch of ``routes`` routes: the
+    ``block_rows`` of its plan (``plan_relu2_routes_gfx950``) and of its
+    projections (:func:`project_relu2_moe_routes_gfx950`)."""
     if routes <= 3072:
         return 16
     return 32 if routes <= 4096 else 64
@@ -480,6 +486,19 @@ def gluon_relu2_moe_routes_gfx950(
         )
 
 
+def _check_sizes(x: torch.Tensor, routes: int, hidden: int, intermediate: int) -> None:
+    # 128-aligned widths also make every output width a multiple of the
+    # tiles' BLOCK_N, so only K tails are masked.
+    if hidden % 128 or intermediate % 128:
+        raise ValueError(
+            "Gluon relu2 routes need hidden and intermediate widths divisible by 128"
+        )
+    # Input offsets stay int32 in the copies (buffer loads take 32-bit
+    # offsets); both inputs are bounded here instead.
+    if max(x.numel(), routes * intermediate) >= 2**31:
+        raise ValueError("relu2 route inputs must hold fewer than 2^31 elements")
+
+
 def launch_gluon_relu2_moe_routes_gfx950(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -514,49 +533,125 @@ def launch_gluon_relu2_moe_routes_gfx950(
     """
     routes = topk_ids.numel()
     hidden = x.size(1)
-    local_experts = up.size(0)
-    intermediate = up.size(1)
-    # 128-aligned widths also make every output width a multiple of the
-    # tiles' BLOCK_N, so only K tails are masked.
-    if hidden % 128 or intermediate % 128:
-        raise ValueError(
-            "Gluon relu2 routes need hidden and intermediate widths divisible by 128"
-        )
+    _check_sizes(x, routes, hidden, up.size(1))
     if routes == 0:
         return torch.empty((0, hidden), dtype=output_dtype, device=x.device)
-    # Input offsets stay int32 in the copies (buffer loads take 32-bit
-    # offsets); both inputs are bounded here instead.
-    if max(x.numel(), routes * intermediate) >= 2**31:
-        raise ValueError("relu2 route inputs must hold fewer than 2^31 elements")
     # Each row tile streams its expert's weights once: decode batches (a few
     # routes per expert) take 16- or 32-row tiles, prefill batches 64-row
     # tiles.
-    block_rows = _block_rows(routes)
+    block_rows = relu2_routes_block_rows(routes)
     # Nonlocal routes have zero contribution on this EP rank.
     outputs, sorted_routes, starts, tile_ends = plan_relu2_routes_gfx950(
-        topk_ids, expert_start, local_experts, block_rows, hidden, output_dtype
+        topk_ids, expert_start, up.size(0), block_rows, hidden, output_dtype
     )
+    activated = torch.empty((routes, up.size(1)), device=x.device, dtype=x.dtype)
+    project_relu2_moe_routes_gfx950(
+        x,
+        up,
+        down,
+        up_scale,
+        down_scale,
+        sorted_routes=sorted_routes,
+        expert_starts=starts,
+        tile_ends=tile_ends,
+        activated=activated,
+        out=outputs,
+        top_k=topk_ids.size(1),
+        block_rows=block_rows,
+    )
+    return outputs
+
+
+def project_relu2_moe_routes_gfx950(
+    x: torch.Tensor,
+    up: torch.Tensor,
+    down: torch.Tensor,
+    up_scale: torch.Tensor,
+    down_scale: torch.Tensor,
+    *,
+    sorted_routes: torch.Tensor,
+    expert_starts: torch.Tensor,
+    tile_ends: torch.Tensor,
+    activated: torch.Tensor,
+    out: torch.Tensor,
+    top_k: int,
+    block_rows: int,
+) -> None:
+    """The up and down projections of planned MXFP4 expert routes, into
+    caller-owned buffers: the two launches of
+    :func:`launch_gluon_relu2_moe_routes_gfx950` after its plan.
+
+    The plan is ``plan_relu2_routes_gfx950``'s for ``block_rows``-row tiles,
+    or an equal one built elsewhere (such as inside a decode monokernel). E,
+    H and I are as in :func:`launch_gluon_relu2_moe_routes_gfx950`, and R =
+    tokens * ``top_k`` routes.
+
+    Args:
+        x: Contiguous BF16 input [tokens, H].
+        up, down, up_scale, down_scale: As in
+            :func:`launch_gluon_relu2_moe_routes_gfx950`.
+        sorted_routes: int32 [>= R]: the local routes' flattened indices,
+            ordered by local expert and then by route index.
+        expert_starts: int32 [E + 1]: local expert e's routes are
+            ``sorted_routes[expert_starts[e]:expert_starts[e + 1]]``.
+        tile_ends: int32 [E]: each expert's exclusive end in the grid of
+            ``block_rows``-row tiles.
+        activated: Contiguous BF16 [R, I] scratch: the squared-ReLU up
+            projections of the local routes.
+        out: Contiguous BF16 or FP32 [R, H]. The local routes' rows are
+            written; the other rows are left as they are.
+        top_k: Routes per input row.
+        block_rows: The plan's row-tile height
+            (:func:`relu2_routes_block_rows` of R for the tiles measured).
+    """
+    routes, hidden = out.shape
+    local_experts, intermediate = up.size(0), up.size(1)
+    _check_sizes(x, routes, hidden, intermediate)
+    if block_rows not in _TILES:
+        raise ValueError(
+            f"relu2 routes take {sorted(_TILES)}-row tiles, not {block_rows}"
+        )
+    if x.ndim != 2 or x.size(1) != hidden or x.size(0) * top_k != routes:
+        raise ValueError(
+            f"x: [{routes // max(top_k, 1)}, {hidden}] for {routes} routes"
+        )
+    for name, t, dtype, shape in (
+        ("activated", activated, x.dtype, (routes, intermediate)),
+        ("expert_starts", expert_starts, torch.int32, (local_experts + 1,)),
+        ("tile_ends", tile_ends, torch.int32, (local_experts,)),
+    ):
+        if t.dtype != dtype or t.shape != shape or not t.is_contiguous():
+            raise ValueError(f"{name}: contiguous {dtype} {list(shape)}")
+    if (
+        sorted_routes.dtype != torch.int32
+        or sorted_routes.ndim != 1
+        or sorted_routes.numel() < routes
+    ):
+        raise ValueError(f"sorted_routes: int32 [>= {routes}]")
+    if out.dtype not in (torch.bfloat16, torch.float32) or not out.is_contiguous():
+        raise ValueError("out: contiguous BF16 or FP32 [routes, hidden]")
+    if routes == 0:
+        return
     # Each nonempty expert has at most one partial tile. A static upper bound
     # keeps the launch graph-capturable even when routes change every step.
     tile_bound = min(routes, routes // block_rows + local_experts)
-    activated = torch.empty((routes, intermediate), device=x.device, dtype=x.dtype)
     up_tile, down_tile = _TILES[block_rows]
-    for inp, w, scale, out, routes_per_input, relu2, tiles in (
-        (x, up, up_scale, activated, topk_ids.size(1), True, up_tile),
-        (activated, down, down_scale, outputs, 1, False, down_tile),
+    for inp, w, scale, dst, routes_per_input, relu2, tiles in (
+        (x, up, up_scale, activated, top_k, True, up_tile),
+        (activated, down, down_scale, out, 1, False, down_tile),
     ):
         block_n, block_k, stages, copy_first = tiles
         gluon_relu2_moe_routes_gfx950[
-            (tile_bound * triton.cdiv(out.size(1), block_n),)
+            (tile_bound * triton.cdiv(dst.size(1), block_n),)
         ](
             inp,
             w,
             scale,
             sorted_routes,
-            starts,
+            expert_starts,
             tile_ends,
-            out,
-            N=out.size(1),
+            dst,
+            N=dst.size(1),
             K=inp.size(1),
             EXPERTS=local_experts,
             ROUTES_PER_INPUT=routes_per_input,
@@ -573,4 +668,3 @@ def launch_gluon_relu2_moe_routes_gfx950(
             num_warps=_NUM_WARPS,
             **extern_compile_options(),
         )
-    return outputs
