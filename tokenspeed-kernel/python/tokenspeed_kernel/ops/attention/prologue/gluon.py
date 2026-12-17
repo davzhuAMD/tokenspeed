@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Gluon GQA prologue for gfx950 (Ergo's decode prologue)."""
+"""Gluon GQA prologue for gfx950 (Ergo's attention prologue)."""
 
 from __future__ import annotations
 
