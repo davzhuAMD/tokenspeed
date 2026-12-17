@@ -247,6 +247,7 @@ def _checkpoint_architectures(
 # model adds its architecture here with its monokernel seam.
 DECODE_MONOKERNEL_ARCHITECTURES = (
     "DeepseekV41ForCausalLM",
+    "ErgoForCausalLM",
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",

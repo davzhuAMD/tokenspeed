@@ -23,6 +23,7 @@
 from collections.abc import Iterable
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.activation import relu2
 from tokenspeed_kernel.ops.attention.prologue import HeadNorm
@@ -38,6 +39,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     prepare_all_reduce_buffers,
 )
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.distributed.process_group_manager import process_group_manager
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.layers.linear import (
     ColumnParallelLinear,
@@ -59,6 +61,12 @@ from tokenspeed.runtime.model_loader.weight_utils import (
 from tokenspeed.runtime.models.base import BaseCausalLM
 from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.models.ergo_moe import ErgoRoutedExperts
+from tokenspeed.runtime.models.ergo_monokernel import (
+    ErgoMonokernelLayer,
+    ErgoMonokernelState,
+    enable_decode_monokernels,
+    prepare_monokernel_state,
+)
 from tokenspeed.runtime.models.utils import validate_attention_partition
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -284,11 +292,18 @@ class ErgoAttention(nn.Module):
     ) -> torch.Tensor:
         if not x.shape[0]:
             return x
-        qkv, _ = self.wqkv(x)
-        q, k, v = qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
-        attended = self.attn(q, k, v, positions, ctx).reshape(x.shape[0], self.q_size)
+        attended = self.core(x, positions, ctx)
         out = _reduction_output(self.wo, x.shape[0], attended)
         return self.wo(attended, out=out)[0]
+
+    def core(
+        self, x: torch.Tensor, positions: torch.Tensor, ctx: ForwardContext
+    ) -> torch.Tensor:
+        """The attention core's output before ``wo``: BF16 ``[rows, q_size]``,
+        this rank's heads (what a decode monokernel launch projects)."""
+        qkv, _ = self.wqkv(x)
+        q, k, v = qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
+        return self.attn(q, k, v, positions, ctx).reshape(x.shape[0], self.q_size)
 
 
 class ErgoMLP(nn.Module):
@@ -418,6 +433,7 @@ class ErgoDecoderLayer(nn.Module):
     ):
         super().__init__()
         hidden, eps = config.hidden_size, config.rms_norm_eps
+        self.layer_id = layer_id
         self.attention_norm = ErgoRMSNorm(hidden, eps)
         self.attention = ErgoAttention(
             config, mapping, layer_id, add_prefix("attention", prefix), rotary
@@ -436,18 +452,20 @@ class ErgoDecoderLayer(nn.Module):
 
     def forward(
         self,
+        *,
+        hidden_states: torch.Tensor,
         residual: torch.Tensor,
-        hidden: torch.Tensor,
         positions: torch.Tensor,
         ctx: ForwardContext,
         next_norm: ErgoRMSNorm,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run one layer on ``hidden``, the BF16 ``attention_norm`` of ``residual``.
+        """Run one layer on ``hidden_states``, the BF16 ``attention_norm`` of
+        ``residual``.
 
         Returns the FP32 residual leaving the layer and ``next_norm`` of it
         in BF16, the input of the next layer or of the vocabulary head.
         """
-        attended = self.attention(hidden, positions, ctx)
+        attended = self.attention(hidden_states, positions, ctx)
         residual, hidden = self.post_attention_residual(
             residual, attended, None, None, self.post_attention_norm, self.ffn_norm
         )
@@ -459,6 +477,11 @@ class ErgoDecoderLayer(nn.Module):
         return self.post_ffn_residual(
             residual, branch, shared, shared_norm, self.post_ffn_norm, next_norm
         )
+
+
+class ErgoMonokernelDecoderLayer(ErgoMonokernelLayer, ErgoDecoderLayer):
+    """An Ergo layer whose decode steps run the post-attention half as one
+    monokernel launch (``--decode-monokernel``, ``ergo_monokernel``)."""
 
 
 class ErgoModel(nn.Module):
@@ -481,6 +504,10 @@ class ErgoModel(nn.Module):
 
     def __init__(self, config: ErgoConfig, mapping: Mapping, quant_config, prefix: str):
         super().__init__()
+        # The decode monokernel seam packs each layer for this config and
+        # mapping (ergo_monokernel).
+        self.config = config
+        self.mapping = mapping
         if mapping.pp_size != 1 or mapping.attn.has_kvp or mapping.attn.has_head_tp:
             raise ValueError("Ergo requires complete token rows on one pipeline stage")
         if (
@@ -539,8 +566,11 @@ class ErgoModel(nn.Module):
         self.rope_positions: int | None = (
             rotary.position_capacity if rotary is not None else None
         )
+        layer_cls = (
+            ErgoMonokernelDecoderLayer if config.decode_monokernel else ErgoDecoderLayer
+        )
         self.layers = nn.ModuleList(
-            ErgoDecoderLayer(
+            layer_cls(
                 config,
                 mapping,
                 i,
@@ -552,6 +582,9 @@ class ErgoModel(nn.Module):
         )
         self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.layers_to_capture: list[int] = []
+        # The state that the monokernel layers share (--decode-monokernel),
+        # set by prepare_monokernel_state once the Iris collectives exist.
+        self.monokernel_state: ErgoMonokernelState | None = None
         self._dflash_capture_idx_map: dict[int, int] = {}
 
     def forward(
@@ -568,6 +601,9 @@ class ErgoModel(nn.Module):
         )
         # Each layer boundary also applies the next input norm.
         hidden = self.layers[0].attention_norm(residual).to(torch.bfloat16)
+        state = self.monokernel_state
+        if state is not None:
+            state.start_step()
         taps = []
         for i, layer in enumerate(self.layers):
             next_norm = (
@@ -575,7 +611,13 @@ class ErgoModel(nn.Module):
                 if i + 1 < len(self.layers)
                 else self.norm
             )
-            residual, hidden = layer(residual, hidden, positions, ctx, next_norm)
+            residual, hidden = layer(
+                hidden_states=hidden,
+                residual=residual,
+                positions=positions,
+                ctx=ctx,
+                next_norm=next_norm,
+            )
             # The base capture API numbers the residual entering the next layer.
             capture_id = i + 1 if i + 1 < len(self.layers) else len(self.layers) + 1
             if capture_id in self.layers_to_capture:
@@ -587,6 +629,8 @@ class ErgoModel(nn.Module):
                         capture_id,
                         taps,
                     )
+        if state is not None:
+            state.finish_step()
         return hidden, taps or None
 
 
@@ -678,6 +722,13 @@ class ErgoForCausalLM(BaseCausalLM):
             layer.post_attention_residual.refresh_coefficients()
             layer.post_ffn_residual.refresh_coefficients()
 
+    def post_quant_warmup(self) -> None:
+        """Pack the decode monokernel launches (``--decode-monokernel``) from
+        the final weights: every layer but the boundary layers must have one,
+        or startup fails."""
+        if self.model.config.decode_monokernel:
+            enable_decode_monokernels(self.model)
+
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         """Prepare FP32 all-reduce capacity for the routed-expert sums.
 
@@ -695,13 +746,23 @@ class ErgoForCausalLM(BaseCausalLM):
             2 * max_num_tokens * self.config.hidden_size,
             _MOE_FP32_ALL_REDUCE_MAX_BYTES // torch.float32.itemsize,
         )
-        return prepare_all_reduce_buffers(
+        prepared = prepare_all_reduce_buffers(
             moe.tp_ep_group,
             staged_max_numel=capacity,
             producer_direct_max_numel=0,
             dtype=torch.float32,
             backend=None,
         )
+        if self.model.config.decode_monokernel:
+            # The launches' mailbox scratch lives on the same Iris heap.
+            group = moe.tp_ep_group
+            prepare_monokernel_state(
+                self.model,
+                process_group_manager.get_device_process_group(group),
+                process_group_manager.get_process_group("gloo", group),
+                group.index(dist.get_rank()),
+            )
+        return prepared
 
 
 EntryClass = ErgoForCausalLM

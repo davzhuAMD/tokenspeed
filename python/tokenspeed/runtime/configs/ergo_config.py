@@ -37,6 +37,8 @@ class ErgoConfig(PretrainedConfig):
         local_attention_window: Positive number of visible tokens in a sliding
             layer, including the current token. Also exposed as ``sliding_window``.
         rope_theta: Rotary frequency base for sliding attention.
+        decode_monokernel: Whether decode steps of up to 16 rows run each MoE
+            layer's post-attention half as one monokernel launch.
         layer_types: Full attention at each interval and sliding attention elsewhere.
         cache_layer_types: Cache group labels. A mixed stack splits its sliding
             layers round-robin when they outnumber the full-attention layers.
@@ -52,6 +54,7 @@ class ErgoConfig(PretrainedConfig):
         global_attention_every_n_layers: int,
         local_attention_window: int,
         rope_theta: float,
+        decode_monokernel: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -61,6 +64,8 @@ class ErgoConfig(PretrainedConfig):
         self.global_attention_every_n_layers = global_attention_every_n_layers
         self.local_attention_window = local_attention_window
         self.rope_theta = rope_theta
+        # --decode-monokernel (model_config sets it on the target's config).
+        self.decode_monokernel = bool(decode_monokernel)
 
     @property
     def sliding_window(self) -> int:

@@ -1,0 +1,387 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Ergo decode monokernel seam (``docs/design/monokernel.md``).
+
+With ``--decode-monokernel``, ``ErgoModel`` builds every decoder layer from
+``ErgoMonokernelDecoderLayer`` (:class:`ErgoMonokernelLayer` before the
+regular layer class). A decode step that the kernels serve runs the
+post-attention half of every MoE layer as one persistent launch per layer
+and TP8 rank (``tokenspeed_kernel.ops.model.ergo.monokernel``):
+
+* o_proj and the attention all-reduce;
+* the attention boundary;
+* the router and top-8;
+* the EP8 routed experts and the TP8 shared expert;
+* the joint FFN all-reduce;
+* the FFN boundary with the next layer's input norm.
+
+The attention core (QKV projection, RoPE and the attention kernel) keeps the
+regular code and hands the launch its output before ``wo``, as DeepSeek
+V4.1's launches take their attention sublayer's output.
+
+* ``ErgoForCausalLM.post_quant_warmup`` calls :func:`enable_decode_monokernels`,
+  which packs each layer's launch from the loaded modules. Every layer but the
+  boundary layers must have one, or startup fails with the reasons.
+* ``prepare_communication_runtime`` calls :func:`prepare_monokernel_state`,
+  before cache sizing and graph capture. It gives the layers and the model one
+  :class:`ErgoMonokernelState`, whose mailbox scratch is on the Iris symmetric
+  heap: stages push to their peers.
+* ``ErgoModel.forward`` calls ``start_step()`` before its layers and
+  ``finish_step()`` after them.
+
+**Rows.** A step serves one or two requests of equal rows, at most 16 rows:
+a token row each, or a DSpark verify of 7 rows each. Other steps keep the
+regular path. Whether a step launches depends only on its mode and rows, so
+every packed layer launches or none does.
+
+**Boundary layers.** Layer 0 (the dense layer, after the embedding) and the
+last layer (before the LM head) keep the regular code in every forward.
+
+**The boundary between launches.** A launch takes the regular layer's
+arguments:
+- the whole FP32 residual rows, of which the first launch after a regular
+  layer reads its rank's owned slice;
+- the attention output before ``wo``.
+
+It returns ``(residual, hidden)``. ``hidden`` is the next layer's BF16
+attention input, as whole rows. ``residual`` is the whole FP32 rows when the
+next layer keeps the regular code or a draft's capture taps them
+(:meth:`ErgoMonokernelState.returns_whole_rows`). Otherwise it is the input
+rows unchanged: the next launch reads the owned columns that this launch
+wrote.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.distributed as dist
+
+from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.models.monokernel import (
+    NO_KERNEL,
+    MonokernelLayer,
+    MonokernelState,
+    unserved_error,
+)
+
+# Token rows of one launch: one or two requests' decode rows or verifies, at
+# most CHAIN_ROWS rows a request and MAX_ROWS in all (the stages' 16-row
+# MFMA tiles). A step of more requests or rows keeps the regular path.
+MAX_REQUESTS = 2
+CHAIN_ROWS = 8
+MAX_ROWS = MAX_REQUESTS * CHAIN_ROWS
+WORLD = 8
+# The kernels' model dimensions and constants (tokenspeed_kernel_amd's
+# ergo/dims.py). A checkpoint with other values keeps the regular path.
+KERNEL_SHAPES = {
+    "hidden_size": 8192,
+    "num_attention_heads": 64,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "moe_intermediate_size": 4096,
+    "shared_intermediate_size": 8192,
+}
+KERNEL_CONSTANTS = {"rms_norm_eps": 1e-12}
+
+# Why a layer has no monokernel. The startup report groups layers by these.
+BOUNDARY_LAYER = "the first and last layers hand over to the embedding and the LM head"
+NOT_TP8_EP8 = (
+    "attention and the dense projections are not TP8 with the routed experts "
+    "EP8 over the same 8 ranks"
+)
+OTHER_SHAPES = "model dimensions other than the kernels'"
+OTHER_CONSTANTS = "model constants other than the kernels'"
+NOT_MOE = "the layer's feed-forward is not an expert block"
+NOT_MXFP4 = "the routed experts are not MXFP4"
+NO_JOINT = "the shared and routed partials are not one joint FP32 all-reduce"
+
+
+def model_reasons(config, mapping) -> list[str]:
+    """Why no layer of a model of ``config`` on ``mapping`` has a monokernel
+    (empty when the kernels can serve it)."""
+    reasons = []
+    if not (
+        mapping.attn.tp_size == WORLD
+        and mapping.dense.tp_size == WORLD
+        and mapping.moe.ep_size == WORLD
+        and mapping.moe.tp_size == 1
+        and mapping.attn.tp_group == mapping.moe.tp_ep_group
+    ):
+        reasons.append(NOT_TP8_EP8)
+    if any(getattr(config, k) != v for k, v in KERNEL_SHAPES.items()):
+        reasons.append(OTHER_SHAPES)
+    if any(getattr(config, k) != v for k, v in KERNEL_CONSTANTS.items()):
+        reasons.append(OTHER_CONSTANTS)
+    return reasons
+
+
+def layer_reasons(config, layer: torch.nn.Module) -> list[str]:
+    """Why ``layer`` (an ``ErgoDecoderLayer``) has no monokernel, past the
+    model's reasons. A layer below ``config.num_dense_blocks`` is dense
+    (``ErgoDecoderLayer`` builds an ``ErgoMLP`` there)."""
+    if layer.layer_id < config.num_dense_blocks:
+        return [NOT_MOE]
+    moe = layer.feed_forward
+    reasons = []
+    if moe.routed.up_proj.dtype != torch.uint8:
+        reasons.append(NOT_MXFP4)
+    if moe.joint_group is None:
+        reasons.append(NO_JOINT)
+    return reasons
+
+
+def layer_tensors(model: torch.nn.Module, index: int) -> dict[str, object]:
+    """The tensors that layer ``index``'s launch packs, as this rank's
+    regular modules hold them (no copies, no tile order), plus the routed
+    scaling factor. The next layer's input norm belongs to the launch: its
+    FFN boundary normalizes the next attention input."""
+    layer = model.layers[index]
+    moe = layer.feed_forward
+    routed = moe.routed
+    return {
+        "wo": layer.attention.wo.weight,
+        "post_attention_norm": layer.post_attention_norm.weight,
+        "attention_gate_branch": layer.post_attention_residual.branch_coefficient,
+        "attention_gate_stream": layer.post_attention_residual.stream_coefficient,
+        "ffn_norm": layer.ffn_norm.weight,
+        "gate_kernel": routed.gate_kernel,
+        "router_bias": routed.router_bias,
+        "routed_scaling": float(routed.routed_scaling_factor),
+        "up_proj": routed.up_proj,
+        "up_proj_scale": routed.up_proj_scale,
+        "down_proj": routed.down_proj,
+        "down_proj_scale": routed.down_proj_scale,
+        "expert_output_norm": routed.expert_output_norm.scale,
+        "expert_start": routed.expert_start,
+        "shared_up": moe.shared.up.weight,
+        "shared_down": moe.shared.down.weight,
+        "shared_norm": moe.shared_norm.weight,
+        "post_ffn_norm": layer.post_ffn_norm.weight,
+        "ffn_gate_branch": layer.post_ffn_residual.branch_coefficient,
+        "ffn_gate_stream": layer.post_ffn_residual.stream_coefficient,
+        "next_attention_norm": model.layers[index + 1].attention_norm.weight,
+    }
+
+
+def prepare_layer(model: torch.nn.Module, index: int):
+    """Layer ``index``'s packed launch, or why it has none."""
+    if index in (0, len(model.layers) - 1):
+        return [BOUNDARY_LAYER]
+    reasons = model_reasons(model.config, model.mapping) + layer_reasons(
+        model.config, model.layers[index]
+    )
+    if reasons:
+        return reasons
+    from tokenspeed_kernel.ops.model.ergo.monokernel import prepare_ergo_layer
+
+    fused = prepare_ergo_layer(MAX_ROWS, layer_tensors(model, index), WORLD)
+    return [NO_KERNEL] if fused is None else fused
+
+
+def takes_monokernels(rows: int, ctx: ForwardContext) -> bool:
+    """Whether a forward of ``rows`` token rows launches: a decode step of 1
+    to ``MAX_REQUESTS`` requests of equal rows (one token each, or a DSpark
+    verify), at most ``CHAIN_ROWS`` rows a request and ``MAX_ROWS`` in all.
+    A decode step gives every request the same rows, so ``rows / ctx.bs`` is
+    each request's chain."""
+    return (
+        ctx.forward_mode.is_decode()
+        and 1 <= ctx.bs <= MAX_REQUESTS
+        and 1 <= rows <= MAX_ROWS
+        and rows % ctx.bs == 0
+        and rows // ctx.bs <= CHAIN_ROWS
+    )
+
+
+def whole_rows_layers(fused: dict[int, object], taps) -> frozenset:
+    """The launching layers whose launch returns the whole residual rows:
+    the last launch before a regular layer, and a launch whose leaving
+    residual a draft taps (capture id ``i + 1`` is the residual leaving layer
+    ``i``, as ``ErgoModel.forward`` numbers it)."""
+    tapped = set(taps)
+    return frozenset(i for i in fused if i + 1 not in fused or i + 1 in tapped)
+
+
+class ErgoMonokernelState(MonokernelState):
+    """The state that all of a backbone's launches share: the mailbox
+    scratch on the Iris symmetric heap of the TP8 group, its heap bases, the
+    step counter (:class:`MonokernelState`), and which launches return whole
+    residual rows.
+
+    Args:
+        fused: Packed launches by layer index.
+        whole_rows: Layers whose launch returns whole residual rows
+            (:func:`whole_rows_layers`).
+        group, cpu_group: The TP8 device process group and its CPU twin.
+        rank: This process's rank in ``group``.
+    """
+
+    def __init__(
+        self,
+        fused: dict[int, object],
+        whole_rows: frozenset,
+        group: dist.ProcessGroup,
+        cpu_group: dist.ProcessGroup,
+        rank: int,
+    ) -> None:
+        from tokenspeed_kernel.ops.communication.iris import iris_symmetric_heap
+
+        device = torch.device(f"cuda:{torch.cuda.current_device()}")
+        context, iris_group = iris_symmetric_heap(group, rank, device)
+        # Nothing clears the scratch: the launch tags make old pairs stale.
+        super().__init__(context.zeros(self.scratch_shape(fused), dtype=torch.int64))
+        self.fused = fused
+        self.whole_rows = whole_rows
+        self.cpu_group = cpu_group
+        self.rank = rank
+        self.bases = iris_group.bases.to(device)
+        iris_group.finish_prepare()
+
+    @staticmethod
+    def scratch_shape(fused: dict[int, object]) -> tuple[int]:
+        """One layer's launch at a time uses the scratch: the largest."""
+        return (max(layer.scratch_pairs for layer in fused.values()),)
+
+    @staticmethod
+    def heap_bytes(fused: dict[int, object]) -> int:
+        """The Iris heap bytes the state allocates."""
+        return ErgoMonokernelState.scratch_shape(fused)[0] * 8
+
+    def returns_whole_rows(self, index: int) -> bool:
+        return index in self.whole_rows
+
+
+class ErgoMonokernelLayer(MonokernelLayer):
+    """The launch of an Ergo decoder layer's post-attention half (put it
+    before ``ErgoDecoderLayer`` in the bases)."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # This layer's packed launch, set after loading by
+        # enable_decode_monokernels. None for a boundary layer.
+        self.fused: object | None = None
+
+    def launch_chain(self, rows: int, ctx: ForwardContext) -> int | None:
+        if self.fused is None or not takes_monokernels(rows, ctx):
+            return None
+        return rows // ctx.bs
+
+    def _decode(
+        self,
+        chain: int,
+        *,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        positions: torch.Tensor,
+        ctx: ForwardContext,
+        next_norm: torch.nn.Module,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The attention core with the regular code, then the post-attention
+        half as one launch. ``next_norm`` is the next layer's input norm,
+        which the launch packed (``layer_tensors``)."""
+        from tokenspeed_kernel.ops.model.ergo.monokernel import ergo_layer_decode
+
+        state = self.monokernel_state
+        attended = self.attention.core(hidden_states, positions, ctx)
+        return ergo_layer_decode(
+            self.fused,
+            attended,
+            residual,
+            scratch=state.scratch,
+            step=state.step,
+            bases=state.bases,
+            rank=state.rank,
+            chain=chain,
+            whole_rows=state.returns_whole_rows(self.layer_id),
+        )
+
+
+def enable_decode_monokernels(model: torch.nn.Module) -> None:
+    """Pack every launching layer of ``model`` (an ``ErgoModel``), or fail
+    startup naming each layer that cannot launch, with its reasons."""
+    unserved: dict[int, list[str]] = {}
+    last = len(model.layers) - 1
+    for index, layer in enumerate(model.layers):
+        if index in (0, last):
+            layer.fused = None  # a boundary layer keeps the regular code
+            continue
+        packed = prepare_layer(model, index)
+        if isinstance(packed, list):
+            unserved[index] = packed
+        else:
+            layer.fused = packed
+    if unserved:
+        raise ValueError(unserved_error("Ergo", unserved))
+    reserve_monokernel_heap(model)
+
+
+def launching_layers(model: torch.nn.Module) -> dict[int, object]:
+    return {i: layer.fused for i, layer in enumerate(model.layers) if layer.fused}
+
+
+def reserve_monokernel_heap(model: torch.nn.Module) -> None:
+    """Reserve what :class:`ErgoMonokernelState` allocates on the Iris heap,
+    before the heap exists. :func:`enable_decode_monokernels` calls it."""
+    fused = launching_layers(model)
+    if not fused:
+        return
+    from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
+
+    reserve_iris_heap("ergo_monokernel", ErgoMonokernelState.heap_bytes(fused))
+
+
+def prepare_monokernel_state(
+    model: torch.nn.Module,
+    group: dist.ProcessGroup,
+    cpu_group: dist.ProcessGroup,
+    rank: int,
+) -> None:
+    """Give ``model``'s launching layers and the model one
+    :class:`ErgoMonokernelState` on the Iris heap of ``group`` (the TP8
+    device process group; ``cpu_group`` its CPU twin, ``rank`` this
+    process's rank in it). Call once, after the Iris collectives are
+    prepared and before graph capture."""
+    if model.monokernel_state is not None:
+        return
+    fused = launching_layers(model)
+    whole_rows = whole_rows_layers(fused, model.layers_to_capture)
+    state = ErgoMonokernelState(fused, whole_rows, group, cpu_group, rank)
+    for index in fused:
+        model.layers[index].monokernel_state = state
+    model.monokernel_state = state
+
+
+__all__ = [
+    "MAX_ROWS",
+    "ErgoMonokernelLayer",
+    "ErgoMonokernelState",
+    "enable_decode_monokernels",
+    "layer_reasons",
+    "layer_tensors",
+    "model_reasons",
+    "prepare_layer",
+    "prepare_monokernel_state",
+    "reserve_monokernel_heap",
+    "takes_monokernels",
+    "whole_rows_layers",
+]

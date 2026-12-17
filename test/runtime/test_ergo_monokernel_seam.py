@@ -1,0 +1,225 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""The Ergo decode monokernel seam: which steps launch, which layers pack,
+and the startup refusal. CPU only."""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+
+import pytest
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
+
+from tokenspeed.runtime.configs.ergo_config import ErgoConfig  # noqa: E402
+from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
+from tokenspeed.runtime.execution.context import ForwardContext  # noqa: E402
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
+    ForwardOutputLayout,
+)
+from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype  # noqa: E402
+from tokenspeed.runtime.models.ergo import (  # noqa: E402
+    ErgoDecoderLayer,
+    ErgoForCausalLM,
+    ErgoMonokernelDecoderLayer,
+)
+from tokenspeed.runtime.models.ergo_monokernel import (  # noqa: E402
+    BOUNDARY_LAYER,
+    MAX_ROWS,
+    NOT_MXFP4,
+    NOT_TP8_EP8,
+    OTHER_CONSTANTS,
+    OTHER_SHAPES,
+    enable_decode_monokernels,
+    model_reasons,
+    takes_monokernels,
+    whole_rows_layers,
+)
+from tokenspeed.runtime.utils.server_args import (  # noqa: E402
+    decode_monokernel_refusal,
+)
+
+
+def _ctx(mode: ForwardMode, bs: int, rows: int) -> ForwardContext:
+    return ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=bs,
+        num_extends=bs if mode.is_extend() else 0,
+        input_num_tokens=rows,
+        forward_mode=mode,
+        output_layout=ForwardOutputLayout(0, 0, bs, 1),
+    )
+
+
+def test_decode_steps_of_up_to_two_requests_take_the_kernels() -> None:
+    """One or two requests of equal rows, at most 8 rows a request (a
+    DSpark-6 verify is 7) and 16 in all, launch; anything else keeps the
+    regular path."""
+    assert takes_monokernels(1, _ctx(ForwardMode.DECODE, 1, 1))
+    assert takes_monokernels(7, _ctx(ForwardMode.DECODE, 1, 7))
+    assert takes_monokernels(14, _ctx(ForwardMode.DECODE, 2, 14))
+    assert takes_monokernels(MAX_ROWS, _ctx(ForwardMode.DECODE, 2, MAX_ROWS))
+    assert not takes_monokernels(21, _ctx(ForwardMode.DECODE, 3, 21))
+    assert not takes_monokernels(18, _ctx(ForwardMode.DECODE, 2, 18))
+    # One request's 16 rows: a chain the kernels do not compile.
+    assert not takes_monokernels(MAX_ROWS, _ctx(ForwardMode.DECODE, 1, MAX_ROWS))
+    assert not takes_monokernels(7, _ctx(ForwardMode.EXTEND, 1, 7))
+    assert not takes_monokernels(1, _ctx(ForwardMode.IDLE, 1, 1))
+
+
+def test_the_last_launch_and_tapped_launches_return_whole_rows() -> None:
+    """Layers 1-62 launch on a 64-layer model. The launch before the regular
+    last layer, and every launch whose leaving residual a draft taps
+    (capture id i + 1), return whole residual rows; a tap of layer 0's
+    output (id 1) leaves the launches alone."""
+    fused = {i: object() for i in range(1, 63)}
+    assert whole_rows_layers(fused, []) == {62}
+    assert whole_rows_layers(fused, [1, 32, 63]) == {31, 62}
+
+
+def _config(**overrides) -> ErgoConfig:
+    """Ergo's served dimensions, without weights."""
+    values = dict(
+        architectures=["ErgoForCausalLM"],
+        vocab_size=1024,
+        hidden_size=8192,
+        num_attention_heads=64,
+        head_dim=128,
+        num_key_value_heads=8,
+        num_hidden_layers=64,
+        num_dense_blocks=1,
+        global_attention_every_n_layers=4,
+        local_attention_window=512,
+        rope_theta=10000,
+        rms_norm_eps=1e-12,
+        first_dense_intermediate_size=32768,
+        shared_intermediate_size=8192,
+        moe_intermediate_size=4096,
+        num_experts=256,
+        num_experts_per_tok=8,
+        moe_routed_scaling_factor=2.8284271247461903,
+    )
+    values.update(overrides)
+    return ErgoConfig(**values)
+
+
+def _mapping(world: int, moe_tp: int, moe_ep: int) -> Mapping:
+    return Mapping(
+        rank=0,
+        world_size=world,
+        attn_tp_size=world,
+        attn_dp_size=1,
+        dense_tp_size=world,
+        dense_dp_size=1,
+        moe_tp_size=moe_tp,
+        moe_ep_size=moe_ep,
+        moe_dp_size=1,
+        vision_tp_size=1,
+        vision_dp_size=world,
+        linear_attn_tp_size=world,
+        pp_size=1,
+        pp_layer_partition=None,
+        nprocs_per_node=world,
+        nnodes=1,
+        base_gpu_id=0,
+        gpu_id_step=1,
+    )
+
+
+def test_ergo_at_tp8_ep8_has_monokernels() -> None:
+    assert model_reasons(_config(), _mapping(8, 1, 8)) == []
+    assert decode_monokernel_refusal(["ErgoForCausalLM"]) is None
+    assert _config(decode_monokernel=True).decode_monokernel
+
+
+@pytest.mark.parametrize("moe_tp, moe_ep", [(8, 1), (4, 2)])
+def test_other_moe_splits_keep_the_regular_path(moe_tp, moe_ep) -> None:
+    """The experts stage reads whole local experts (EP8)."""
+    assert model_reasons(_config(), _mapping(8, moe_tp, moe_ep)) == [NOT_TP8_EP8]
+
+
+@pytest.mark.parametrize(
+    "override, reason",
+    [({"hidden_size": 4096}, OTHER_SHAPES), ({"rms_norm_eps": 1e-6}, OTHER_CONSTANTS)],
+)
+def test_other_dimensions_keep_the_regular_path(override, reason) -> None:
+    assert model_reasons(_config(**override), _mapping(8, 1, 8)) == [reason]
+
+
+def _tiny_model() -> ErgoForCausalLM:
+    """A 4-layer Ergo model on one rank with BF16 experts and the switch on:
+    the kernels serve none of its layers."""
+    config = _config(
+        vocab_size=128,
+        hidden_size=256,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        num_hidden_layers=4,
+        global_attention_every_n_layers=2,
+        local_attention_window=13,
+        max_position_embeddings=192,
+        first_dense_intermediate_size=192,
+        shared_intermediate_size=128,
+        intermediate_size=128,
+        moe_intermediate_size=128,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_expert_output_rms_norm=True,
+        moe_latent_size=0,
+        moe_routing_method="sigmoid_topk",
+        tie_word_embeddings=False,
+        global_attention_scale=None,
+        decode_monokernel=True,
+    )
+    with set_default_torch_dtype(torch.bfloat16):
+        return ErgoForCausalLM(config, Mapping(rank=0, world_size=1), quant_config=None)
+
+
+def test_the_switch_builds_monokernel_layers() -> None:
+    model = _tiny_model()
+    assert all(
+        isinstance(layer, ErgoMonokernelDecoderLayer)
+        and isinstance(layer, ErgoDecoderLayer)
+        for layer in model.model.layers
+    )
+    assert model.model.monokernel_state is None
+
+
+def test_a_model_the_kernels_cannot_pack_fails_startup() -> None:
+    """--decode-monokernel never serves a layer without its kernel: loading
+    fails and names every non-boundary layer with its reasons. The boundary
+    layers (0 and the last) keep the regular code and are not reported."""
+    model = _tiny_model()
+    with pytest.raises(ValueError) as failure:
+        enable_decode_monokernels(model.model)
+    message = str(failure.value)
+    for reason in (NOT_TP8_EP8, OTHER_SHAPES, NOT_MXFP4):
+        assert re.search(re.escape(reason) + r": layers 1, 2\b", message), message
+    assert BOUNDARY_LAYER not in message
+    assert all(layer.fused is None for layer in model.model.layers)
