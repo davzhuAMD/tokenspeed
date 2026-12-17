@@ -59,12 +59,22 @@ def test_matches_torch_router(tokens, dtype):
     weights, ids = sigmoid_bias_topk_fp32(logits, bias, 8, SCALE, dtype)
     want_weights, want_ids = _torch_router(logits, bias, 8, dtype)
     assert ids.dtype == torch.int64 and weights.dtype == dtype
-    torch.testing.assert_close(ids, want_ids, atol=0, rtol=0)
     if torch.version.hip is not None:
+        # ROCm's topk returns these slots in descending order, as the kernel does.
+        torch.testing.assert_close(ids, want_ids, atol=0, rtol=0)
         torch.testing.assert_close(weights, want_weights, atol=0, rtol=0)
     else:
+        # Elsewhere topk(sorted=False) leaves the slot order unspecified.
+        order, want_order = ids.argsort(1), want_ids.argsort(1)
         torch.testing.assert_close(
-            weights.float(), want_weights.float(), atol=0, rtol=2**-7
+            ids.gather(1, order), want_ids.gather(1, want_order), atol=0, rtol=0
+        )
+        torch.testing.assert_close(
+            weights.gather(1, order).float(),
+            want_weights.gather(1, want_order).float(),
+            atol=0,
+            # Another slot order sums the weights in another FP32 order.
+            rtol=2**-7 if dtype == torch.bfloat16 else 1e-6,
         )
 
 
