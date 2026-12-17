@@ -256,6 +256,77 @@ def _worker(me: int, port: int, rows_list, routing, results) -> None:
                 forward(False)
             times.append(_median_us(graph))
 
+            # The split: front launch, the regular EP8 experts, back launch.
+            x_buf = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=device)
+            id_buf = torch.empty(rows, 8, dtype=torch.int32, device=device)
+            weight_buf = torch.empty(rows, 8, device=device)
+            routed_buf = torch.empty(rows, HIDDEN, device=device)
+
+            def split(compile_only: bool) -> None:
+                for i in range(LAYERS):
+                    w = sets[i]
+                    shared_args = dict(
+                        scratch=scratch,
+                        step=step,
+                        peer_bases=group.bases,
+                        layer=i,
+                        chain=1,
+                        trace_buf=None,
+                        stuck_rec=None,
+                        check_parity=False,
+                        compile_only=compile_only,
+                    )
+                    layer.launch_gluon_ergo_layer_front_gfx950(
+                        w.packed,
+                        z=z[i],
+                        h=hs[i],
+                        x_out=x_buf,
+                        ids_out=id_buf,
+                        weights_out=weight_buf,
+                        **shared_args,
+                    )
+                    if not compile_only:
+                        ids = id_buf.long()
+                        expert_norm_combine(
+                            relu2_moe_routes(
+                                x_buf,
+                                ids,
+                                w.expert_start,
+                                w.up,
+                                w.down,
+                                w.up_scale,
+                                w.down_scale,
+                                output_dtype=torch.bfloat16,
+                            ),
+                            ids,
+                            weight_buf,
+                            w.expert_gain,
+                            w.expert_start,
+                            EPS,
+                            out=routed_buf,
+                        )
+                    layer.launch_gluon_ergo_layer_back_gfx950(
+                        w.packed,
+                        routed=routed_buf,
+                        h_out=h_outs[i],
+                        a_out=a_out[i],
+                        next_gain=sets[(i + 1) % LAYERS].input_gain[own].contiguous(),
+                        **shared_args,
+                    )
+                    if compile_only:
+                        return
+                step.add_(1)
+
+            split(True)
+            dist.barrier()
+            split(False)
+            torch.cuda.synchronize()
+            dist.barrier()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                split(False)
+            times.append(_median_us(graph))
+
             def regular() -> None:
                 for i in range(LAYERS):
                     w = sets[i]
@@ -325,8 +396,9 @@ def _worker(me: int, port: int, rows_list, routing, results) -> None:
         dist.all_gather(gathered, torch.tensor(times, dtype=torch.float64))
         if me == 0:
             per_case = torch.stack(gathered).T.tolist()
-            results["layer"] = per_case[0::2]
-            results["regular"] = per_case[1::2]
+            results["layer"] = per_case[0::3]
+            results["split"] = per_case[1::3]
+            results["regular"] = per_case[2::3]
     finally:
         dist.destroy_process_group()
 
@@ -352,12 +424,14 @@ def main() -> None:
             nprocs=WORLD,
             join=True,
         )
-        for rows, launch, chain in zip(args.rows, results["layer"], results["regular"]):
+        for rows, launch, split, chain in zip(
+            args.rows, results["layer"], results["split"], results["regular"]
+        ):
             print(
                 f"BENCH8 rows={rows} ({routing} routing): layer launch "
-                f"{max(launch):.2f} us, regular chain {max(chain):.2f} us per layer "
-                f"(cold weights, 8 ranks, max over ranks); per rank "
-                f"{[round(t, 2) for t in launch]} | {[round(t, 2) for t in chain]}",
+                f"{max(launch):.2f} us, split {max(split):.2f} us, regular chain "
+                f"{max(chain):.2f} us per layer (cold weights, 8 ranks, max over "
+                f"ranks)",
                 flush=True,
             )
 

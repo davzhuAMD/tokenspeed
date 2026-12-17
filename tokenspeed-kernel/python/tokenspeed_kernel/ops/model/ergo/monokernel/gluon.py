@@ -31,6 +31,9 @@ from tokenspeed_kernel.signature import format_signatures
 
 try:
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import layer as _ergo_layer
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.dims import (
+        RMS_EPS as _ERGO_RMS_EPS,
+    )
 except ImportError:
     _ergo_layer = None
 
@@ -98,6 +101,34 @@ if _ergo_layer is not None:
         )
         return weights, scratch_pairs
 
+    def _routed_local_sum(weights, x, ids, route_weights, out) -> None:
+        """The regular path's EP8 experts on the front launch's FFN input and
+        top-8: this rank's FP32 routed local sum into ``out``."""
+        # Imported here: the regular MoE ops come from the kernel package.
+        from tokenspeed_kernel.ops.moe import expert_norm_combine, relu2_moe_routes
+
+        up, up_scale, down, down_scale, gain = weights.experts
+        start = weights.rank * int(_ergo_layer.LOCAL_EXPERTS)
+        ids = ids.long()
+        expert_norm_combine(
+            relu2_moe_routes(
+                x,
+                ids,
+                start,
+                up,
+                down,
+                up_scale,
+                down_scale,
+                output_dtype=torch.bfloat16,
+            ),
+            ids,
+            route_weights,
+            gain,
+            start,
+            float(_ERGO_RMS_EPS.value),
+            out=out,
+        )
+
     @register_kernel(
         "monokernel",
         "ergo_layer_decode",
@@ -123,13 +154,16 @@ if _ergo_layer is not None:
         chain: int,
         compile_only: bool,
     ) -> None:
-        _ergo_layer.launch_gluon_ergo_layer_gfx950(
-            weights,
-            z=z,
-            h=h,
-            h_out=h_out,
-            a_out=a_out,
-            next_gain=next_gain,
+        # Serving runs the half as two launches around the regular path's
+        # experts (layer.py: the split), which outpace the in-launch expert
+        # stages at every measured row count but one row.
+        rows, hidden, top_k = z.shape[0], int(_ergo_layer.HIDDEN), 8
+        device = z.device
+        x = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
+        ids = torch.empty(rows, top_k, dtype=torch.int32, device=device)
+        route_weights = torch.empty(rows, top_k, dtype=torch.float32, device=device)
+        routed = torch.empty(rows, hidden, dtype=torch.float32, device=device)
+        common = dict(
             scratch=scratch,
             step=step,
             peer_bases=bases,
@@ -142,4 +176,29 @@ if _ergo_layer is not None:
             # step's layer 1 follows layer 62 on the other copy.
             check_parity=False,
             compile_only=compile_only,
+        )
+        _ergo_layer.launch_gluon_ergo_layer_front_gfx950(
+            weights,
+            z=z,
+            h=h,
+            x_out=x,
+            ids_out=ids,
+            weights_out=route_weights,
+            **common,
+        )
+        if compile_only:
+            # Compile the regular experts' kernels too, on inputs of these
+            # shapes, so no rank compiles them between its two launches
+            # while its peers poll.
+            x.zero_()
+            ids.zero_()
+            route_weights.zero_()
+        _routed_local_sum(weights, x, ids, route_weights, routed)
+        _ergo_layer.launch_gluon_ergo_layer_back_gfx950(
+            weights,
+            routed=routed,
+            h_out=h_out,
+            a_out=a_out,
+            next_gain=next_gain,
+            **common,
         )

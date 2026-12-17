@@ -144,7 +144,11 @@ def ergo_layer_decode(
     """The post-attention half of one decode step of a packed layer for the
     rows of one or more requests (a decode row each, or a speculative
     verify's consecutive tokens), on every rank of the TP8 group at once (the
-    launches exchange values).
+    launches exchange values). It runs as two launches around the regular
+    path's EP8 experts kernels, which outpace the in-launch expert stages:
+    the front launch (o_proj, the attention boundary, the router and top-8,
+    the shared expert), the experts, then the back launch (the FFN
+    boundary).
 
     Args:
         layer: From :func:`prepare_ergo_layer`.
