@@ -148,15 +148,17 @@ Qwen3.8-Flash-Next decode batches.
   `_DECODE_CONFIGS`, or, for the buckets `_DERIVED_DECODE_BUCKETS` lists, one
   `_derived_decode_config` computes from the bucket, the weight shape and the
   CU count. A measured shape may also list finer bounds inside a bucket
-  (`144, 160, 192, 288, 384`), each serving the rows from the bucket below up
-  to it, so a few rows past a power of two do not take the next bucket's
-  tiles. Each measured entry beat `torch.mm` (hipBLASLt) by at least 4%, at
-  the row counts its model sends, in cold-cache sweeps at Kimi K3 TP8, Muse
-  Spark TP4/TP8, Qwen3.8-Flash-Next TP1/TP2, Qwen4-35B-A3B TP1 and Ergo TP8
-  shapes; table comments note the exceptions (Ergo's QKV projection at 448-512
-  rows is within 5% of hipBLASLt, not faster). Each derived bucket beat
+  (`144, 160, 192, 288, 384, 480`), each serving the rows from the bucket
+  below up to it, so a few rows past a power of two do not take the next
+  bucket's tiles. Each measured entry beat `torch.mm` (hipBLASLt) by at least
+  4%, at the row counts its model sends, in cold-cache sweeps at Kimi K3 TP8,
+  Muse Spark TP4/TP8, Qwen3.8-Flash-Next TP1/TP2, Qwen4-35B-A3B TP1 and Ergo
+  TP8 shapes; table comments note the exceptions. Each derived bucket beat
   `torch.mm` at every row count timed inside it (Qwen4-35B-A3B TP1 MoE
-  router), in cold-cache graph replay on MI350X.
+  router), in cold-cache graph replay on MI350X. Time split-K configs in
+  graphs captured inside `capture_session`, as serving captures them: outside
+  one, `zeroed_state` zeroes each launch's arrival counters with an extra
+  launch in the graph, about 1.5-2 us per GEMM.
 - `launch_gluon_mm_a16w16_decode_add3_gfx950` computes `A @ B.T + X + Y` in
   one launch, adding both BF16 addends to the FP32 accumulator before the
   single rounding. It reuses the decode tile for `M` and accepts only buckets
@@ -4121,7 +4123,11 @@ the Triton kernel does; the deeper down projection reads first.
 
 The combine runs one program per token over its `top_k` slots in order:
 BF16 rounding, the RMS reduction in Triton's per-lane layout, the gain, BF16
-rounding and the weighted FP32 sum, with `enable_fp_fusion=False`.
+rounding and the weighted FP32 sum, with `enable_fp_fusion=False`. Unlike
+the Triton kernel, it loads the token's ids and routing weights together
+before the first slot (every thread holds all of them and picks a slot's in
+registers; the expert goes through `wave_uniform_i32` for the gain's buffer
+base), so the slots do not each wait on a scalar load.
 
 ### MXFP4 sorted experts
 
