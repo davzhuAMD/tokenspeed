@@ -48,22 +48,31 @@ expert ID, so programs of selected experts come first in the grid and the
 programs past the union's size exit at once. A launch serves at most
 ``MAX_ROUTES`` routes (``MAX_ROWS`` decode rows of ``TOP_K``).
 
-Phase B moves these GEMVs onto the monokernel framework's tasks and
-mailboxes; ``ergo_experts_stage`` is the standalone composition.
+``ergo_experts_stage`` runs the computation as standalone launches. The
+stage form below (:func:`stages`, :func:`experts_stages`) runs it as stages
+of the layer's monokernel launch: it reads the top-8 stage's ``route`` and
+the attention boundary's ``xin`` and puts the partial into the FFN
+boundary's ``red2``.
 """
 
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel_amd import _extern
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import attn_boundary
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.dims import (
     EXPERT_INTER,
     HIDDEN,
     LOCAL_EXPERTS,
     MX_BLOCK,
+    OWNED,
     RMS_EPS,
     TOP_K,
+    WORLD,
 )
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 
 MAX_ROWS = 16
 ROWS = gl.constexpr(MAX_ROWS)
@@ -381,3 +390,418 @@ def ergo_experts_stage(
         enable_fp_fusion=False,
     )
     return partial
+
+
+# ---------------------------------------------------------------------------
+# Stage form: the same computation as stages of the layer's monokernel launch.
+#
+# Every stage polls the rows' top-8 (``route``) and derives the slots itself:
+# slot ``i`` is the ``i``-th selected local expert by ID. Its tasks run in
+# rounds over the grid, slot major, so the CTAs share the union's work
+# evenly and a CTA skips the tasks past the union without polling them.
+#
+# * eup, UP_BLOCKS tasks a slot (32 intermediate columns): polls every row's
+#   FFN input flags once (``xflag``), then for each route of the slot loads the
+#   row's ``xin`` words into LDS, runs the up GEMV for the even and the odd
+#   columns, and puts the BF16 squared ReLU as BF16 pairs into the row's
+#   ``eact`` at the route's pick.
+# * edown, DOWN_BLOCKS tasks a slot (32 hidden columns): for each route of the
+#   slot, polls the pick's ``eact`` into LDS, runs the down GEMV, and puts the
+#   BF16 outputs as pairs into ``ey`` and their FP32 sum of squares into
+#   ``ess`` (one per column block).
+# * ecomb, WORLD tasks a row (the owner's 1024 columns): for each local pick
+#   in pick order, the mean square from ``ess``, the per-expert RMSNorm with
+#   the gain, BF16, times the route weight, summed in FP32; then put into the
+#   owner's ``red2`` as this rank's routed partial (kind 1). A row without a
+#   local route puts zeros: the FFN boundary waits for every rank's partial.
+# ---------------------------------------------------------------------------
+
+UP_N = gl.constexpr(32)  # intermediate columns of an eup task
+DOWN_N = gl.constexpr(32)  # hidden columns of an edown task
+UP_BLOCKS = gl.constexpr(EXPERT_INTER // UP_N)  # eup tasks a slot
+DOWN_BLOCKS = gl.constexpr(HIDDEN // DOWN_N)  # edown tasks a slot
+UP_TASKS = gl.constexpr(LOCAL_EXPERTS * UP_BLOCKS)
+DOWN_TASKS = gl.constexpr(LOCAL_EXPERTS * DOWN_BLOCKS)
+RED2_KINDS = gl.constexpr(2)  # red2 kind 0: the shared expert; 1: the routed sum
+ROUTED_KIND = gl.constexpr(1)
+# Flags of a row's FFN input: one per attention-boundary task of every rank.
+XFLAGS = gl.constexpr(WORLD.value * attn_boundary.TASKS.value)
+
+PEERS = ("red2",)
+
+
+def regions() -> tuple[tuple[str, int], ...]:
+    """The experts' regions, per row. ``red2`` is the FFN boundary's input
+    region (FP32 values ``[source rank][kind][owned column]``); a plan with
+    the FFN boundary or the shared expert declares it once."""
+    top_k, inter, hidden = int(TOP_K), int(EXPERT_INTER), int(HIDDEN)
+    return (
+        ("eact", top_k * inter // 2),  # BF16 pairs of the activation [pick][column]
+        ("ey", top_k * hidden // 2),  # BF16 pairs of the down projection [pick][column]
+        ("ess", top_k * int(DOWN_BLOCKS)),  # FP32 sums of y^2 [pick][column block]
+        ("red2", int(WORLD) * int(RED2_KINDS) * int(OWNED)),
+    )
+
+
+def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
+    """eup, edown and ecomb of ``rows`` token rows, placed by ``bases``
+    (task 0 of each stage on CTA ``bases["experts"]``). They read ``route``
+    (the top-8 stage's output), ``xin`` and ``xflag`` (the attention
+    boundary's FFN input)."""
+    (base,) = placement(bases, ("experts",))
+    return (
+        Stage(
+            "eup",
+            int(UP_TASKS),
+            base,
+            reads=("route", "xin", "xflag"),
+            writes=("eact",),
+        ),
+        Stage(
+            "edown",
+            int(DOWN_TASKS),
+            base,
+            reads=("route", "eact"),
+            writes=("ey", "ess"),
+        ),
+        Stage(
+            "ecomb",
+            rows * int(WORLD),
+            base,
+            reads=("route", "ey", "ess"),
+            writes=("red2",),
+        ),
+    )
+
+
+@gluon.jit
+def _or(a, b):
+    return a | b
+
+
+@gluon.jit
+def _popcount(x):
+    """Set bits of each int64 ``x`` in ``[0, 2^32)``."""
+    x = x - ((x >> 1) & 0x55555555)
+    x = (x & 0x33333333) + ((x >> 2) & 0x33333333)
+    x = (x + (x >> 4)) & 0x0F0F0F0F
+    return ((x * 0x01010101) >> 24) & 0xFF
+
+
+@gluon.jit
+def _local_routes(mb, RANK: gl.constexpr):
+    """Poll every row's top-8. Returns ``(ids, mask, count)``: the local
+    expert of each pick, ``[ROWS, TOP_K]`` int32 (-1 for another rank's
+    expert or a padding row), the bit mask of the selected local experts
+    (int64) and its size."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    # The whole tile in every wave: the row and pick reductions stay in it.
+    il: gl.constexpr = gl.BlockedLayout([2, 1], [8, 8], [gl.num_warps(), 1], [1, 0])
+    row = gl.arange(0, ROWS, gl.SliceLayout(1, il))[:, None]
+    pick = gl.arange(0, TOP_K, gl.SliceLayout(0, il))[None, :]
+    (got,) = mb.poll_many(("route",), (mb.row_offset(row) + pick,))
+    local = got - RANK * LOCAL_EXPERTS
+    ids = gl.where((row < R) & (local >= 0) & (local < LOCAL_EXPERTS), local, -1)
+    one = gl.full(ids.shape, 1, gl.int64, il)
+    bits = gl.where(ids >= 0, one << gl.maximum(ids, 0).to(gl.int64), 0)
+    # A row picks an expert at most once, so its bits are distinct and their
+    # sum is their OR.
+    mask = gl.reduce(gl.sum(bits, 1), 0, _or)
+    return ids, mask, _popcount(mask).to(gl.int32)
+
+
+@gluon.jit
+def _slot(ids, mask, slot):
+    """``(expert, picks)``: the local expert of slot ``slot`` (the
+    ``slot``-th set bit of ``mask``) and the pick of each row that chose it,
+    ``[ROWS]`` (-1 for none)."""
+    el: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
+    e = gl.arange(0, LOCAL_EXPERTS, el).to(gl.int64)
+    below = _popcount(mask & ((gl.full(e.shape, 1, gl.int64, el) << e) - 1))
+    chosen = ((mask >> e) & 1) == 1
+    expert = gl.max(gl.where(chosen & (below == slot), e, -1), 0).to(gl.int32)
+    pick = gl.arange(0, TOP_K, gl.SliceLayout(0, ids.type.layout))[None, :]
+    return expert, gl.max(gl.where(ids == expert, pick, -1), 1)
+
+
+@gluon.jit
+def _pick_of(picks, r):
+    """Row ``r``'s pick of ``picks`` (``[ROWS]``)."""
+    row = gl.arange(0, ROWS, picks.type.layout)
+    return gl.max(gl.where(row == r, picks, -1), 0)
+
+
+@gluon.jit
+def _pair_gemv(
+    x_smem,
+    w_ptr,
+    s_ptr,
+    col0,
+    K: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_KB: gl.constexpr,
+):
+    """FP32 ``x @ W[c]^T`` of the even and of the odd columns ``c`` of
+    ``col0 .. col0 + BLOCK_N - 1`` (``[BLOCK_N / 2]`` each): ``x_smem`` is a
+    BF16 row of ``K`` values in LDS, ``w_ptr`` / ``s_ptr`` one expert's packed
+    ``[N, K / 2]`` bytes and ``[N, K / 32]`` E8M0 scales."""
+    layouts: gl.constexpr = _gemv_layouts(BLOCK_N // 2, BLOCK_KB, gl.num_warps())
+    packed_layout: gl.constexpr = layouts[0]
+    expanded_layout: gl.constexpr = layouts[1]
+    scale_layout: gl.constexpr = layouts[2]
+    even = col0 + 2 * gl.arange(0, BLOCK_N // 2, gl.SliceLayout(1, packed_layout))
+    even_s = col0 + 2 * gl.arange(0, BLOCK_N // 2, gl.SliceLayout(1, scale_layout))
+    acc_even = gl.zeros([BLOCK_N // 2], gl.float32, gl.SliceLayout(1, expanded_layout))
+    acc_odd = gl.zeros([BLOCK_N // 2], gl.float32, gl.SliceLayout(1, expanded_layout))
+    for kb0 in gl.static_range(0, K // 2, BLOCK_KB):
+        byte = kb0 + gl.arange(0, BLOCK_KB, gl.SliceLayout(0, packed_layout))
+        group = (2 * kb0) // MX_BLOCK + gl.arange(
+            0, (2 * BLOCK_KB) // MX_BLOCK, gl.SliceLayout(0, scale_layout)
+        )
+        x = (
+            x_smem.slice(2 * kb0, 2 * BLOCK_KB)
+            .load(gl.SliceLayout(0, expanded_layout))
+            .to(gl.float32)
+        )
+        packed = gl.amd.cdna4.buffer_load(
+            ptr=w_ptr, offsets=even[:, None] * (K // 2) + byte[None, :]
+        )
+        scales = gl.amd.cdna4.buffer_load(
+            ptr=s_ptr, offsets=even_s[:, None] * (K // MX_BLOCK) + group[None, :]
+        )
+        weight = gl.amd.cdna4.scaled_upcast(packed, scales, gl.bfloat16, axis=1)
+        acc_even += gl.sum(weight.to(gl.float32) * x[None, :], axis=1)
+        packed = gl.amd.cdna4.buffer_load(
+            ptr=w_ptr, offsets=(even + 1)[:, None] * (K // 2) + byte[None, :]
+        )
+        scales = gl.amd.cdna4.buffer_load(
+            ptr=s_ptr,
+            offsets=(even_s + 1)[:, None] * (K // MX_BLOCK) + group[None, :],
+        )
+        weight = gl.amd.cdna4.scaled_upcast(packed, scales, gl.bfloat16, axis=1)
+        acc_odd += gl.sum(weight.to(gl.float32) * x[None, :], axis=1)
+    return acc_even, acc_odd
+
+
+@gluon.jit
+def _bf16_bits(x):
+    """The BF16 bits of FP32 ``x`` (rounded), in the low half of an int32."""
+    return x.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF
+
+
+@gluon.jit
+def _relu2(acc):
+    """The regular path's squared ReLU: BF16 projection, then BF16 square."""
+    positive = gl.maximum(acc.to(gl.bfloat16).to(gl.float32), 0.0)
+    return positive * positive
+
+
+@gluon.jit
+def _rows_lds(K: gl.constexpr):
+    """An int32 LDS row of ``K`` BF16 values (two a word) and its BF16 view."""
+    lds: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
+    words = gl.allocate_shared_memory(gl.int32, [K // 2], lds)
+    return words, words.reinterpret(gl.bfloat16, [K], lds)
+
+
+@gluon.jit
+def _own_tasks(mb, STAGE: gl.constexpr, active):
+    """``(task, n)``: this CTA runs tasks ``task + i * grid`` of stage
+    ``STAGE`` for ``i < n``, the ones below ``active``."""
+    task, _ = schedule.stage_rounds(mb.plan, STAGE)
+    G: gl.constexpr = schedule.grid(mb.plan)
+    return task, gl.maximum(active - task + G - 1, 0) // G
+
+
+@gluon.jit
+def up_stage(mb, w, s, RANK: gl.constexpr):
+    """This CTA's eup tasks.
+
+    Args:
+        mb: The launch's mailbox. ``xin`` / ``xflag`` hold every row's FFN
+            input (the attention boundary's), ``route`` its top-8.
+        w, s: The rank's up projection bytes ``[32, INTER, HIDDEN / 2]`` and
+            E8M0 scales ``[32, INTER, HIDDEN / 32]``.
+        RANK: This rank: local expert ``e`` is global expert ``32 RANK + e``.
+    """
+    mb.stamp("eup", trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    G: gl.constexpr = schedule.grid(mb.plan)
+    nw: gl.constexpr = gl.num_warps()
+    ids, mask, count = _local_routes(mb, RANK)
+    task, n = _own_tasks(mb, "eup", count * UP_BLOCKS)
+    mb.stamp("eup", trace.READY)
+    words, x_smem = _rows_lds(HIDDEN)
+    wl: gl.constexpr = gl.BlockedLayout([HIDDEN // (128 * nw)], [64], [nw], [0])
+    word = gl.arange(0, HIDDEN // 2, wl)
+    out_layout: gl.constexpr = _gemv_layouts(UP_N // 2, BLOCK_KB, nw)[1]
+    j = gl.arange(0, UP_N // 2, gl.SliceLayout(1, out_layout))
+    if n > 0:
+        # Every row's input once: one wave waits for the last row's flags (the
+        # boundary publishes the rows together), then the CTA checks them all.
+        lanes = gl.arange(0, 64 * nw, mailbox.lane_layout(nw))
+        mb.row(R - 1).pre_poll("xflag", lanes % XFLAGS)
+        fl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [nw, 1], [1, 0])
+        frow = gl.arange(0, ROWS, gl.SliceLayout(1, fl))[:, None]
+        flag = gl.arange(0, XFLAGS, gl.SliceLayout(0, fl))[None, :]
+        mb.poll_flags("xflag", mb.row_offset(frow) + flag)
+        # No load may issue before every wave's poll returned.
+        gl.barrier()
+    for i in range(n):
+        t = task + i * G
+        slot = t // UP_BLOCKS
+        col0 = (t % UP_BLOCKS) * UP_N
+        expert, picks = _slot(ids, mask, slot)
+        we = w + expert.to(gl.int64) * (EXPERT_INTER * (HIDDEN // 2))
+        se = s + expert.to(gl.int64) * (EXPERT_INTER * (HIDDEN // MX_BLOCK))
+        for r in range(R):
+            pick = _pick_of(picks, r)
+            if pick >= 0:
+                rmb = mb.row(r)
+                words.store(rmb.load_words("xin", word))
+                gl.barrier()
+                acc_even, acc_odd = _pair_gemv(
+                    x_smem, we, se, col0, HIDDEN, UP_N, BLOCK_KB
+                )
+                # The next route overwrites the row.
+                gl.barrier()
+                pair = _bf16_bits(_relu2(acc_even)) | (
+                    _bf16_bits(_relu2(acc_odd)) << 16
+                )
+                rmb.put("eact", pick * (EXPERT_INTER // 2) + col0 // 2 + j, pair)
+    mb.stamp("eup", trace.END)
+
+
+@gluon.jit
+def down_stage(mb, w, s, RANK: gl.constexpr):
+    """This CTA's edown tasks.
+
+    Args:
+        mb: The launch's mailbox.
+        w, s: The rank's down projection bytes ``[32, HIDDEN, INTER / 2]`` and
+            E8M0 scales ``[32, HIDDEN, INTER / 32]``.
+        RANK: This rank.
+    """
+    mb.stamp("edown", trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    G: gl.constexpr = schedule.grid(mb.plan)
+    nw: gl.constexpr = gl.num_warps()
+    PAIRS: gl.constexpr = EXPERT_INTER // 2  # eact pairs a pick
+    ids, mask, count = _local_routes(mb, RANK)
+    task, n = _own_tasks(mb, "edown", count * DOWN_BLOCKS)
+    mb.stamp("edown", trace.READY)
+    words, act = _rows_lds(EXPERT_INTER)
+    al: gl.constexpr = gl.BlockedLayout([PAIRS // (64 * nw)], [64], [nw], [0])
+    at = gl.arange(0, PAIRS, al)
+    lanes = gl.arange(0, 64 * nw, mailbox.lane_layout(nw))
+    # A hint pair of every other eup task of the pick (one per 32 pairs).
+    hints = gl.minimum(lanes * (PAIRS // 64), PAIRS - 1)
+    out_layout: gl.constexpr = _gemv_layouts(DOWN_N // 2, BLOCK_KB, nw)[1]
+    j = gl.arange(0, DOWN_N // 2, gl.SliceLayout(1, out_layout))
+    sl: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
+    first = gl.arange(0, 1, sl)
+    for i in range(n):
+        t = task + i * G
+        slot = t // DOWN_BLOCKS
+        block = t % DOWN_BLOCKS
+        col0 = block * DOWN_N
+        expert, picks = _slot(ids, mask, slot)
+        we = w + expert.to(gl.int64) * (HIDDEN * (EXPERT_INTER // 2))
+        se = s + expert.to(gl.int64) * (HIDDEN * (EXPERT_INTER // MX_BLOCK))
+        for r in range(R):
+            pick = _pick_of(picks, r)
+            if pick >= 0:
+                rmb = mb.row(r)
+                rmb.pre_poll("eact", pick * PAIRS + hints)
+                (got,) = rmb.poll_many(("eact",), (pick * PAIRS + at,))
+                words.store(got)
+                gl.barrier()
+                acc_even, acc_odd = _pair_gemv(
+                    act, we, se, col0, EXPERT_INTER, DOWN_N, BLOCK_KB
+                )
+                gl.barrier()
+                y_even = acc_even.to(gl.bfloat16).to(gl.float32)
+                y_odd = acc_odd.to(gl.bfloat16).to(gl.float32)
+                pair = _bf16_bits(y_even) | (_bf16_bits(y_odd) << 16)
+                rmb.put("ey", pick * (HIDDEN // 2) + col0 // 2 + j, pair)
+                squares = gl.sum(y_even * y_even + y_odd * y_odd, axis=0)
+                rmb.put(
+                    "ess",
+                    pick * DOWN_BLOCKS + block + first,
+                    gl.full([1], 0.0, gl.float32, sl) + squares,
+                )
+    mb.stamp("edown", trace.END)
+
+
+@gluon.jit
+def combine_stage(mb, gain, RANK: gl.constexpr):
+    """This CTA's ecomb tasks: task ``t`` sums row ``t // WORLD``'s local
+    routes over owner ``t % WORLD``'s columns.
+
+    Args:
+        mb: The launch's mailbox.
+        gain: The rank's FP32 per-expert output norm gains ``[32, HIDDEN]``.
+        RANK: This rank.
+    """
+    mb.stamp("ecomb", trace.START)
+    G: gl.constexpr = schedule.grid(mb.plan)
+    nw: gl.constexpr = gl.num_warps()
+    task0, rounds = schedule.stage_rounds(mb.plan, "ecomb")
+    cl: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
+    j = gl.arange(0, OWNED // 2, cl)  # column pairs of the owner's slice
+    block = gl.arange(0, DOWN_BLOCKS, cl)
+    k = gl.arange(0, 2 * TOP_K, cl)
+    lanes = gl.arange(0, 64 * nw, mailbox.lane_layout(nw))
+    hints = gl.minimum(lanes * (DOWN_BLOCKS // 64), DOWN_BLOCKS - 1)
+    for i in range(rounds):
+        row, owner, _ = schedule.row_task(mb.plan, task0 + i * G, WORLD)
+        rmb = mb.row(row)
+        (route,) = rmb.poll_many(("route",), (k,))
+        mb.stamp("ecomb", trace.READY)
+        col = owner * OWNED + 2 * j
+        total_lo = gl.zeros([OWNED // 2], gl.float32, cl)
+        total_hi = gl.zeros([OWNED // 2], gl.float32, cl)
+        for pick in range(TOP_K):
+            expert = gl.sum(gl.where(k == pick, route, 0), 0) - RANK * LOCAL_EXPERTS
+            if (expert >= 0) & (expert < LOCAL_EXPERTS):
+                weight = gl.sum(gl.where(k == TOP_K + pick, route, 0), 0).to(
+                    gl.float32, bitcast=True
+                )
+                rmb.pre_poll("ess", pick * DOWN_BLOCKS + hints)
+                squares, y = rmb.poll_many(
+                    ("ess", "ey"),
+                    (pick * DOWN_BLOCKS + block, pick * (HIDDEN // 2) + col // 2),
+                )
+                mean = gl.sum(squares.to(gl.float32, bitcast=True), 0) / HIDDEN
+                rstd = gl.rsqrt(mean + RMS_EPS)
+                g = gain + expert.to(gl.int64) * HIDDEN
+                y_lo = (y & 0xFFFF).to(gl.int16).to(gl.bfloat16, bitcast=True)
+                y_hi = ((y >> 16) & 0xFFFF).to(gl.int16).to(gl.bfloat16, bitcast=True)
+                n_lo = (y_lo.to(gl.float32) * rstd * gl.load(g + col)).to(gl.bfloat16)
+                n_hi = (y_hi.to(gl.float32) * rstd * gl.load(g + col + 1)).to(
+                    gl.bfloat16
+                )
+                # Unfused products, as the regular path's expert_norm_combine.
+                total_lo += _extern.arithmetic_fence(n_lo.to(gl.float32) * weight)
+                total_hi += _extern.arithmetic_fence(n_hi.to(gl.float32) * weight)
+        mb.stamp("ecomb", trace.COMPUTED)
+        at = (RANK * RED2_KINDS + ROUTED_KIND) * OWNED + 2 * j
+        rmb.put_peer("red2", owner, at, total_lo.to(gl.int32, bitcast=True))
+        rmb.put_peer("red2", owner, at + 1, total_hi.to(gl.int32, bitcast=True))
+    mb.stamp("ecomb", trace.END)
+
+
+@gluon.jit
+def experts_stages(mb, up, up_scale, down, down_scale, gain, RANK: gl.constexpr):
+    """This CTA's tasks of eup, edown and ecomb, in plan order.
+
+    Args:
+        mb: The launch's mailbox (a plan with :func:`stages`).
+        up, up_scale, down, down_scale: The rank's 32 local experts' MXFP4
+            projections, in the checkpoint's layout (see the module doc).
+        gain: The rank's FP32 per-expert output norm gains ``[32, HIDDEN]``.
+        RANK: This rank.
+    """
+    up_stage(mb, up, up_scale, RANK)
+    down_stage(mb, down, down_scale, RANK)
+    combine_stage(mb, gain, RANK)
