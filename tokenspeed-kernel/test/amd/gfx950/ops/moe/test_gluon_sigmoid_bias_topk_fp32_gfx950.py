@@ -18,7 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""GFX950 Gluon FP32 sigmoid router selection (``sigmoid_bias_topk_fp32``)."""
+"""GFX950 Gluon FP32 sigmoid router selection (``sigmoid_bias_topk_fp32``).
+
+The public entry point takes the Gluon kernel here, so these tests also run
+the portable Triton kernel explicitly, to keep it covered on gfx950."""
 
 import pytest
 import torch
@@ -28,6 +31,9 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 from tokenspeed_kernel.ops.moe import sigmoid_bias_topk_fp32  # noqa: E402
+from tokenspeed_kernel.ops.moe._triton.sigmoid_bias_topk_fp32 import (  # noqa: E402
+    _sigmoid_bias_topk_fp32_kernel,
+)
 from tokenspeed_kernel.selection import select_kernel  # noqa: E402
 from tokenspeed_kernel.signature import dense_format_signature  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.moe.sigmoid_bias_topk_fp32 import (  # noqa: E402
@@ -91,6 +97,8 @@ def test_matches_triton_and_torch_bitwise(tokens, dtype):
     # ROCm's topk returns these slots in descending order, as the kernel does.
     torch.testing.assert_close(ids, want_ids, atol=0, rtol=0)
     torch.testing.assert_close(weights, want_weights, atol=0, rtol=0)
+    torch.testing.assert_close(triton_ids, want_ids, atol=0, rtol=0)
+    torch.testing.assert_close(triton_weights, want_weights, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(
@@ -117,10 +125,16 @@ def test_strided_rows_match_triton_bitwise():
     torch.testing.assert_close(weights, triton_weights, atol=0, rtol=0)
 
 
-def test_ties_select_lower_ids_first():
+@pytest.mark.parametrize(
+    "router",
+    [launch_gluon_sigmoid_bias_topk_fp32_gfx950, None],
+    ids=["gluon", "triton"],
+)
+def test_ties_select_lower_ids_first(router):
+    router = _triton() if router is None else router
     logits = torch.zeros(2, 64, device="cuda")
     logits[1, 10:30] = 1.0
-    weights, ids = launch_gluon_sigmoid_bias_topk_fp32_gfx950(
+    weights, ids = router(
         logits, torch.zeros(64, device="cuda"), 8, SCALE, torch.float32
     )
     assert ids.tolist() == [list(range(8)), list(range(10, 18))]
@@ -138,3 +152,13 @@ def test_token_count_does_not_recompile():
             launch_gluon_sigmoid_bias_topk_fp32_gfx950(
                 logits, bias, 8, SCALE, torch.bfloat16
             )
+
+
+def test_triton_token_count_does_not_recompile():
+    router = _triton()
+    logits, bias = _logits(1, 256, seed=0)
+    router(logits, bias, 8, SCALE, torch.bfloat16)
+    with assert_no_triton_compile(_sigmoid_bias_topk_fp32_kernel):
+        for tokens in (2, 7, 16, 28, 56, 72, 112, 224, 448):
+            logits, bias = _logits(tokens, 256, seed=tokens)
+            router(logits, bias, 8, SCALE, torch.bfloat16)

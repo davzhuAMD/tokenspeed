@@ -148,14 +148,15 @@ Qwen3.8-Flash-Next decode batches.
   `_DECODE_CONFIGS`, or, for the buckets `_DERIVED_DECODE_BUCKETS` lists, one
   `_derived_decode_config` computes from the bucket, the weight shape and the
   CU count. A measured shape may also list finer bounds inside a bucket
-  (`144, 160, 192, 288`), each serving the rows from the bucket below up to it,
-  so a few rows past a power of two do not take the next bucket's tiles. Each
-  measured entry beat `torch.mm` (hipBLASLt) by at least 4%, at the row counts
-  its model sends, in cold-cache sweeps at Kimi K3 TP8, Muse Spark TP4/TP8,
-  Qwen3.8-Flash-Next TP1/TP2 and Qwen4-35B-A3B TP1 shapes; table comments
-  note the exceptions. Each derived bucket beat `torch.mm` at every row count
-  timed inside it (Qwen4-35B-A3B TP1 MoE router), in cold-cache graph replay
-  on MI350X.
+  (`144, 160, 192, 288, 384`), each serving the rows from the bucket below up
+  to it, so a few rows past a power of two do not take the next bucket's
+  tiles. Each measured entry beat `torch.mm` (hipBLASLt) by at least 4%, at
+  the row counts its model sends, in cold-cache sweeps at Kimi K3 TP8, Muse
+  Spark TP4/TP8, Qwen3.8-Flash-Next TP1/TP2, Qwen4-35B-A3B TP1 and Ergo TP8
+  shapes; table comments note the exceptions (Ergo's QKV projection at 448-512
+  rows is within 5% of hipBLASLt, not faster). Each derived bucket beat
+  `torch.mm` at every row count timed inside it (Qwen4-35B-A3B TP1 MoE
+  router), in cold-cache graph replay on MI350X.
 - `launch_gluon_mm_a16w16_decode_add3_gfx950` computes `A @ B.T + X + Y` in
   one launch, adding both BF16 addends to the FP32 accumulator before the
   single rounding. It reuses the decode tile for `M` and accepts only buckets
@@ -4839,8 +4840,12 @@ and the next input's norm.
 One program of four waves normalizes one row. The row's operands and every
 gain and coefficient load before the first reduction, and the three mean
 squares each meet across waves through one LDS exchange. On MI350X (CUDA
-graph, 8192 wide) it runs at 0.87-1.04x the Triton kernel's time from 7 to
-448 rows, 3.7-4.8 us at 7 rows and 10-16 us at 448.
+graph, 8192 wide) it runs at 0.87-1.00x the Triton kernel's time up to 256
+rows (3.7-4.8 us at 7 rows), and at 0.78-0.83x with caches flushed before
+each launch, since it waits for memory once where the Triton kernel waits
+three times. Past 256 rows two programs share a CU, and the second one's
+loads queue behind the first's (each program moves 176-256 KiB, most of it
+the gains and coefficients): 448 rows measured 1.0-1.13x.
 
 ### gfx950 Kimi K3 AttnRes
 

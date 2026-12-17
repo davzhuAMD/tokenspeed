@@ -18,7 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""GFX950 Gluon layer boundary of Ergo (``rms_norm_gated_residual``)."""
+"""GFX950 Gluon layer boundary of Ergo (``rms_norm_gated_residual``).
+
+The public entry point takes the Gluon kernel here, so these tests also run
+the portable Triton kernel explicitly, to keep it covered on gfx950."""
 
 import pytest
 import torch
@@ -29,6 +32,9 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 from tokenspeed_kernel.ops.residual import rms_norm_gated_residual  # noqa: E402
+from tokenspeed_kernel.ops.residual._triton.rms_gated_boundary import (  # noqa: E402
+    _rms_norm_gated_residual_kernel,
+)
 from tokenspeed_kernel.selection import select_kernel  # noqa: E402
 from tokenspeed_kernel.signature import dense_format_signature  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.residual.rms_gated_boundary import (  # noqa: E402
@@ -117,6 +123,8 @@ def test_matches_triton_and_unfused_bitwise(
     torch.testing.assert_close(got_next, triton_next, atol=0, rtol=0)
     torch.testing.assert_close(got_stream, want_stream, atol=0, rtol=0)
     torch.testing.assert_close(got_next, want_next, atol=0, rtol=0)
+    torch.testing.assert_close(triton_stream, want_stream, atol=0, rtol=0)
+    torch.testing.assert_close(triton_next, want_next, atol=0, rtol=0)
 
 
 def test_row_count_does_not_recompile():
@@ -132,11 +140,19 @@ def test_row_count_does_not_recompile():
                 launch_gluon_rms_norm_gated_residual_gfx950(*operands, EPS)
 
 
-def test_rejects_unpaired_shared_rows():
+def test_triton_row_count_does_not_recompile():
+    boundary = _kernel("triton", torch.bfloat16)
+    boundary(*_operands(1, 8192, True, 0, torch.bfloat16, torch.bfloat16), EPS)
+    with assert_no_triton_compile(_rms_norm_gated_residual_kernel):
+        for rows in (2, 7, 16, 28, 56, 72, 112, 224, 448):
+            operands = _operands(rows, 8192, True, rows, torch.bfloat16, torch.bfloat16)
+            boundary(*operands, EPS)
+
+
+@pytest.mark.parametrize("solution", ["gluon", "triton"])
+def test_rejects_unpaired_shared_rows(solution):
     stream, branch, shared, _, *rest = _operands(
         2, 1024, True, 1, torch.bfloat16, torch.bfloat16
     )
     with pytest.raises(ValueError, match="come together"):
-        launch_gluon_rms_norm_gated_residual_gfx950(
-            stream, branch, shared, None, *rest, EPS
-        )
+        _kernel(solution, torch.bfloat16)(stream, branch, shared, None, *rest, EPS)

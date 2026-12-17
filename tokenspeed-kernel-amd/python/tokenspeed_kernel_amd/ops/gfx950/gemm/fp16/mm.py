@@ -1787,7 +1787,7 @@ DECODE_M_BUCKETS = (4, 8, 16, 32, 64, 128, 256, 512)
 # bucket below up to the smallest listed one covering them with that entry, and
 # the rest with the bucket's own. A row-tail entry is keyed by the rows its
 # tiles cover, as one more row adds a whole tile.
-DECODE_M_SUB_BUCKETS = (144, 160, 192, 288)
+DECODE_M_SUB_BUCKETS = (144, 160, 192, 288, 384)
 # A ninth config element is a row tail (TAIL_M of gluon_mm_a16w16_medium_gfx950).
 _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # GLM-5.3 indexer wk + weights_proj (128 + 32 rows) over the 6144 hidden
@@ -1828,29 +1828,57 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # keep more weight bytes in flight than 256-deep ones at these rows. On
     # MI350X 16x16 tiles split eight ways beat the 32x32 four-way split at
     # every row count of the 8 and 16 buckets: 8.7-9.5 against 9.6-9.7 us.
+    # The 128-512 buckets serve verify of 10-73 requests (cold-weight graph
+    # replay on MI350X, against hipBLASLt's tile and its separate split-K
+    # reduction): 15.0-15.5 against 16.4-18.3 us at 65-128 rows, 19.6-21.7
+    # against 19.4-22.5 at 129-256, 20.6-21.2 against 22.6-23.3 at 288-364
+    # (three 128-row tiles, sub-bucket 384), and 27.0-27.5 against 26.0-29.7
+    # at 392-512: four 128-row tiles of 128 columns, 1.02-1.04x hipBLASLt at
+    # 448-512 rows, kept within 5% so the regular path's projection is
+    # Gluon; 64-column tiles there take a second round of programs.
     (1280, 8192): {
         8: (16, 16, 256, 1, 4, 3, 8, 8),
         16: (16, 16, 256, 1, 4, 3, 8, 8),
         32: (32, 32, 64, 2, 2, 8, 4, 1),
         64: (64, 64, 64, 2, 2, 4, 8, 1),
+        128: (128, 64, 64, 4, 1, 4, 8, 1),
+        256: (128, 128, 64, 2, 4, 4, 8, 1),
+        384: (128, 64, 64, 4, 1, 4, 4, 1),
+        512: (128, 128, 64, 4, 2, 4, 4, 1),
     },
     # The 64 bucket serves Ergo's TP8 MoE router (FP32 logits) at 33-64
     # verify rows: 5.5 against 11.8 us for hipBLASLt at 56 rows (MI350X). At
     # 5-8 rows an eight-way split of 256-deep K tiles takes 5.0 us against
     # 5.8-6.0 us for the four-way 512-deep one, BF16 or FP32 output (MI350X).
+    # The 128-512 buckets serve its verify of 10-73 requests: 0.54-0.80x
+    # hipBLASLt's time (6.2-6.7 against 11.3-11.8 us at 65-128 rows, 7.5-7.7
+    # against 11.2-11.9 us at 129-256, 11.8-13.6 against 16.4-17.1 us at
+    # 257-512), FP32 output, cold-weight graph replay on MI350X.
     (256, 8192): {
         8: (16, 16, 256, 1, 4, 4, 8, 1),
         16: (32, 16, 256, 2, 2, 4, 8, 1),
         64: (64, 16, 64, 4, 1, 8, 16, 1),
+        128: (64, 16, 64, 4, 1, 8, 8, 1),
+        256: (64, 32, 64, 2, 2, 8, 8, 1),
+        512: (64, 32, 64, 2, 2, 8, 8, 1),
     },
     # Muse TP8 attention output. All K tiles in flight per output tile; from 17
-    # rows (speculative verify) one tile covers every row of a bucket.
+    # rows (speculative verify) one tile covers every row of a bucket. The
+    # 128-512 buckets serve Ergo's TP8 attention output (BF16) and its FP32
+    # shared-expert down projection at verify of 10-73 requests: BF16 at
+    # 0.77-0.96x hipBLASLt's time (8.6-8.8 against 9.2-10.8 us at 65-128 rows,
+    # 9.6-10.5 against 10.6-12.6 at 129-256, 12.4-15.0 against 14.1-16.2 at
+    # 257-512), FP32 at 0.90-1.07x (0.90-0.94x at Ergo's 112 and 224 rows),
+    # cold-weight graph replay on MI350X.
     (8192, 1024): {
         4: (16, 32, 256, 2, 2, 4, 1, 8),
         8: (16, 32, 256, 2, 2, 4, 1, 8),
         16: (16, 32, 256, 2, 2, 4, 1, 8),
         32: (32, 32, 256, 2, 2, 4, 1, 1),
         64: (64, 32, 256, 2, 2, 3, 1, 1),
+        128: (64, 64, 64, 2, 2, 8, 1, 1),
+        256: (128, 64, 64, 4, 1, 4, 1, 1),
+        512: (128, 128, 64, 4, 2, 4, 1, 1),
     },
     # Muse TP8 pre-expert projection. Split K four ways to occupy the CUs, and
     # eight ways with 32-row tiles from 17 rows; past 64 rows the extra row
@@ -1870,11 +1898,16 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # Muse TP4 pre-expert projection at 9-32 rows, and Ergo's TP8 shared-expert
     # up projection at 5-8 rows (speculative verify of one request, seven
     # rows): 6.4 against 11.1 us for hipBLASLt at 7 rows, cold-weight graph
-    # replay on MI350X. From 33 rows the skinny GEMM takes this shape.
+    # replay on MI350X. From 33 to 160 rows the skinny GEMM takes this shape
+    # (14.7-15.8 against 17.4-17.6 us for this table's 256-row tile at
+    # 133-160 rows), and hipBLASLt from 161 to 256 (16.0-16.6 against 17.5-17.7
+    # us at 161-192). The 512 bucket serves Ergo's verify of 37-73 requests:
+    # 19.4-20.9 against 20.1-27.2 us for hipBLASLt at 257-512 rows.
     (1024, 8192): {
         8: (16, 32, 64, 2, 2, 8, 8, 1),
         16: (16, 16, 512, 2, 2, 4, 4, 8),
         32: (32, 32, 256, 2, 2, 4, 8, 8),
+        512: (128, 64, 64, 4, 1, 4, 4, 1),
     },
     # o_proj
     (7168, 1536): {
