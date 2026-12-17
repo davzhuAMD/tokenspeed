@@ -46,18 +46,23 @@ __all__ = ["launch_gluon_relu2_moe_routes_gfx950"]
 _NUM_WARPS = 4
 _MX_BLOCK = 32
 _MX_BLOCK_GL = gl.constexpr(_MX_BLOCK)
-# (BLOCK_N, BLOCK_K, STAGES) of the up and down projections for each row-tile
-# height, measured on gfx950 (MI350X, Ergo EP8 rank). Decode batches take
-# 16-row tiles, as in Triton: the up projection streams 512-wide K tiles of
-# 64 columns in two stages, the down projection 256-wide K tiles of 128
-# columns in three. Past 3072 routes (384 rows of top-8) an expert's routes
-# span several 16-row tiles that each stream its weights, and 32-row tiles of
-# 128x256 in two stages are faster (5% at 448 rows, within 1% at 384).
-# Prefill batches (above 4096 routes) take Triton's 64-row tiles of 128x128.
+# (BLOCK_N, BLOCK_K, STAGES, COPY_FIRST) of the up and down projections for
+# each row-tile height, measured on gfx950 (MI350X, Ergo EP8 rank). Decode
+# batches take 16-row tiles, as in Triton: the up projection streams
+# 512-wide K tiles of 64 columns in two stages, the down projection 256-wide
+# K tiles of 128 columns in three. Past 3072 routes (384 rows of top-8) an
+# expert's routes span several 16-row tiles that each stream its weights,
+# and 32-row tiles of 128x256 in two stages are faster (5% at 448 rows,
+# within 1% at 384). Prefill batches (above 4096 routes) take Triton's
+# 64-row tiles of 128x128. COPY_FIRST starts each step's copies before its
+# LDS reads: it pays where one block is in flight and every step waits on
+# memory (the 16-row up projection: 0.962 against 0.995 of the Triton time
+# at 56 rows, and 0.982 against 1.045 on recorded 7-row routing); elsewhere
+# reading first measured as fast or faster.
 _TILES = {
-    16: ((64, 512, 2), (128, 256, 3)),
-    32: ((128, 256, 2), (128, 256, 2)),
-    64: ((128, 128, 2), (128, 128, 2)),
+    16: ((64, 512, 2, True), (128, 256, 3, False)),
+    32: ((128, 256, 2, False), (128, 256, 2, False)),
+    64: ((128, 128, 2, False), (128, 128, 2, False)),
 }
 
 
@@ -285,6 +290,7 @@ def gluon_relu2_moe_routes_gfx950(
     BLOCK_K: gl.constexpr,
     STAGES: gl.constexpr,
     INSTR_M: gl.constexpr,
+    COPY_FIRST: gl.constexpr,
 ):
     """Project local expert routes into their original output rows.
 
@@ -295,7 +301,8 @@ def gluon_relu2_moe_routes_gfx950(
     weights [EXPERTS, N, K / 2] and S their E8M0 scales [EXPERTS, N, K / 32];
     N is a multiple of BLOCK_N and K of 128.
     With APPLY_RELU2 the BF16-rounded projection's positive part is squared.
-    Out rows are written in Out's dtype.
+    Out rows are written in Out's dtype. COPY_FIRST starts each step's copies
+    before reading its stage from LDS, instead of after.
     """
     NUM_WARPS: gl.constexpr = gl.num_warps()
     N_BLOCKS: gl.constexpr = (N + BLOCK_N - 1) // BLOCK_N
@@ -390,10 +397,30 @@ def gluon_relu2_moe_routes_gfx950(
         # copies in flight (a conditional copy would make it count none).
         for block in range(K_BLOCKS - (STAGES - 1)):
             # This block's copies are done; the compiler's barrier after the
-            # wait covers every wave's share.
+            # wait covers every wave's share and the stage the next copies
+            # overwrite.
             gl.amd.cdna4.async_copy.wait_group(STAGES - 2)
-            # Read the stage before starting new copies: the compiler orders
-            # LDS reads issued after a copy behind it.
+            ahead = block + STAGES - 1
+            if COPY_FIRST:
+                _copy_block(
+                    w_ptr,
+                    w_offsets,
+                    w_bytes,
+                    s_ptr,
+                    s_offsets,
+                    s_groups,
+                    X,
+                    x_offsets,
+                    x_cols_ok,
+                    x_k,
+                    w_smem.index(ahead % STAGES),
+                    s_smem.index(ahead % STAGES),
+                    x_smem.index(ahead % STAGES),
+                    ahead,
+                    K,
+                    BLOCK_K,
+                )
+                gl.amd.cdna4.async_copy.commit_group()
             packed, scales, x = _read_stage(
                 w_smem.index(block % STAGES),
                 s_smem.index(block % STAGES),
@@ -402,26 +429,26 @@ def gluon_relu2_moe_routes_gfx950(
                 scale_layout,
                 dot_x,
             )
-            ahead = block + STAGES - 1
-            _copy_block(
-                w_ptr,
-                w_offsets,
-                w_bytes,
-                s_ptr,
-                s_offsets,
-                s_groups,
-                X,
-                x_offsets,
-                x_cols_ok,
-                x_k,
-                w_smem.index(ahead % STAGES),
-                s_smem.index(ahead % STAGES),
-                x_smem.index(ahead % STAGES),
-                ahead,
-                K,
-                BLOCK_K,
-            )
-            gl.amd.cdna4.async_copy.commit_group()
+            if not COPY_FIRST:
+                _copy_block(
+                    w_ptr,
+                    w_offsets,
+                    w_bytes,
+                    s_ptr,
+                    s_offsets,
+                    s_groups,
+                    X,
+                    x_offsets,
+                    x_cols_ok,
+                    x_k,
+                    w_smem.index(ahead % STAGES),
+                    s_smem.index(ahead % STAGES),
+                    x_smem.index(ahead % STAGES),
+                    ahead,
+                    K,
+                    BLOCK_K,
+                )
+                gl.amd.cdna4.async_copy.commit_group()
             acc = _accumulate(acc, packed, scales, x)
         for tail in gl.static_range(STAGES - 1):
             if K_BLOCKS - (STAGES - 1) + tail >= 0:
@@ -514,10 +541,11 @@ def launch_gluon_relu2_moe_routes_gfx950(
     tile_bound = min(routes, routes // block_rows + local_experts)
     activated = torch.empty((routes, intermediate), device=x.device, dtype=x.dtype)
     up_tile, down_tile = _TILES[block_rows]
-    for inp, w, scale, out, routes_per_input, relu2, (block_n, block_k, stages) in (
+    for inp, w, scale, out, routes_per_input, relu2, tiles in (
         (x, up, up_scale, activated, topk_ids.size(1), True, up_tile),
         (activated, down, down_scale, outputs, 1, False, down_tile),
     ):
+        block_n, block_k, stages, copy_first = tiles
         gluon_relu2_moe_routes_gfx950[
             (tile_bound * triton.cdiv(out.size(1), block_n),)
         ](
@@ -541,6 +569,7 @@ def launch_gluon_relu2_moe_routes_gfx950(
             # Triton's MFMA shapes, so the sums match it: 16x16x32 for decode
             # tiles (any column count), 32x32x16 for prefill tiles.
             INSTR_M=32 if block_rows == 64 else 16,
+            COPY_FIRST=copy_first,
             num_warps=_NUM_WARPS,
             **extern_compile_options(),
         )
