@@ -48,8 +48,9 @@ The served variant runs through the kernel-boundary ops, as serving calls them
 ``ergo_layer_compile`` and ``ergo_layer_decode``): the binary without the
 parity check and the stuck-poll records, checked the same way. The split
 runs the half as two launches around the regular path's EP8 expert
-projections (``relu2_moe_routes``), checked the same way; its routed
-partials must equal ``expert_norm_combine`` of those routes bit for bit.
+projections, checked the same way; its routed partials must equal
+``expert_norm_combine`` of ``relu2_moe_routes`` bit for bit, and the front
+launch's route table the regular plan's.
 """
 
 from __future__ import annotations
@@ -74,6 +75,7 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 )
 from tokenspeed_kernel.ops.gemm import mm  # noqa: E402
 from tokenspeed_kernel.ops.model.ergo.monokernel import (  # noqa: E402
+    ergo_layer_buffers,
     ergo_layer_compile,
     ergo_layer_decode,
     prepare_ergo_layer,
@@ -84,6 +86,9 @@ from tokenspeed_kernel.ops.moe import (  # noqa: E402
     sigmoid_bias_topk_fp32,
 )
 from tokenspeed_kernel.ops.residual import rms_norm_gated_residual  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe import (  # noqa: E402
+    plan_relu2_routes_gfx950,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import layer  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
@@ -428,6 +433,23 @@ def _check_launch(
     return stream
 
 
+def _check_route_table(buffers, expert_start: int) -> None:
+    """The front launch's route table (rplan) equals the regular plan's of
+    its top-8, bit for bit."""
+    _, sorted_routes, starts, tile_ends = plan_relu2_routes_gfx950(
+        buffers.topk_ids,
+        expert_start,
+        LOCAL,
+        int(layer.ROUTE_BLOCK_ROWS),
+        HIDDEN,
+        torch.bfloat16,
+    )
+    assert torch.equal(buffers.expert_starts, starts), "expert starts"
+    assert torch.equal(buffers.tile_ends, tile_ends), "tile ends"
+    local = int(starts[-1])
+    assert torch.equal(buffers.sorted_routes[:local], sorted_routes[:local]), "routes"
+
+
 def _worker(
     me: int, port: int, rows: int, chain: int, no_route_rank, mode: str
 ) -> None:
@@ -469,15 +491,10 @@ def _worker(
         )
         step_t = torch.zeros(1, dtype=torch.int32, device=device)
 
-        # The split's hand-off buffers, one set a launch.
-        x_bufs = [
-            torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=device)
-            for _ in LAUNCHES
-        ]
-        id_bufs = [
-            torch.empty(rows, TOP_K, dtype=torch.int64, device=device) for _ in LAUNCHES
-        ]
-        weight_bufs = [torch.empty(rows, TOP_K, device=device) for _ in LAUNCHES]
+        # The split's hand-off buffers, one set a launch; the served op's,
+        # one set for every launch, as serving keeps them.
+        split_bufs = [layer.split_buffers(rows, device) for _ in LAUNCHES]
+        served_bufs = ergo_layer_buffers(fused[0], MAX_ROWS, device)
 
         def split(i, h_in, h_out, a_out, compile_only):
             step, lay = LAUNCHES[i]
@@ -494,34 +511,16 @@ def _worker(
                 compile_only=compile_only,
             )
             layer.launch_gluon_ergo_layer_front_gfx950(
-                w.packed,
-                z=z[i],
-                h=h_in,
-                x_out=x_bufs[i],
-                topk_ids=id_bufs[i],
-                topk_weights=weight_bufs[i],
-                **shared,
+                w.packed, z=z[i], h=h_in, buffers=split_bufs[i], **shared
             )
             if compile_only:
-                routes = torch.empty(
-                    rows * TOP_K, HIDDEN, dtype=torch.bfloat16, device=device
-                )
-            else:
-                routes = relu2_moe_routes(
-                    x_bufs[i],
-                    id_bufs[i],
-                    w.expert_start,
-                    w.up,
-                    w.down,
-                    w.up_scale,
-                    w.down_scale,
-                    output_dtype=torch.bfloat16,
-                )
+                # An empty route table: the projections compile, no tile runs.
+                split_bufs[i].expert_starts.zero_()
+                split_bufs[i].tile_ends.zero_()
+            layer.launch_split_experts_gfx950(w.packed, split_bufs[i])
             layer.launch_gluon_ergo_layer_back_gfx950(
                 w.packed,
-                routes=routes,
-                topk_ids=id_bufs[i],
-                topk_weights=weight_bufs[i],
+                buffers=split_bufs[i],
                 h_out=h_out,
                 a_out=a_out,
                 next_gain=weights[1 - lay].input_gain[own].contiguous(),
@@ -546,7 +545,13 @@ def _worker(
             )
             if served:
                 op = ergo_layer_compile if compile_only else ergo_layer_decode
-                op(fused[lay], bases=group.bases, layer_index=lay, **operands)
+                op(
+                    fused[lay],
+                    bases=group.bases,
+                    layer_index=lay,
+                    buffers=served_bufs,
+                    **operands,
+                )
                 return
             layer.launch_gluon_ergo_layer_gfx950(
                 weights[lay].packed,
@@ -594,6 +599,8 @@ def _worker(
                 lay,
                 routed_exact=mode != "test",
             )
+            if mode == "split":
+                _check_route_table(split_bufs[i], w.expert_start)
             dist.barrier()
             h_in = hs[i]
         # Back to back on a cleared scratch: the same bits.

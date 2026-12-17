@@ -34,6 +34,14 @@ FFN boundary. These stages carry the values across:
   ``topk_ids`` (int64 ``[rows, 8]``, the regular top-k's id dtype, so the
   experts take them without a cast) and ``topk_weights`` (FP32
   ``[rows, 8]``).
+* rplan (front), one task: the route table of the rank's experts that the
+  regular projections (``project_relu2_moe_routes_gfx950``) read, so they
+  run without their plan launch. It is ``plan_relu2_routes_gfx950``'s
+  output bit for bit, for ``relu2_routes_block_rows`` row tiles: the local
+  routes sorted by expert and then by route index (``sorted_routes``), each
+  expert's start in that order (``expert_starts``, 33 entries) and its
+  exclusive end in the grid of row tiles (``tile_ends``). It zeroes no
+  route rows: rsum reads only the local routes.
 * rsum (back), 8 tasks a row, one per owner rank: the owner's 1024 columns
   of this rank's FP32 routed local sum, ``expert_norm_combine`` of the
   routes bit for bit, put into the owner's ``red2`` as kind 1, as the
@@ -62,11 +70,13 @@ TASKS = gl.constexpr(8)  # flags a row of one owner: its boundary tasks
 ROUTED_KIND = gl.constexpr(1)  # red2 kind of the routed local sum
 
 
-def front_stages(base: int, rows: int) -> tuple[Stage, ...]:
-    """xcopy and rcopy of ``rows`` token rows, task 0 of each on CTA ``base``."""
+def front_stages(base: int, plan_base: int, rows: int) -> tuple[Stage, ...]:
+    """xcopy and rcopy of ``rows`` token rows, task 0 of each on CTA
+    ``base``, and rplan's one task on CTA ``plan_base``."""
     return (
         Stage("xcopy", int(WORLD) * rows, base, reads=("xin", "xflag"), writes=()),
         Stage("rcopy", rows, base, reads=("route",), writes=()),
+        Stage("rplan", 1, plan_base, reads=("route",), writes=()),
     )
 
 
@@ -112,6 +122,72 @@ def rcopy_stage(mb, task, topk_ids, topk_weights, STAGE: gl.constexpr):
     ids, weights = mb.poll_many(("route", "route"), (k, TOP_K + k))
     gl.store(topk_ids + task * TOP_K + k, ids.to(gl.int64))
     gl.store(topk_weights + task * TOP_K + k, weights.to(gl.float32, bitcast=True))
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.constexpr_function
+def _route_block(routes):
+    """Routes of the table's one pass: ``routes`` rounded up to a power of
+    two."""
+    return 1 << (routes - 1).bit_length()
+
+
+@gluon.jit
+def rplan_stage(
+    mb,
+    sorted_routes,
+    expert_starts,
+    tile_ends,
+    RANK: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """rplan's one task: the route table of the launch's top-8 on the rank's
+    experts (see the module docstring), as ``plan_relu2_routes_gfx950``
+    computes it for ``BLOCK_M``-row tiles.
+
+    Args:
+        sorted_routes: int32 ``[>= rows * 8]``: the local routes' flattened
+            indices (``8 row + slot``), by local expert, then by route.
+        expert_starts: int32 ``[33]``: each local expert's first entry in
+            ``sorted_routes``, then the local route count.
+        tile_ends: int32 ``[32]``: each local expert's exclusive end in the
+            grid of ``BLOCK_M``-row tiles.
+    """
+    mb.stamp(STAGE, trace.START)
+    nw: gl.constexpr = gl.num_warps()
+    ROWS: gl.constexpr = schedule.rows(mb.plan)
+    ROUTES: gl.constexpr = ROWS * TOP_K
+    BLOCK_R: gl.constexpr = _route_block(ROUTES)
+    # [route, local expert] hits: the 32 experts along the lanes, the routes
+    # over the lane pairs and the waves.
+    hl: gl.constexpr = gl.BlockedLayout([1, 1], [2, 32], [nw, 1], [1, 0])
+    q = gl.arange(0, BLOCK_R, gl.SliceLayout(1, hl))
+    # Route q is slot q % 8 of row q // 8's route; routes past the launch's
+    # poll its last row again (the padding of Mailbox.row_offset).
+    row = gl.minimum(q // TOP_K, ROWS - 1)
+    ids = mb.poll_pairs(
+        (row * schedule.row_pairs(mb.plan) + mb.pairs("route", q % TOP_K),)
+    )[0]
+    expert = ids - RANK * LOCAL_EXPERTS
+    local = (q < ROUTES) & (expert >= 0) & (expert < LOCAL_EXPERTS)
+    el: gl.constexpr = gl.SliceLayout(0, hl)
+    e = gl.arange(0, LOCAL_EXPERTS, el)
+    hits = ((expert[:, None] == e[None, :]) & local[:, None]).to(gl.int32)
+    # Per-expert scans on a 1-D layout (a slice layout's scan does not
+    # lower), as the regular plan runs them.
+    vl: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
+    counts = gl.convert_layout(gl.sum(hits, 0), vl)
+    starts = gl.cumsum(counts, 0) - counts
+    ev = gl.arange(0, LOCAL_EXPERTS, vl)
+    gl.store(expert_starts + ev, starts)
+    gl.store(expert_starts + LOCAL_EXPERTS, gl.sum(counts, 0))
+    gl.store(tile_ends + ev, gl.cumsum((counts + BLOCK_M - 1) // BLOCK_M, 0))
+    # A local route's entry: its expert's start plus the expert's routes
+    # before it.
+    starts = gl.convert_layout(starts, el)
+    entry = gl.sum((gl.cumsum(hits, 0) - hits + starts[None, :]) * hits, 1)
+    gl.store(sorted_routes + entry, q, mask=local)
     mb.stamp(STAGE, trace.END)
 
 
@@ -191,6 +267,7 @@ __all__ = [
     "copy_published",
     "front_stages",
     "rcopy_stage",
+    "rplan_stage",
     "rsum_stage",
     "xcopy_stage",
 ]

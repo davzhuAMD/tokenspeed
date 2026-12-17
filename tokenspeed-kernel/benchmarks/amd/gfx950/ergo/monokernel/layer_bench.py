@@ -261,11 +261,10 @@ def _worker(me: int, port: int, rows_list, routing, sample, results) -> None:
                 forward(False)
             times.append(_median_us(graph))
 
-            # The split: front launch, the regular EP8 expert projections,
-            # back launch (their norm and sum included).
-            x_buf = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=device)
-            id_buf = torch.empty(rows, 8, dtype=torch.int64, device=device)
-            weight_buf = torch.empty(rows, 8, device=device)
+            # The split: front launch (its route table included), the regular
+            # EP8 expert projections, back launch (their norm and sum
+            # included), on one set of hand-off buffers, as serving runs it.
+            bufs = layer.split_buffers(rows, device)
 
             def split(compile_only: bool) -> None:
                 for i in range(LAYERS):
@@ -282,34 +281,16 @@ def _worker(me: int, port: int, rows_list, routing, sample, results) -> None:
                         compile_only=compile_only,
                     )
                     layer.launch_gluon_ergo_layer_front_gfx950(
-                        w.packed,
-                        z=z[i],
-                        h=hs[i],
-                        x_out=x_buf,
-                        topk_ids=id_buf,
-                        topk_weights=weight_buf,
-                        **shared_args,
+                        w.packed, z=z[i], h=hs[i], buffers=bufs, **shared_args
                     )
                     if compile_only:
-                        routes = torch.empty(
-                            rows * 8, HIDDEN, dtype=torch.bfloat16, device=device
-                        )
-                    else:
-                        routes = relu2_moe_routes(
-                            x_buf,
-                            id_buf,
-                            w.expert_start,
-                            w.up,
-                            w.down,
-                            w.up_scale,
-                            w.down_scale,
-                            output_dtype=torch.bfloat16,
-                        )
+                        # An empty route table: the projections compile only.
+                        bufs.expert_starts.zero_()
+                        bufs.tile_ends.zero_()
+                    layer.launch_split_experts_gfx950(w.packed, bufs)
                     layer.launch_gluon_ergo_layer_back_gfx950(
                         w.packed,
-                        routes=routes,
-                        topk_ids=id_buf,
-                        topk_weights=weight_buf,
+                        buffers=bufs,
                         h_out=h_outs[i],
                         a_out=a_out[i],
                         next_gain=sets[(i + 1) % LAYERS].input_gain[own].contiguous(),
