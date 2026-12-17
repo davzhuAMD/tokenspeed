@@ -1825,17 +1825,21 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # verify of 3-9 requests (seven rows each): 8.5 against 12.6 us at 28 rows
     # and 10.6 against 18.0 us at 56 rows for hipBLASLt, cold-weight graph
     # replay on MI350X. Shallow 64-deep K tiles with four to eight buffers
-    # keep more weight bytes in flight than 256-deep ones at these rows.
+    # keep more weight bytes in flight than 256-deep ones at these rows. On
+    # MI350X 16x16 tiles split eight ways beat the 32x32 four-way split at
+    # every row count of the 8 and 16 buckets: 8.7-9.5 against 9.6-9.7 us.
     (1280, 8192): {
-        8: (32, 32, 256, 2, 2, 3, 4, 1),
-        16: (32, 32, 256, 2, 2, 3, 4, 1),
+        8: (16, 16, 256, 1, 4, 3, 8, 8),
+        16: (16, 16, 256, 1, 4, 3, 8, 8),
         32: (32, 32, 64, 2, 2, 8, 4, 1),
         64: (64, 64, 64, 2, 2, 4, 8, 1),
     },
     # The 64 bucket serves Ergo's TP8 MoE router (FP32 logits) at 33-64
-    # verify rows: 5.5 against 11.8 us for hipBLASLt at 56 rows (MI350X).
+    # verify rows: 5.5 against 11.8 us for hipBLASLt at 56 rows (MI350X). At
+    # 5-8 rows an eight-way split of 256-deep K tiles takes 5.0 us against
+    # 5.8-6.0 us for the four-way 512-deep one, BF16 or FP32 output (MI350X).
     (256, 8192): {
-        8: (16, 16, 512, 2, 2, 4, 4, 8),
+        8: (16, 16, 256, 1, 4, 4, 8, 1),
         16: (32, 16, 256, 2, 2, 4, 8, 1),
         64: (64, 16, 64, 4, 1, 8, 16, 1),
     },

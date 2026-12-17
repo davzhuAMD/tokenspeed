@@ -659,9 +659,9 @@ _QWEN4_TP1_BUCKETS = [
 # Ergo TP8 buckets at speculative verify rows (seven a request) and at the
 # edges of each bucket: QKV, shared-expert up, and the router's weight.
 _ERGO_TP8_BUCKETS = [
-    ((1280, 8192), (17, 28, 32, 33, 56, 64)),
+    ((1280, 8192), (5, 7, 8, 9, 14, 16, 17, 28, 32, 33, 56, 64)),
     ((1024, 8192), (5, 7, 8)),
-    ((256, 8192), (33, 56, 64)),
+    ((256, 8192), (5, 7, 8, 33, 56, 64)),
 ]
 
 
