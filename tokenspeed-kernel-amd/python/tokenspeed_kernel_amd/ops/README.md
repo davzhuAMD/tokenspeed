@@ -4027,18 +4027,28 @@ Each projection launches a static grid bound of row tiles times output column
 blocks, tile-major, so active tiles dispatch first and the trailing programs
 exit after reading the tile ends. A program owns `BLOCK_M` routes of one
 expert (16 rows up to 4096 routes, else 64) and `BLOCK_N` output columns, and
-streams K in `BLOCK_K` blocks: the packed weight tile and the gathered input
-rows go straight to LDS (`buffer_load ... lds`, `STAGES` blocks in flight),
-the scales load into registers one block ahead. Each block upcasts the
-weights with `v_cvt_scalef32_pk_bf16_fp4` into the A operand of a transposed
-BF16 MFMA (16x16x32 for 16-row tiles, 32x32x16 for 64-row tiles, warps along
-the output columns) whose B operand is the input tile, so the accumulator is
+streams K in `BLOCK_K` blocks: the packed weights, their E8M0 scales and the
+gathered input rows go straight to LDS (`buffer_load ... lds`, `STAGES`
+blocks in flight). Each block upcasts the weights with
+`v_cvt_scalef32_pk_bf16_fp4` into the A operand of a transposed BF16 MFMA
+(16x16x32 for 16-row tiles, 32x32x16 for 64-row tiles, warps along the output
+columns) whose B operand is the input tile, so the accumulator is
 `[BLOCK_N, BLOCK_M]` and route columns never mix. The tiles are Triton's:
 up 64x512 in two stages and down 128x256 in three for 16-row tiles, 128x128
 in two for 64-row tiles. Operand layouts, MFMA shape and K order are the
 Triton kernel's, hence identical sums. Masked copies read out of bounds,
-which the buffer loads turn into zeros; weight rows past N and absent routes
-feed only accumulator entries that are never stored.
+which the buffer loads turn into zeros; absent routes feed only accumulator
+columns that are never stored.
+
+Three details keep the copies pipelined. The expert index goes through
+`readfirstlane`, since buffer descriptors built from a value the compiler
+cannot prove wave-uniform turn every load into a waterfall loop. Every
+operand, the scales included, travels as a direct-to-LDS copy, and the loop
+peels its last `STAGES - 1` blocks instead of skipping copies conditionally:
+a register load or a conditional copy among the copies makes each
+`wait_group` wait for all of them. Each step reads its stage from LDS before
+it starts the next copies, which the compiler would otherwise order behind
+those copies.
 
 The combine runs one program per token over its `top_k` slots in order:
 BF16 rounding, the RMS reduction in Triton's per-lane layout, the gain, BF16
