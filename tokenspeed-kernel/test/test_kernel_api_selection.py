@@ -334,6 +334,7 @@ def test_residual_family_exports_and_modes():
         "prepare_mhc_decode_weight",
         "prepare_mhc_shifted_weight",
         "residual_gate_coefficients",
+        "rms_norm_gated_residual",
         "set_gated_residual_workspace_region",
         "try_gated_residual_prefill",
         "try_mhc_decode_boundary",
