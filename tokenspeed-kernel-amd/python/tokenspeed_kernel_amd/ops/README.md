@@ -4049,9 +4049,11 @@ cannot prove wave-uniform turn every load into a waterfall loop. Every
 operand, the scales included, travels as a direct-to-LDS copy, and the loop
 peels its last `STAGES - 1` blocks instead of skipping copies conditionally:
 a register load or a conditional copy among the copies makes each
-`wait_group` wait for all of them. Each step reads its stage from LDS before
-it starts the next copies, which the compiler would otherwise order behind
-those copies.
+`wait_group` wait for all of them. The tile table sets whether a step starts
+its successor's copies before or after reading its own stage from LDS
+(`COPY_FIRST`): with two stages only one block is in flight and every step
+waits on memory, so the 16-row up projection starts the copies first, as
+the Triton kernel does; the deeper down projection reads first.
 
 The combine runs one program per token over its `top_k` slots in order:
 BF16 rounding, the RMS reduction in Triton's per-lane layout, the gain, BF16
