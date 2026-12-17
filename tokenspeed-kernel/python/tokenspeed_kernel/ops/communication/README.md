@@ -109,6 +109,20 @@ result mailbox, about 43 KB of symmetric memory per row of capacity against
 14 KB for HT: at 8192 rows the SM107 workspace holds 352 MB per rank, against
 117 MB for HT plus 44 MB for BT's 1024 rows elsewhere.
 
+## Row-owned Lamport reduction with a gated boundary (gfx950)
+
+`iris_lamport_gated_residual_rmsnorm` reuses the mailboxes and chunk
+workgroups of `iris_lamport_residual_rmsnorm` (`_iris/residual_rmsnorm.py`):
+each row's owner sums the ranks' BF16 partials in FP32 rank order and
+broadcasts the BF16 row. Only the finishing workgroup differs
+(`_iris/gated_residual_rmsnorm.py`). It applies an output-gain RMSNorm to
+the reduced row, updates the FP32 residual stream with per-channel gate
+coefficients and normalizes the result for the next projection, as
+`residual.rms_norm_gated_residual` does after a separate all-reduce. Products
+and sums round separately; the two mean squares are summed in the
+workgroup's order. Ergo's post-attention boundary uses it for decode-sized
+batches.
+
 ## Paged-row all-gather
 
 `cute_dsl_paged_row_all_gather` (SM100 and SM103: GB200, GB300) all-gathers

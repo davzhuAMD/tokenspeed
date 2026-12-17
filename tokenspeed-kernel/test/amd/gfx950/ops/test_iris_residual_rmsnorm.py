@@ -411,6 +411,98 @@ def test_moe_combine_matches_combine_then_reduce_on_one_gpu(world_size, monkeypa
     _run_on_one_gpu(_check_moe_combine_on_one_gpu, world_size, monkeypatch)
 
 
+# Ergo's layer boundary: hidden width and RMSNorm epsilon.
+GATED_HIDDEN = 8192
+GATED_EPS = 1e-12
+
+
+def _check_gated_residual_on_one_gpu(world_size):
+    """The gated sandwich-norm finish on mock ranks: every rank's outputs
+    equal, and the unfused path's (reduction in FP32 rank order rounded to
+    BF16, then ``rms_norm_gated_residual``) up to the order of the two mean
+    squares, with every mailbox word restored."""
+    from tokenspeed_kernel.ops.communication._iris.gated_residual_rmsnorm import (
+        lamport_gated_residual_rmsnorm,
+    )
+    from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
+        LamportResidualRMSNorm,
+    )
+    from tokenspeed_kernel.ops.residual import rms_norm_gated_residual
+
+    device = torch.device("cuda")
+    heaps = [_MockHeap(32 << 20, device) for _ in range(world_size)]
+    states = [
+        LamportResidualRMSNorm(_MockPeers(heaps, rank), 16, GATED_HIDDEN)
+        for rank in range(world_size)
+    ]
+    streams = [torch.cuda.Stream() for _ in range(world_size)]
+    g = torch.Generator(device=device).manual_seed(11)
+
+    def vector(scale):
+        return 1 + scale * torch.randn(GATED_HIDDEN, device=device, generator=g)
+
+    branch_weight, next_weight = vector(0.2), vector(0.2)
+    gate = (4 * torch.randn(GATED_HIDDEN, device=device, generator=g)).sigmoid()
+    carry = (1 - gate.square()).sqrt()
+    # Fewer rows than ranks, uneven owner blocks, the c1 verify width, and
+    # every owner busy. All mock ranks share one GPU, so their spinning
+    # workgroups must fit on it at once.
+    for rows in (1, 7, 13, 16):
+        partials = [
+            (torch.randn(rows, GATED_HIDDEN, device=device, generator=g) * 2).bfloat16()
+            for _ in range(world_size)
+        ]
+        partials[0][:, ::97] = -0.0
+        stream = 30 * torch.randn(rows, GATED_HIDDEN, device=device, generator=g)
+        torch.cuda.synchronize()
+        outputs = []
+        for rank in range(world_size):
+            with torch.cuda.stream(streams[rank]):
+                outputs.append(
+                    lamport_gated_residual_rmsnorm(
+                        states[rank],
+                        partials[rank],
+                        stream,
+                        branch_weight,
+                        gate,
+                        carry,
+                        next_weight,
+                        GATED_EPS,
+                    )
+                )
+        torch.cuda.synchronize()
+        reduced = partials[0].float()
+        for partial in partials[1:]:
+            reduced += partial.float()
+        want_stream, want_next = rms_norm_gated_residual(
+            stream,
+            reduced.bfloat16(),
+            None,
+            None,
+            branch_weight,
+            gate,
+            carry,
+            next_weight,
+            GATED_EPS,
+        )
+        for got_stream, got_next in outputs:
+            assert torch.equal(got_stream, outputs[0][0])
+            assert torch.equal(got_next, outputs[0][1])
+            # Only the two sums of squares may be accumulated in another order.
+            torch.testing.assert_close(got_stream, want_stream, atol=1e-5, rtol=1e-6)
+            assert _bf16_steps_apart(got_next, want_next).max() <= 1, rows
+    for state in states:
+        for mailbox in (state.scatter, state.gather):
+            assert torch.all(mailbox.view(torch.int32) == -(1 << 31))
+
+
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_gated_residual_matches_the_unfused_boundary_on_one_gpu(
+    world_size, monkeypatch
+):
+    _run_on_one_gpu(_check_gated_residual_on_one_gpu, world_size, monkeypatch)
+
+
 def _quantize_reciprocal(values):
     """The standalone token-group quantizer's reciprocal form, one 128-column
     group per program, as the FP8 block-scale GEMM tests launch it."""

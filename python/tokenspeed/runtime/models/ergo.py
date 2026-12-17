@@ -21,6 +21,7 @@
 """Inference for Amazon Ergo BF16 and MXFP4 checkpoints."""
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
@@ -28,11 +29,14 @@ from tokenspeed_kernel.ops.activation import relu2
 from tokenspeed_kernel.ops.attention.prologue import HeadNorm
 from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.residual import rms_norm_gated_residual
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.configs.ergo_config import ErgoConfig
+from tokenspeed.runtime.distributed.comm_backend import get_global_backend
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_all_reduce_outputs,
+    all_reduce,
     can_acquire_all_reduce_outputs,
     prepare_all_reduce_buffers,
 )
@@ -63,6 +67,11 @@ from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.server_args import spec_rope_positions
 
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
+        LamportResidualRMSNorm,
+    )
+
 # FP32 all-reduce capacity prepared for the routed-expert sums: decode verify
 # rows of up to 256 tokens at width 8192, within the gfx950 Iris window.
 _MOE_FP32_ALL_REDUCE_MAX_BYTES = 8 << 20
@@ -71,13 +80,13 @@ _MOE_FP32_ALL_REDUCE_MAX_BYTES = 8 << 20
 def _reduction_output(
     projection: RowParallelLinear, rows: int, like: torch.Tensor
 ) -> torch.Tensor | None:
-    """Memory the projection's TP all-reduce reads in place, or None.
+    """Memory the TP all-reduce of the projection's output reads in place, or None.
 
     A projection that writes its partial sums there spares the all-reduce its
     staging copy. Collective: every rank of the projection's TP group calls
     this with the same rows.
     """
-    if not projection.reduce_results or projection.tp_size == 1:
+    if projection.tp_size == 1:
         return None
     shapes = ((rows, projection.output_size),)
     if not can_acquire_all_reduce_outputs(shapes, like, projection.tp_group):
@@ -154,8 +163,7 @@ class ErgoResidualGate(nn.Module):
             branch_norm: Norm applied to the branch before gating.
             next_norm: Input norm of the next attention or of the final head.
         """
-        if self.branch_coefficient is None or self.stream_coefficient is None:
-            raise RuntimeError("Ergo gate coefficients are derived after loading")
+        self._check_coefficients()
         return rms_norm_gated_residual(
             residual,
             branch,
@@ -167,6 +175,41 @@ class ErgoResidualGate(nn.Module):
             next_norm.weight,
             self.eps,
         )
+
+    def reduce_forward(
+        self,
+        residual: torch.Tensor,
+        partial: torch.Tensor,
+        reduction: "LamportResidualRMSNorm",
+        branch_norm: ErgoRMSNorm,
+        next_norm: ErgoRMSNorm,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``forward`` on a branch given as BF16 TP partials, summed in one launch.
+
+        ``reduction`` is the group's prepared row-owned Lamport reduction; the
+        sum is in FP32 rank order, rounded once to BF16, and both mean
+        squares are summed in the kernel's own order.
+        """
+        # Iris collectives are prepared per group, outside the kernel registry.
+        from tokenspeed_kernel.ops.communication.iris import (
+            iris_lamport_gated_residual_rmsnorm,
+        )
+
+        self._check_coefficients()
+        return iris_lamport_gated_residual_rmsnorm(
+            reduction,
+            partial,
+            residual,
+            branch_norm.weight,
+            self.branch_coefficient,
+            self.stream_coefficient,
+            next_norm.weight,
+            self.eps,
+        )
+
+    def _check_coefficients(self) -> None:
+        if self.branch_coefficient is None or self.stream_coefficient is None:
+            raise RuntimeError("Ergo gate coefficients are derived after loading")
 
 
 class ErgoRotaryEmbedding(RotaryEmbedding):
@@ -199,7 +242,8 @@ class ErgoAttention(nn.Module):
         q_norm, k_norm: Per-head gains applied before any rotary embedding.
         attn: Paged attention with interleaved RoPE for sliding layers or
             full-history attention without position embeddings for global layers.
-        wo: Output projection reduced across the attention TP group.
+        wo: Output projection; ``forward`` sums its TP partials or leaves
+            them to the layer boundary.
     """
 
     def __init__(
@@ -232,7 +276,7 @@ class ErgoAttention(nn.Module):
         self.wo = RowParallelLinear(
             heads * dim,
             config.hidden_size,
-            reduce_results=True,
+            reduce_results=False,
             prefix=add_prefix("wo", prefix),
             **parallel,
         )
@@ -267,15 +311,25 @@ class ErgoAttention(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, positions: torch.Tensor, ctx: ForwardContext
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        ctx: ForwardContext,
+        reduce: bool,
     ) -> torch.Tensor:
+        """Attend and project; sum the TP partials over the group if ``reduce``.
+
+        Without ``reduce`` the caller sums the partials (a fused reduction).
+        """
         if not x.shape[0]:
             return x
         qkv, _ = self.wqkv(x)
         q, k, v = qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
         attended = self.attn(q, k, v, positions, ctx).reshape(x.shape[0], self.q_size)
+        if not reduce or self.wo.tp_size == 1:
+            return self.wo(attended)[0]
         out = _reduction_output(self.wo, x.shape[0], attended)
-        return self.wo(attended, out=out)[0]
+        return all_reduce(self.wo(attended, out=out)[0], self.wo.tp_group)
 
 
 class ErgoMLP(nn.Module):
@@ -358,6 +412,10 @@ class ErgoDecoderLayer(nn.Module):
         post_attention_norm, post_ffn_norm: Branch output norms before gating.
         post_attention_residual, post_ffn_residual: Gates that update the
             residual after each branch.
+        attention_reduction: The attention TP group's row-owned Lamport
+            reduction, prepared before graph capture (gfx950 TP4/TP8), that
+            sums the attention partials inside the post-attention boundary
+            for up to its row capacity; None to all-reduce them first.
     """
 
     def __init__(
@@ -387,6 +445,8 @@ class ErgoDecoderLayer(nn.Module):
         )
         self.post_ffn_norm = ErgoRMSNorm(hidden, eps)
         self.post_ffn_residual = ErgoResidualGate(hidden, eps)
+        # The attention TP group's prepared fused reduction, if any.
+        self.attention_reduction: LamportResidualRMSNorm | None = None
 
     def forward(
         self,
@@ -401,10 +461,19 @@ class ErgoDecoderLayer(nn.Module):
         Returns the FP32 residual leaving the layer and ``next_norm`` of it
         in BF16, the input of the next layer or of the vocabulary head.
         """
-        attended = self.attention(hidden, positions, ctx)
-        residual, hidden = self.post_attention_residual(
-            residual, attended, None, None, self.post_attention_norm, self.ffn_norm
-        )
+        reduction = self.attention_reduction
+        rows = hidden.shape[0]
+        # Decode-sized batches sum the attention partials in the boundary.
+        fused = reduction is not None and 0 < rows <= reduction.max_rows
+        attended = self.attention(hidden, positions, ctx, reduce=not fused)
+        if fused:
+            residual, hidden = self.post_attention_residual.reduce_forward(
+                residual, attended, reduction, self.post_attention_norm, self.ffn_norm
+            )
+        else:
+            residual, hidden = self.post_attention_residual(
+                residual, attended, None, None, self.post_attention_norm, self.ffn_norm
+            )
         if isinstance(self.feed_forward, ErgoMoE):
             branch, shared = self.feed_forward(hidden)
             shared_norm = self.feed_forward.shared_norm
@@ -633,28 +702,75 @@ class ErgoForCausalLM(BaseCausalLM):
             layer.post_ffn_residual.refresh_coefficients()
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
-        """Prepare FP32 all-reduce capacity for the routed-expert sums.
+        """Prepare the attention boundary's fused reduction and FP32 MoE sums.
 
         ``ErgoRoutedExperts`` sums FP32 outputs over the MoE TP/EP group. With
         capacity prepared there, sums up to ``_MOE_FP32_ALL_REDUCE_MAX_BYTES``
         take the backend's FP32 path (Iris on gfx950) instead of RCCL; larger
-        ones keep RCCL. Collective over that group: every rank calls it before
-        cache planning and graph capture.
+        ones keep RCCL. Collective over the attention and MoE groups: every
+        rank calls it before cache planning and graph capture.
         """
+        prepared = self._prepare_attention_reduction(max_num_tokens)
         moe = self.mapping.moe
         if moe.tp_ep_size == 1:
-            return False
+            return prepared
         capacity = min(
             max_num_tokens * self.config.hidden_size,
             _MOE_FP32_ALL_REDUCE_MAX_BYTES // torch.float32.itemsize,
         )
-        return prepare_all_reduce_buffers(
-            moe.tp_ep_group,
-            staged_max_numel=capacity,
-            producer_direct_max_numel=0,
-            dtype=torch.float32,
-            backend=None,
+        return (
+            prepare_all_reduce_buffers(
+                moe.tp_ep_group,
+                staged_max_numel=capacity,
+                producer_direct_max_numel=0,
+                dtype=torch.float32,
+                backend=None,
+            )
+            or prepared
         )
+
+    def _prepare_attention_reduction(self, max_num_tokens: int) -> bool:
+        """Prepare the attention boundary's fused reduction (gfx950 TP4/TP8).
+
+        The row-owned Lamport reduction of the attention TP group then sums
+        the ``wo`` partials of forwards of up to its row capacity inside the
+        post-attention boundary (``ErgoResidualGate.reduce_forward``); larger
+        forwards keep the all-reduce. Collective over the group, before cache
+        planning and graph capture.
+        """
+        # Iris needs Gluon at import time, before its support check can run.
+        if not current_platform().is_cdna4:
+            return False
+        from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
+            LamportResidualRMSNorm,
+        )
+        from tokenspeed_kernel.ops.communication.iris import (
+            iris_lamport_residual_rmsnorm_supported,
+            prepare_iris_lamport_residual_rmsnorm,
+        )
+
+        from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+
+        attn = self.mapping.attn
+        hidden = int(self.config.hidden_size)
+        backend = get_global_backend()
+        if (
+            not iris_lamport_residual_rmsnorm_supported(
+                attn.tp_size, hidden, torch.bfloat16
+            )
+            or not isinstance(backend, AutoBackend)
+            # Creates the group's BF16 Iris state, whose peers the reduction uses.
+            or not backend.prepare_all_reduce_runtime(attn.tp_group, torch.bfloat16)
+        ):
+            return False
+        reduction = prepare_iris_lamport_residual_rmsnorm(
+            backend.iris.state(attn.tp_group, torch.bfloat16),
+            min(max_num_tokens, LamportResidualRMSNorm.MAX_ROWS),
+            hidden,
+        )
+        for layer in self.model.layers:
+            layer.attention_reduction = reduction
+        return True
 
 
 EntryClass = ErgoForCausalLM
