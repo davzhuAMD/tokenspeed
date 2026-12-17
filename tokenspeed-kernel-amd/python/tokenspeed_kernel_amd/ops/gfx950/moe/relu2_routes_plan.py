@@ -131,9 +131,12 @@ def gluon_relu2_moe_routes_plan_gfx950(
     tile = step[:, None] * H + col[None, :]
     for first in range(first_route, end_route, BLOCK_R):
         route = first + step
+        # No `other`: a masked-off route reads 0 and `route < end_route` drops
+        # it below. Each wave holds its rows' IDs in scalar registers, and an
+        # `other` select after every load made the compiler wait for each load
+        # before issuing the next when `routes` is not a multiple of 16.
         expert = (
-            gl.amd.cdna4.buffer_load(Ids, route, mask=route < end_route, other=-1)
-            - expert_start
+            gl.amd.cdna4.buffer_load(Ids, route, mask=route < end_route) - expert_start
         )
         nonlocal_route = (route < end_route) & ((expert < 0) | (expert >= EXPERTS))
         gl.amd.cdna4.buffer_store(
