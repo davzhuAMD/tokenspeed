@@ -13,7 +13,9 @@ local routes by expert and zeroes the other rows, then each projection runs
 16-route tiles per expert on a tile-major grid, so active tiles dispatch ahead
 of the empty ones left by the static grid bound. Packed weights feed
 `tl.dot_scaled` as the left operand, which gfx950 lowers to its hardware scaled
-E2M1 upcast.
+E2M1 upcast. The op passes the weight format as the `weight_dtype` trait
+(`bf16` or `mxfp4`): on gfx950 the Gluon port of these kernels serves MXFP4
+weights with the same bits.
 
 Ergo uses `expert_norm_combine` to apply each expert's FP32 RMSNorm scale
 to its complete down projection. Normalized rows round to BF16 before the

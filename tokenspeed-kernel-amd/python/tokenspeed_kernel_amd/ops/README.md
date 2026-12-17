@@ -3987,6 +3987,63 @@ selected logits come back exactly from the key bits, so no second gather is
 needed. The ids and weights collect in registers and leave with one buffer
 store each.
 
+### gfx950 squared-ReLU expert routes and per-expert norm (Ergo)
+
+`gluon_relu2_moe_routes_gfx950` (`moe/relu2_routes.py`) serves
+`relu2_moe_routes` for MXFP4 expert weights (the op's `weight_dtype` trait;
+BF16 weights keep the Triton kernel), and `gluon_expert_norm_combine_gfx950`
+(`moe/expert_norm_combine.py`) serves `expert_norm_combine`. They are Gluon
+ports of the portable Triton kernels in `tokenspeed_kernel/ops/moe/_triton/relu2.py`
+and return the same bits.
+
+#### Contract
+
+- Routes: contiguous BF16 `x [tokens, H]`, int32 or int64 global expert ids
+  `[tokens, top_k]`, packed E2M1 weights `up [E, I, H / 2]`,
+  `down [E, H, I / 2]` with E8M0 scales `[E, I, H / 32]`, `[E, H, I / 32]`,
+  `H` and `I` multiples of 32. Returns `[tokens * top_k, H]` in BF16 or FP32,
+  with zero rows for routes to other ranks' experts. `x` and the BF16
+  intermediate `[routes, I]` must hold fewer than 2^31 elements (their copies
+  use 32-bit buffer offsets); an expert-major weight bank may exceed 2^31
+  bytes.
+- The up projection rounds to BF16 before squaring its positive part in FP32
+  and rounds back to BF16 for the down projection.
+- Combine: BF16 or FP32 routes `[tokens * top_k, H]`, ids and BF16 or FP32
+  weights `[tokens, top_k]`, FP32 gains `[E, H]`; FP32 `[tokens, H]` out.
+- Token and route counts are runtime values: the grids follow them and no
+  kernel argument specializes on them, apart from the plan's route count,
+  which keeps Triton's divisibility-by-16 specialization (two variants).
+
+#### Algorithm
+
+Three launches, as in Triton. The plan
+(`gluon_relu2_moe_routes_plan_gfx950`, `moe/relu2_routes_plan.py`) zeroes the
+output rows of nonlocal routes and places the local routes, sorted by expert
+and then by route, with each expert's start and its exclusive end in the grid
+of row tiles; every placing program histograms all route ids, so programs
+need no communication.
+
+Each projection launches a static grid bound of row tiles times output column
+blocks, tile-major, so active tiles dispatch first and the trailing programs
+exit after reading the tile ends. A program owns `BLOCK_M` routes of one
+expert (16 rows up to 4096 routes, else 64) and `BLOCK_N` output columns, and
+streams K in `BLOCK_K` blocks: the packed weight tile and the gathered input
+rows go straight to LDS (`buffer_load ... lds`, `STAGES` blocks in flight),
+the scales load into registers one block ahead. Each block upcasts the
+weights with `v_cvt_scalef32_pk_bf16_fp4` into the A operand of a transposed
+BF16 MFMA (16x16x32 for 16-row tiles, 32x32x16 for 64-row tiles, warps along
+the output columns) whose B operand is the input tile, so the accumulator is
+`[BLOCK_N, BLOCK_M]` and route columns never mix. The tiles are Triton's:
+up 64x512 in two stages and down 128x256 in three for 16-row tiles, 128x128
+in two for 64-row tiles. Operand layouts, MFMA shape and K order are the
+Triton kernel's, hence identical sums. Masked copies read out of bounds,
+which the buffer loads turn into zeros; weight rows past N and absent routes
+feed only accumulator entries that are never stored.
+
+The combine runs one program per token over its `top_k` slots in order:
+BF16 rounding, the RMS reduction in Triton's per-lane layout, the gain, BF16
+rounding and the weighted FP32 sum, with `enable_fp_fusion=False`.
+
 ### MXFP4 sorted experts
 
 The gfx950 block-sorted path uses native scaled matrix instructions for MXFP4
