@@ -232,5 +232,7 @@ class ErgoRoutedExperts(nn.Module):
             self.eps,
         )
         if self.mapping.has_ep and not self.mapping.has_tp:
-            output = all_reduce(output, self.mapping.tp_ep_group)
+            # The layer boundary rounds the FP32 sum to BF16 itself, which
+            # spares a separate cast launch.
+            return all_reduce(output, self.mapping.tp_ep_group)
         return output.to(x.dtype)

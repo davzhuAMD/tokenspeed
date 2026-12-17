@@ -333,10 +333,12 @@ class ErgoMoE(nn.Module):
         self.routed = ErgoRoutedExperts(config, mapping, mxfp4=mxfp4)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the BF16 routed sum and the unnormalized shared-expert rows.
+        """Return the routed sum and the unnormalized shared-expert rows.
 
-        The layer boundary normalizes the shared rows with ``shared_norm``,
-        rounds them to BF16 and adds them to the routed sum.
+        The routed sum is FP32 after an expert-parallel reduction and BF16
+        otherwise. The layer boundary rounds an FP32 sum to BF16, normalizes
+        the shared rows with ``shared_norm``, rounds them to BF16 and adds them
+        to the routed sum.
         """
         shared = self.shared(x)
         return self.routed(x), shared
