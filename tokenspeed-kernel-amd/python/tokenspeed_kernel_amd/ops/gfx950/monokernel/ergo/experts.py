@@ -72,8 +72,10 @@ MAX_ROUTES = gl.constexpr(MAX_ROWS * TOP_K)
 # route of each row (or -1): every row picks an expert at most once.
 TABLE = 1 + LOCAL_EXPERTS.value * (1 + MAX_ROWS)
 # Output columns and packed weight bytes per GEMV program step: 16 bytes of
-# FP4 per lane (one buffer load) and one E8M0 scale per lane per row.
-BLOCK_N = gl.constexpr(8)
+# FP4 per lane (one buffer load) and one E8M0 scale per lane per row. 32
+# columns on 4 warps measured fastest on gfx950 (8, 16, 32, 64 columns; 2, 4, 8
+# warps).
+BLOCK_N = gl.constexpr(32)
 BLOCK_KB = gl.constexpr(1024)
 GEMV_WARPS = gl.constexpr(4)
 COMBINE_WARPS = gl.constexpr(16)
