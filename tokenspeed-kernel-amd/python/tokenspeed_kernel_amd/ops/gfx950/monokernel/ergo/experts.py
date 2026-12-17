@@ -700,6 +700,56 @@ def _fp4_acc(x_smem, tiles, FIRST: gl.constexpr, RP: gl.constexpr, acc):
 
 
 @gluon.jit
+def _block_out(x_smem, tiles, RP: gl.constexpr):
+    """FP32 ``[RP, 16 NW16]``: the rows times one block's weight tiles."""
+    return mx.gemv_result(_fp4_acc(x_smem, tiles, 0, RP, _mfma_zeros()), RP)
+
+
+@gluon.jit
+def _up_out(
+    mb,
+    x_smem,
+    tiles,
+    RP: gl.constexpr,
+    rows,
+    base,
+    p,
+    pl: gl.constexpr,
+    ol: gl.constexpr,
+    b,
+):
+    """Block ``b`` of eup: the BF16 squared ReLU into the routes' ``eact``."""
+    out = _block_out(x_smem, tiles, RP)
+    pair = gl.convert_layout(_row_pairs(_relu2(out), pl), ol)
+    at = (base + b * (UP_N // 2))[:, None] + p[None, :]
+    mb.put("eact", at, pair, mask=(rows >= 0)[:, None])
+
+
+@gluon.jit
+def _down_out(
+    mb,
+    act,
+    tiles,
+    RP: gl.constexpr,
+    rows,
+    pks,
+    base,
+    p,
+    pl: gl.constexpr,
+    ol: gl.constexpr,
+    b,
+):
+    """Block ``b`` of edown: its BF16 outputs into ``ey`` and their sums of
+    squares into ``ess``, for every route of the slot."""
+    y = _block_out(act, tiles, RP).to(gl.bfloat16).to(gl.float32)
+    pair = gl.convert_layout(_row_pairs(y, pl), ol)
+    at = (base + pks * (HIDDEN // 2) + b * (DOWN_N // 2))[:, None] + p[None, :]
+    mb.put("ey", at, pair, mask=(rows >= 0)[:, None])
+    squares = gl.convert_layout(gl.sum(y * y, axis=1), gl.SliceLayout(1, ol))
+    mb.put("ess", base + pks * DOWN_BLOCKS + b, squares, mask=rows >= 0)
+
+
+@gluon.jit
 def _mfma_zeros():
     return gl.zeros([SPLIT, 16, 16 * NW16], gl.float32, bf16.mfma_layout(SPLIT, NW16))
 
@@ -785,7 +835,7 @@ def up_stage(mb, w, s, RANK: gl.constexpr):
     gl.static_assert(nw == SPLIT * NW16, "an MFMA task takes SPLIT * NW16 waves")
     RP: gl.constexpr = _up_rows(R)
     NQ: gl.constexpr = HIDDEN // 128
-    HALF: gl.constexpr = NQ // SPLIT // 2  # chain steps of half a block
+    STEPS: gl.constexpr = NQ // SPLIT  # chain steps of a block
     WORDS: gl.constexpr = HIDDEN // 2  # xin words a row
     stride: gl.constexpr = schedule.row_pairs(mb.plan)
     ids, mask, count = _local_routes(mb, RANK)
@@ -810,11 +860,11 @@ def up_stage(mb, w, s, RANK: gl.constexpr):
         q = gl.arange(0, GR * WORDS, gl.BlockedLayout([4], [64], [nw], [0]))
         pl: gl.constexpr = gl.BlockedLayout([1, 2], [1, 64], [nw, 1], [1, 0])
         for first in range(0, routes, RP):
-            # Each block's weights load in two halves, one ahead of the MFMAs.
-            low = _fp4_tiles(w, s, expert, block * UP_N, HIDDEN, 0, HALF, block >= 0)
-            high = _fp4_tiles(
-                w, s, expert, block * UP_N, HIDDEN, HALF, HALF, block >= 0
-            )
+            # Two blocks' weights in flight: block b's tiles (cur) multiply
+            # while the next block's (ahead) load. The loop runs two blocks a
+            # trip, so each tile set keeps its registers (a register copy of
+            # a tile at the loop edge would wait for its loads).
+            cur = _fp4_tiles(w, s, expert, block * UP_N, HIDDEN, 0, STEPS, block >= 0)
             rows, pks = _route_list(picks, RP, first)
             for g in gl.static_range(RP // GR):
                 # Groups past the pass's routes load nothing: their MFMA rows
@@ -838,24 +888,16 @@ def up_stage(mb, w, s, RANK: gl.constexpr):
             rows = gl.convert_layout(rows, gl.SliceLayout(1, ol))
             pks = gl.convert_layout(pks, gl.SliceLayout(1, ol))
             base = gl.maximum(rows, 0) * stride + pks * (EXPERT_INTER // 2)
-            for b in range(block, UP_BLOCKS, step):
-                # Two halves load ahead of the half that multiplies.
+            for b in range(block, UP_BLOCKS, 2 * step):
                 nb = b + step
-                n0 = gl.minimum(nb, UP_BLOCKS - 1) * UP_N
-                low_ahead = _fp4_tiles(
-                    w, s, expert, n0, HIDDEN, 0, HALF, nb < UP_BLOCKS
-                )
-                acc = _fp4_acc(x_smem, low, 0, RP, _mfma_zeros())
-                high_ahead = _fp4_tiles(
-                    w, s, expert, n0, HIDDEN, HALF, HALF, nb < UP_BLOCKS
-                )
-                acc = _fp4_acc(x_smem, high, HALF, RP, acc)
-                low = low_ahead
-                high = high_ahead
-                out = mx.gemv_result(acc, RP)
-                pair = gl.convert_layout(_row_pairs(_relu2(out), pl), ol)
-                at = (base + b * (UP_N // 2))[:, None] + p[None, :]
-                mb.put("eact", at, pair, mask=(rows >= 0)[:, None])
+                n1 = gl.minimum(nb, UP_BLOCKS - 1) * UP_N
+                ahead = _fp4_tiles(w, s, expert, n1, HIDDEN, 0, STEPS, nb < UP_BLOCKS)
+                _up_out(mb, x_smem, cur, RP, rows, base, p, pl, ol, b)
+                nnb = nb + step
+                n2 = gl.minimum(nnb, UP_BLOCKS - 1) * UP_N
+                cur = _fp4_tiles(w, s, expert, n2, HIDDEN, 0, STEPS, nnb < UP_BLOCKS)
+                if nb < UP_BLOCKS:
+                    _up_out(mb, x_smem, ahead, RP, rows, base, p, pl, ol, nb)
             # The next pass overwrites the rows.
             gl.barrier()
     mb.stamp("eup", trace.END)
@@ -878,7 +920,7 @@ def down_stage(mb, w, s, RANK: gl.constexpr):
     nw: gl.constexpr = gl.num_warps()
     RP: gl.constexpr = _down_rows(R)
     NQ: gl.constexpr = EXPERT_INTER // 128
-    HALF: gl.constexpr = NQ // SPLIT // 2  # chain steps of half a block
+    STEPS: gl.constexpr = NQ // SPLIT  # chain steps of a block
     PAIRS: gl.constexpr = EXPERT_INTER // 2  # eact pairs a pick
     stride: gl.constexpr = schedule.row_pairs(mb.plan)
     ids, mask, count = _local_routes(mb, RANK)
@@ -886,12 +928,9 @@ def down_stage(mb, w, s, RANK: gl.constexpr):
     mb.stamp("edown", trace.READY)
     if block < DOWN_BLOCKS:
         expert, picks = _slot(ids, mask, slot)
-        # Each block's weights load in two halves, one ahead of the MFMAs.
-        low = _fp4_tiles(
-            w, s, expert, block * DOWN_N, EXPERT_INTER, 0, HALF, block >= 0
-        )
-        high = _fp4_tiles(
-            w, s, expert, block * DOWN_N, EXPERT_INTER, HALF, HALF, block >= 0
+        # Two blocks' weights in flight, as in up_stage.
+        cur = _fp4_tiles(
+            w, s, expert, block * DOWN_N, EXPERT_INTER, 0, STEPS, block >= 0
         )
         routes = gl.sum((picks >= 0).to(gl.int32), 0)
         rows, pks = _route_list(picks, RP, 0)
@@ -932,26 +971,20 @@ def down_stage(mb, w, s, RANK: gl.constexpr):
         rows = gl.convert_layout(rows, gl.SliceLayout(1, ol))
         pks = gl.convert_layout(pks, gl.SliceLayout(1, ol))
         base = gl.maximum(rows, 0) * stride
-        for b in range(block, DOWN_BLOCKS, step):
-            # Two halves load ahead of the half that multiplies.
+        for b in range(block, DOWN_BLOCKS, 2 * step):
             nb = b + step
-            n0 = gl.minimum(nb, DOWN_BLOCKS - 1) * DOWN_N
-            low_ahead = _fp4_tiles(
-                w, s, expert, n0, EXPERT_INTER, 0, HALF, nb < DOWN_BLOCKS
+            n1 = gl.minimum(nb, DOWN_BLOCKS - 1) * DOWN_N
+            ahead = _fp4_tiles(
+                w, s, expert, n1, EXPERT_INTER, 0, STEPS, nb < DOWN_BLOCKS
             )
-            acc = _fp4_acc(act, low, 0, RP, _mfma_zeros())
-            high_ahead = _fp4_tiles(
-                w, s, expert, n0, EXPERT_INTER, HALF, HALF, nb < DOWN_BLOCKS
+            _down_out(mb, act, cur, RP, rows, pks, base, p, pl, ol, b)
+            nnb = nb + step
+            n2 = gl.minimum(nnb, DOWN_BLOCKS - 1) * DOWN_N
+            cur = _fp4_tiles(
+                w, s, expert, n2, EXPERT_INTER, 0, STEPS, nnb < DOWN_BLOCKS
             )
-            acc = _fp4_acc(act, high, HALF, RP, acc)
-            low = low_ahead
-            high = high_ahead
-            y = mx.gemv_result(acc, RP).to(gl.bfloat16).to(gl.float32)
-            pair = gl.convert_layout(_row_pairs(y, pl), ol)
-            at = (base + pks * (HIDDEN // 2) + b * (DOWN_N // 2))[:, None] + p[None, :]
-            mb.put("ey", at, pair, mask=(rows >= 0)[:, None])
-            squares = gl.convert_layout(gl.sum(y * y, axis=1), gl.SliceLayout(1, ol))
-            mb.put("ess", base + pks * DOWN_BLOCKS + b, squares, mask=rows >= 0)
+            if nb < DOWN_BLOCKS:
+                _down_out(mb, act, ahead, RP, rows, pks, base, p, pl, ol, nb)
     mb.stamp("edown", trace.END)
 
 
