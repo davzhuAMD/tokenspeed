@@ -34,6 +34,7 @@ from tokenspeed.runtime.configs.ergo_config import ErgoConfig
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_all_reduce_outputs,
     can_acquire_all_reduce_outputs,
+    prepare_all_reduce_buffers,
 )
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -61,6 +62,10 @@ from tokenspeed.runtime.models.utils import validate_attention_partition
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.server_args import spec_rope_positions
+
+# FP32 all-reduce capacity prepared for the routed-expert sums: decode verify
+# rows of up to 256 tokens at width 8192, within the gfx950 Iris window.
+_MOE_FP32_ALL_REDUCE_MAX_BYTES = 8 << 20
 
 
 def _reduction_output(
@@ -626,6 +631,30 @@ class ErgoForCausalLM(BaseCausalLM):
         for layer in self.model.layers:
             layer.post_attention_residual.refresh_coefficients()
             layer.post_ffn_residual.refresh_coefficients()
+
+    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+        """Prepare FP32 all-reduce capacity for the routed-expert sums.
+
+        ``ErgoRoutedExperts`` sums FP32 outputs over the MoE TP/EP group. With
+        capacity prepared there, sums up to ``_MOE_FP32_ALL_REDUCE_MAX_BYTES``
+        take the backend's FP32 path (Iris on gfx950) instead of RCCL; larger
+        ones keep RCCL. Collective over that group: every rank calls it before
+        cache planning and graph capture.
+        """
+        moe = self.mapping.moe
+        if moe.tp_ep_size == 1:
+            return False
+        capacity = min(
+            max_num_tokens * self.config.hidden_size,
+            _MOE_FP32_ALL_REDUCE_MAX_BYTES // torch.float32.itemsize,
+        )
+        return prepare_all_reduce_buffers(
+            moe.tp_ep_group,
+            staged_max_numel=capacity,
+            producer_direct_max_numel=0,
+            dtype=torch.float32,
+            backend=None,
+        )
 
 
 EntryClass = ErgoForCausalLM

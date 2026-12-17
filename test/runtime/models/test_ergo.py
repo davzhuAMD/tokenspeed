@@ -692,6 +692,47 @@ def test_tp_down_projection_writes_into_all_reduce_memory(monkeypatch):
     torch.testing.assert_close(outputs[1], outputs[0], atol=0, rtol=0)
 
 
+def test_prepares_fp32_capacity_for_the_moe_all_reduce(monkeypatch):
+    from tokenspeed.runtime.distributed.comm_backend import registry
+    from tokenspeed.runtime.distributed.comm_backend.emulated import (
+        EmulatedRankBackend,
+    )
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+    from tokenspeed.runtime.models.ergo import ErgoForCausalLM
+
+    class Rank(EmulatedRankBackend):
+        """Rank zero of an EP pair; records the buffers the model prepares."""
+
+        def __init__(self):
+            super().__init__(rank=0)
+            self.prepared = []
+
+        def prepare_all_reduce_buffers(self, group, **capacities):
+            self.prepared.append((group, capacities))
+            return True
+
+    config = _config()
+    mapping = Mapping(
+        rank=0, world_size=2, attn_tp_size=2, dense_tp_size=2, moe_ep_size=2
+    )
+    with set_default_torch_dtype(torch.bfloat16):
+        model = ErgoForCausalLM(config, mapping, quant_config=None)
+    rank = Rank()
+    monkeypatch.setattr(registry, "_global_backend", rank)
+    assert model.prepare_communication_runtime(max_num_tokens=64)
+    assert rank.prepared == [
+        (
+            mapping.moe.tp_ep_group,
+            dict(
+                staged_max_numel=64 * config.hidden_size,
+                producer_direct_max_numel=0,
+                dtype=torch.float32,
+            ),
+        )
+    ]
+
+
 def test_interleaved_rope_at_end_of_million_token_context():
     from tokenspeed.runtime.models.ergo import ErgoRotaryEmbedding
 

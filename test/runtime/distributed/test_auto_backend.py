@@ -250,6 +250,52 @@ def test_prepared_group_stages_ordinary_all_reduces_up_to_its_capacity(monkeypat
     assert not backend.can_run(rows(8192), other_group)
 
 
+def test_fp32_all_reduce_runs_on_iris_only_within_prepared_capacity(monkeypatch):
+    backend = IrisBackend(Mock(), producer_direct_max_bytes=1024 * 1024)
+    group = tuple(range(8))
+    monkeypatch.setattr(
+        iris_module, "current_platform", lambda: SimpleNamespace(is_amd=True)
+    )
+
+    def create(requested_group, dtype, staged_numel, producer_numel):
+        state = SimpleNamespace(
+            staged_max_numel=staged_numel,
+            producer_direct_max_numel=producer_numel,
+            dtype=dtype,
+        )
+        backend.install(requested_group, state)
+        return state
+
+    monkeypatch.setattr(backend, "_create", create)
+
+    def rows(count, dtype):
+        return Mock(
+            is_cuda=True,
+            is_contiguous=Mock(return_value=True),
+            dtype=dtype,
+            numel=Mock(return_value=count * 8192),
+        )
+
+    # Without prepared FP32 capacity, FP32 sums keep RCCL inside the window.
+    assert not backend.can_run(rows(56, torch.float32), group)
+    assert backend.can_run(rows(56, torch.bfloat16), group)
+    assert backend.prepare_all_reduce_buffers(
+        group,
+        staged_max_numel=256 * 8192,
+        producer_direct_max_numel=0,
+        dtype=torch.float32,
+    )
+    assert backend.can_run(rows(256, torch.float32), group)
+    assert not backend.can_run(rows(257, torch.float32), group)
+    assert backend.can_run(rows(56, torch.bfloat16), group)
+    assert not backend.prepare_all_reduce_buffers(
+        group,
+        staged_max_numel=8192,
+        producer_direct_max_numel=0,
+        dtype=torch.float16,
+    )
+
+
 class _PullExchange:
     """A two-rank pull exchange whose peer holds ``peer_words``."""
 

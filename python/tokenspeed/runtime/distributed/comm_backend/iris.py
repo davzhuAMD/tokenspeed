@@ -380,10 +380,14 @@ class IrisBackend(CommBackend):
         producer_direct_max_numel: int,
         dtype: torch.dtype,
     ) -> bool:
-        """Allocate fixed capacities before cache planning and graph capture."""
+        """Allocate fixed capacities before cache planning and graph capture.
+
+        BF16 and FP32 payloads are supported. FP32 states exist only where a
+        caller prepares them here, and ``can_run`` admits FP32 only then.
+        """
         if len(group) <= 1 or not current_platform().is_amd:
             return False
-        if dtype != torch.bfloat16:
+        if dtype not in (torch.bfloat16, torch.float32):
             return False
         requested = (staged_max_numel, producer_direct_max_numel)
         if min(requested) < 0 or not any(requested):
@@ -419,11 +423,16 @@ class IrisBackend(CommBackend):
         )
         if state is not None:
             max_numel = min(max_numel, state.staged_max_numel)
+        # FP32 sums stay on RCCL unless a caller prepared FP32 capacity; the
+        # pull kernels then accumulate in FP32 and store FP32.
+        dtype_served = tensor.dtype == torch.bfloat16 or (
+            tensor.dtype == torch.float32 and state is not None
+        )
         return (
             op in (None, torch.distributed.ReduceOp.SUM)
             and tensor.is_cuda
             and tensor.is_contiguous()
-            and tensor.dtype == torch.bfloat16
+            and dtype_served
             and 0 < tensor.numel() <= max_numel
         )
 

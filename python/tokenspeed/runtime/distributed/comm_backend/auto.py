@@ -625,7 +625,7 @@ class AutoBackend(CommBackend):
         return not (
             not current_platform().is_amd
             or len(group) <= 1
-            or dtype != torch.bfloat16
+            or dtype not in (torch.bfloat16, torch.float32)
             or self._force_deterministic_rsag()
             or self._batch_invariant_collectives()
             or not self._iris_reaches(group)
