@@ -19,8 +19,8 @@
 # SOFTWARE.
 """Screening microbench: the Ergo route stages against the regular path's routing.
 
-The router GEMV and top-8 stages run as one launch, with the MoE input
-already in the mailbox. The regular path's routing is two launches:
+The router GEMV and top-8 stages run as one launch, with the FFN input
+already in the mailbox (``xin`` words and ``xflag`` flags). The regular path's routing is two launches:
 ``mm(x, gate, out_dtype=FP32)`` (the decode GEMM's split-K FP32 output) and
 ``sigmoid_bias_topk_fp32``. Each is timed in a CUDA graph of 100 iterations
 (median of 5 replays). The iterations cycle through 64 router weight
@@ -41,24 +41,47 @@ from tokenspeed_kernel.ops.moe import sigmoid_bias_topk_fp32
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import route
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import attn_boundary, route
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan, launch_tag
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import bf16_tiles
 
 HIDDEN, EXPERTS, TOP_K = 8192, 256, 8
 ROUTED_SCALING = 2 * math.sqrt(2)
 REP, COPIES = 100, 64
+# The attention boundary's FFN-input regions that the router and shared-up
+# stages read (plain BF16 words, and a flag per [rank][task]).
+XIN_REGIONS = tuple(r for r in attn_boundary.regions() if r[0] in ("xin", "xflag"))
+XIN_PEERS = ("xin", "xflag")
 
 
 @gluon.jit
-def route_kernel(scratch, step, w, bias, scaling, PLAN: gl.constexpr):
-    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None)
+def route_kernel(scratch, step, bases, w, bias, scaling, PLAN: gl.constexpr):
+    peers = mailbox.load_peers(bases, 0, gl.load(step) & 1, 8)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     task, active = schedule.stage_task(PLAN, "router")
     if active:
         route.router_stage(mb, task, w, "router")
     task, active = schedule.stage_task(PLAN, "topk")
     if active:
         route.topk_stage(mb, task, bias, scaling, "topk")
+
+
+def fill_xin(scratch: torch.Tensor, plan: Plan, x: torch.Tensor, step: int) -> None:
+    """Publish BF16 rows ``x`` in ``xin`` (plain words) with every rank's
+    boundary flags raised in ``xflag``, as the attention boundaries would for
+    the launch at ``step`` (its parity's copy of the peer regions)."""
+    copy = step & 1
+    tag = launch_tag(step, 0)
+    for name, _ in XIN_REGIONS:
+        start = plan.offset(name) + (copy * plan.peer_copy(name) if copy else 0)
+        for row in range(x.shape[0]):
+            at = start + row * plan.row_pairs
+            if name == "xin":
+                words = x[row].contiguous().view(torch.int32)
+                scratch.view(torch.int32)[2 * at : 2 * at + words.numel()] = words
+            else:
+                flags = dict(XIN_REGIONS)["xflag"]
+                scratch[at : at + flags] = (tag << 32) | 1
 
 
 def graph_us(fn) -> float:
@@ -96,24 +119,25 @@ def main(rows_list: list[int]) -> None:
         plan = Plan(
             grid=int(route.ROUTER_TASKS),
             stages=route.stages(0, 0, rows),
-            regions=(("x", HIDDEN // 2),) + route.regions(),
+            regions=XIN_REGIONS + route.regions(),
             rows=rows,
             chain=7 if rows % 7 == 0 else 1,
-            external=("x",),
+            external=XIN_PEERS,
+            world=8,
+            peers=XIN_PEERS,
+            flags=("xflag",),
         )
         scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        bases = torch.full((8,), scratch.data_ptr(), dtype=torch.int64, device="cuda")
         x = torch.randn(rows, HIDDEN, device="cuda").to(torch.bfloat16)
-        tag = launch_tag(step, 0)
-        for row in range(rows):
-            words = x[row].view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-            at = plan.offset("x") + row * plan.row_pairs
-            scratch[at : at + HIDDEN // 2] = (tag << 32) | words
+        fill_xin(scratch, plan, x, step)
         step_t = torch.full((1,), step, dtype=torch.int32, device="cuda")
 
         def stages(i):
             route_kernel[(plan.grid,)](
                 scratch,
                 step_t,
+                bases,
                 tiles[i],
                 bias,
                 ROUTED_SCALING,

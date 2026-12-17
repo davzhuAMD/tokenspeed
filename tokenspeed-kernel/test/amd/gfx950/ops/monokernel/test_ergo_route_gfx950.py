@@ -38,7 +38,8 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import fill, payloads  # noqa: E402
+import ergo_standins as standins  # noqa: E402
+from monokernel_testing import payloads  # noqa: E402
 from tokenspeed_kernel.ops.gemm import mm  # noqa: E402
 from tokenspeed_kernel.ops.moe import sigmoid_bias_topk_fp32  # noqa: E402
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
@@ -59,8 +60,9 @@ VERIFY_ROWS = 7  # one DSpark-6 verify
 
 
 @gluon.jit
-def route_kernel(scratch, step, w, bias, scaling, PLAN: gl.constexpr):
-    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None)
+def route_kernel(scratch, step, bases, w, bias, scaling, PLAN: gl.constexpr):
+    peers = mailbox.load_peers(bases, 0, gl.load(step) & 1, 8)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     task, active = schedule.stage_task(PLAN, "router")
     if active:
         route.router_stage(mb, task, w, "router")
@@ -70,14 +72,18 @@ def route_kernel(scratch, step, w, bias, scaling, PLAN: gl.constexpr):
 
 
 def route_plan(rows: int) -> Plan:
-    """Router and topk alone, the MoE input ``x`` filled by the host."""
+    """Router and topk alone, the FFN input ``xin`` (and its flags) filled
+    by the host as the eight ranks' attention boundaries would."""
     return Plan(
         grid=int(route.ROUTER_TASKS),
         stages=route.stages(0, 0, rows),
-        regions=(("x", HIDDEN // 2),) + route.regions(),
+        regions=standins.XIN_REGIONS + route.regions(),
         rows=rows,
         chain=VERIFY_ROWS if rows % VERIFY_ROWS == 0 else 1,
-        external=("x",),
+        external=standins.XIN_PEERS,
+        world=8,
+        peers=standins.XIN_PEERS,
+        flags=standins.XIN_FLAGS,
     )
 
 
@@ -92,18 +98,12 @@ def _inputs(launch: int, rows: int):
 
 
 def _launch(plan: Plan, scratch, x, tiles, bias, step: int) -> None:
-    for row in range(x.shape[0]):
-        fill(
-            scratch,
-            plan,
-            "x",
-            x[row].contiguous().view(torch.int32),
-            launch_tag(step, 0),
-            row=row,
-        )
+    standins.fill_xin(scratch, plan, x, step)
     route_kernel[(plan.grid,)](
         scratch,
         torch.full((1,), step, dtype=torch.int32, device="cuda"),
+        # One rank: every peer's heap is this one (the stages only read).
+        torch.full((8,), scratch.data_ptr(), dtype=torch.int64, device="cuda"),
         tiles,
         bias,
         ROUTED_SCALING,
