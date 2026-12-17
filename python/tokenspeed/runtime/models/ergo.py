@@ -31,6 +31,10 @@ from tokenspeed_kernel.ops.residual import rms_norm_gated_residual
 from torch import nn
 
 from tokenspeed.runtime.configs.ergo_config import ErgoConfig
+from tokenspeed.runtime.distributed.comm_ops import (
+    acquire_all_reduce_outputs,
+    can_acquire_all_reduce_outputs,
+)
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.layers.linear import (
@@ -57,6 +61,23 @@ from tokenspeed.runtime.models.utils import validate_attention_partition
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.server_args import spec_rope_positions
+
+
+def _reduction_output(
+    projection: RowParallelLinear, rows: int, like: torch.Tensor
+) -> torch.Tensor | None:
+    """Memory the projection's TP all-reduce reads in place, or None.
+
+    A projection that writes its partial sums there spares the all-reduce its
+    staging copy. Collective: every rank of the projection's TP group calls
+    this with the same rows.
+    """
+    if not projection.reduce_results or projection.tp_size == 1:
+        return None
+    shapes = ((rows, projection.output_size),)
+    if not can_acquire_all_reduce_outputs(shapes, like, projection.tp_group):
+        return None
+    return acquire_all_reduce_outputs(shapes, like, projection.tp_group)[0]
 
 
 class ErgoRMSNorm(nn.Module):
@@ -248,7 +269,8 @@ class ErgoAttention(nn.Module):
         qkv, _ = self.wqkv(x)
         q, k, v = qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
         attended = self.attn(q, k, v, positions, ctx).reshape(x.shape[0], self.q_size)
-        return self.wo(attended)[0]
+        out = _reduction_output(self.wo, x.shape[0], attended)
+        return self.wo(attended, out=out)[0]
 
 
 class ErgoMLP(nn.Module):
@@ -283,7 +305,9 @@ class ErgoMLP(nn.Module):
         projected, _ = self.up(x)
         # One launch squares the positive part in FP32 and rounds it to BF16
         # once, as relu().square() does.
-        return self.down(relu2(projected, projected, fp8_scale=None))[0]
+        activated = relu2(projected, projected, fp8_scale=None)
+        out = _reduction_output(self.down, x.shape[0], activated)
+        return self.down(activated, out=out)[0]
 
 
 class ErgoMoE(nn.Module):

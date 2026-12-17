@@ -630,6 +630,64 @@ def test_mlp_squared_relu_matches_unfused_activation():
     torch.testing.assert_close(got, want, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_tp_down_projection_writes_into_all_reduce_memory(monkeypatch):
+    from tokenspeed.runtime.distributed.comm_backend import registry
+    from tokenspeed.runtime.distributed.comm_backend.emulated import (
+        EmulatedRankBackend,
+    )
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+    from tokenspeed.runtime.models.ergo import ErgoMLP
+
+    class Rank(EmulatedRankBackend):
+        """Rank zero of a TP pair; records what its all-reduces read."""
+
+        def __init__(self, producer_direct: bool):
+            super().__init__(rank=0)
+            self.producer_direct = producer_direct
+            self.memory: torch.Tensor | None = None
+            self.reduced: list[torch.Tensor] = []
+
+        def can_acquire_all_reduce_outputs(self, shapes, like, group, op=None):
+            return self.producer_direct
+
+        def acquire_all_reduce_outputs(self, shapes, like, group, op=None):
+            # Stands in for the symmetric memory peers read in place.
+            assert self.producer_direct and group == (0, 1)
+            ((rows, width),) = shapes
+            self.memory = torch.empty(
+                rows * width, dtype=like.dtype, device=like.device
+            )
+            return (self.memory.view(rows, width),)
+
+        def all_reduce(self, tensor, group, op=None):
+            self.reduced.append(tensor)
+            return super().all_reduce(tensor, group, op=op)
+
+    mapping = Mapping(rank=0, world_size=2, attn_tp_size=2, dense_tp_size=2)
+    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+        mlp = ErgoMLP(256, 192, mapping, "mlp")
+    rng = torch.Generator(device="cuda").manual_seed(5)
+    for linear in (mlp.up, mlp.down):
+        linear.weight.data.copy_(
+            torch.randn(linear.weight.shape, generator=rng, device="cuda") / 16
+        )
+    x = torch.randn(7, 256, generator=rng, device="cuda").bfloat16()
+    outputs = []
+    for rank in (Rank(producer_direct=False), Rank(producer_direct=True)):
+        monkeypatch.setattr(registry, "_global_backend", rank)
+        with torch.inference_mode():
+            outputs.append(mlp(x))
+        (partial,) = rank.reduced
+        if rank.producer_direct:
+            # The projection wrote its partial sums where the reduction reads.
+            assert partial.data_ptr() == rank.memory.data_ptr()
+        else:
+            assert rank.memory is None
+    torch.testing.assert_close(outputs[1], outputs[0], atol=0, rtol=0)
+
+
 def test_interleaved_rope_at_end_of_million_token_context():
     from tokenspeed.runtime.models.ergo import ErgoRotaryEmbedding
 
