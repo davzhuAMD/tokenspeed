@@ -116,6 +116,8 @@ BASES = {
     # the back's puts from CTA 0.
     "copy": 0,
     "rsum": 0,
+    # The split's back launch: shd's 128 tasks past rsum's.
+    "shd": 128,
 }
 
 
@@ -169,12 +171,11 @@ def _plan(
     )
 
 
-def _front_stages(rows: int) -> tuple[Stage, ...]:
+def _attn_stages(rows: int) -> tuple[Stage, ...]:
     return (
         oproj.stages(BASES["oproj"])
         + attn_boundary.stages({"bnd": BASES["bnd"]}, rows)
         + route.stages(BASES["router"], BASES["topk"], rows)
-        + shared.stages(BASES["shared"], rows)
     )
 
 
@@ -203,7 +204,8 @@ def layer_plan(
     (``Mailbox.check_parity``). ``poll_check`` and ``poll_timeout_shift``
     select the plan's poll bound; omission uses the production bound."""
     stages = (
-        _front_stages(rows)
+        _attn_stages(rows)
+        + shared.stages(BASES["shared"], rows)
         + experts.stages({"experts": BASES["experts"]}, rows)
         + _back_stages(rows)
     )
@@ -220,10 +222,15 @@ def front_plan(
     poll_timeout_shift: int = DEFAULT_POLL_TIMEOUT_SHIFT,
 ) -> Plan:
     """The split's front launch (see :func:`launch_gluon_ergo_layer_front_gfx950`):
-    the stages up to the shared expert, then the FFN input and the top-8
-    copied out for the regular path's experts. Arguments as
-    :func:`layer_plan`'s."""
-    stages = _front_stages(rows) + handoff.front_stages(BASES["copy"], rows)
+    the stages up to the shared expert's up projection, then the FFN input
+    and the top-8 copied out for the regular path's experts. The shared
+    expert's down projection waits for the back launch: there it streams its
+    weight beside rsum, here it would hold the front launch's end. Arguments
+    as :func:`layer_plan`'s."""
+    up_stages = tuple(
+        s for s in shared.stages(BASES["shared"], rows) if s.name != "shd"
+    )
+    stages = _attn_stages(rows) + up_stages + handoff.front_stages(BASES["copy"], rows)
     return _plan(stages, rows, chain, check_parity, (), poll_check, poll_timeout_shift)
 
 
@@ -241,13 +248,17 @@ def back_plan(
     the front launch's ``red2`` kind 0 and ``hp``. ``check_parity`` lays the
     scratch out as the front plan does (the back launch shares the front
     launch's peer copy and checks no parity itself)."""
-    stages = handoff.back_stages(BASES["rsum"], rows) + _back_stages(rows)
+    stages = (
+        shared.down_stages(BASES["shd"])
+        + handoff.back_stages(BASES["rsum"], rows)
+        + _back_stages(rows)
+    )
     return _plan(
         stages,
         rows,
         chain,
         check_parity,
-        ("hp",),
+        ("hp", "sh"),
         poll_check,
         poll_timeout_shift,
     )
@@ -330,13 +341,15 @@ def gluon_ergo_layer_gfx950(
         task, active = schedule.stage_task(PLAN, "topk")
         if active:
             route.topk_stage(mb, task, router_bias, scaling, "topk")
-        w_up, w_down = shared_ops
+    w_up, w_down = shared_ops
+    if schedule.has_stage(PLAN, "shu"):
         task, active = schedule.stage_task(PLAN, "shu")
         if active:
             shared.shu_stage(mb, task, w_up, "shu")
         task, active = schedule.stage_task(PLAN, "sha")
         if active:
             shared.sha_stage(mb, task, "sha")
+    if schedule.has_stage(PLAN, "shd"):
         task, active = schedule.stage_task(PLAN, "shd")
         if active:
             shared.shd_stage(mb, task, w_down, RANK, "shd")
