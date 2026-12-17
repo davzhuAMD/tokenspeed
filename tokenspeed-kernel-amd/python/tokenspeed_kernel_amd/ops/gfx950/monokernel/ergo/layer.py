@@ -64,6 +64,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import (
     attn_boundary,
     experts,
     ffn_boundary,
+    handoff,
     oproj,
     route,
     shared,
@@ -75,6 +76,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.dims import (
     HIDDEN,
     LOCAL_EXPERTS,
     OWNED,
+    TOP_K,
     WORLD,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
@@ -110,7 +112,77 @@ BASES = {
     "experts": 0,
     "fb": 128,
     "xout": 0,
+    # The split's hand-offs: the front's copies past the boundary's CTAs,
+    # the back's puts from CTA 0.
+    "copy": 0,
+    "rsum": 0,
+    # The split's back launch: shd's 128 tasks past rsum's.
+    "shd": 128,
 }
+
+
+# Every plan of this module lays the scratch out alike: the split's back
+# launch reads what its front launch wrote (red2 kind 0, hp) at the same
+# offsets, and a peer copy holds the values of one layer for both.
+def _regions(check_parity: bool) -> tuple[tuple[str, int], ...]:
+    # red and red2 are declared once: o_proj and the attention boundary
+    # share red, the shared expert, the experts and the FFN boundary red2.
+    return (
+        oproj.regions()
+        + tuple(r for r in attn_boundary.regions() if r[0] != "red")
+        + route.regions()
+        + tuple(r for r in shared.regions() if r[0] != "red2")
+        + tuple(r for r in experts.regions() if r[0] != "red2")
+        + ffn_boundary.regions()
+        + ((("parity", 1),) if check_parity else ())
+    )
+
+
+def _plan(
+    stages: tuple[Stage, ...],
+    rows: int,
+    chain: int,
+    check_parity: bool,
+    external: tuple[str, ...],
+    poll_check: int,
+    poll_timeout_shift: int,
+) -> Plan:
+    if not 1 <= rows <= MAX_ROWS or rows % chain:
+        raise ValueError(
+            f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
+        )
+    peers = tuple(
+        dict.fromkeys(
+            attn_boundary.PEERS + shared.PEERS + experts.PEERS + ffn_boundary.PEERS
+        )
+    )
+    return Plan(
+        grid=GRID,
+        stages=((Stage("code", CODE_TASKS, 0),) + stages),
+        regions=_regions(check_parity),
+        rows=rows,
+        chain=chain,
+        external=external,
+        world=int(WORLD),
+        peers=peers,
+        flags=attn_boundary.FLAGS + ffn_boundary.FLAGS,
+        poll_check=poll_check,
+        poll_timeout_shift=poll_timeout_shift,
+    )
+
+
+def _attn_stages(rows: int) -> tuple[Stage, ...]:
+    return (
+        oproj.stages(BASES["oproj"])
+        + attn_boundary.stages({"bnd": BASES["bnd"]}, rows)
+        + route.stages(BASES["router"], BASES["topk"], rows)
+    )
+
+
+def _back_stages(rows: int) -> tuple[Stage, ...]:
+    return ffn_boundary.stages({"fb": BASES["fb"]}, rows) + ffn_boundary.xout_stages(
+        BASES["xout"], rows
+    )
 
 
 # A plan is immutable; the launcher asks for it on every launch.
@@ -131,47 +203,64 @@ def layer_plan(
     ``check_parity``: the scratch keeps the last launch's parity
     (``Mailbox.check_parity``). ``poll_check`` and ``poll_timeout_shift``
     select the plan's poll bound; omission uses the production bound."""
-    if not 1 <= rows <= MAX_ROWS or rows % chain:
-        raise ValueError(
-            f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
-        )
-    # red and red2 are declared once: o_proj and the attention boundary
-    # share red, the shared expert, the experts and the FFN boundary red2.
-    regions = (
-        oproj.regions()
-        + tuple(r for r in attn_boundary.regions() if r[0] != "red")
-        + route.regions()
-        + tuple(r for r in shared.regions() if r[0] != "red2")
-        + tuple(r for r in experts.regions() if r[0] != "red2")
-        + ffn_boundary.regions()
-        + ((("parity", 1),) if check_parity else ())
-    )
     stages = (
-        (Stage("code", CODE_TASKS, 0),)
-        + oproj.stages(BASES["oproj"])
-        + attn_boundary.stages({"bnd": BASES["bnd"]}, rows)
-        + route.stages(BASES["router"], BASES["topk"], rows)
+        _attn_stages(rows)
         + shared.stages(BASES["shared"], rows)
         + experts.stages({"experts": BASES["experts"]}, rows)
-        + ffn_boundary.stages({"fb": BASES["fb"]}, rows)
-        + ffn_boundary.xout_stages(BASES["xout"], rows)
+        + _back_stages(rows)
     )
-    peers = tuple(
-        dict.fromkeys(
-            attn_boundary.PEERS + shared.PEERS + experts.PEERS + ffn_boundary.PEERS
-        )
+    return _plan(stages, rows, chain, check_parity, (), poll_check, poll_timeout_shift)
+
+
+@functools.cache
+def front_plan(
+    *,
+    rows: int,
+    chain: int,
+    check_parity: bool,
+    poll_check: int = DEFAULT_POLL_CHECK,
+    poll_timeout_shift: int = DEFAULT_POLL_TIMEOUT_SHIFT,
+) -> Plan:
+    """The split's front launch (see :func:`launch_gluon_ergo_layer_front_gfx950`):
+    the stages up to the shared expert's up projection, then the FFN input
+    and the top-8 copied out for the regular path's experts. The shared
+    expert's down projection waits for the back launch: there it streams its
+    weight beside rsum, here it would hold the front launch's end. Arguments
+    as :func:`layer_plan`'s."""
+    up_stages = tuple(
+        s for s in shared.stages(BASES["shared"], rows) if s.name != "shd"
     )
-    return Plan(
-        grid=GRID,
-        stages=stages,
-        regions=regions,
-        rows=rows,
-        chain=chain,
-        world=int(WORLD),
-        peers=peers,
-        flags=attn_boundary.FLAGS + ffn_boundary.FLAGS,
-        poll_check=poll_check,
-        poll_timeout_shift=poll_timeout_shift,
+    stages = _attn_stages(rows) + up_stages + handoff.front_stages(BASES["copy"], rows)
+    return _plan(stages, rows, chain, check_parity, (), poll_check, poll_timeout_shift)
+
+
+@functools.cache
+def back_plan(
+    *,
+    rows: int,
+    chain: int,
+    check_parity: bool,
+    poll_check: int = DEFAULT_POLL_CHECK,
+    poll_timeout_shift: int = DEFAULT_POLL_TIMEOUT_SHIFT,
+) -> Plan:
+    """The split's back launch (see :func:`launch_gluon_ergo_layer_back_gfx950`):
+    the routed local sum put to its owners, then the FFN boundary. It reads
+    the front launch's ``red2`` kind 0 and ``hp``. ``check_parity`` lays the
+    scratch out as the front plan does (the back launch shares the front
+    launch's peer copy and checks no parity itself)."""
+    stages = (
+        shared.down_stages(BASES["shd"])
+        + handoff.back_stages(BASES["rsum"], rows)
+        + _back_stages(rows)
+    )
+    return _plan(
+        stages,
+        rows,
+        chain,
+        check_parity,
+        ("hp", "sh"),
+        poll_check,
+        poll_timeout_shift,
     )
 
 
@@ -189,6 +278,7 @@ def gluon_ergo_layer_gfx950(
     shared_ops,
     expert_ops,
     ffn_ops,
+    split_ops,
     trace_buf,
     stuck_rec,
     PLAN: gl.constexpr,
@@ -196,7 +286,10 @@ def gluon_ergo_layer_gfx950(
     CHECK_PARITY: gl.constexpr,
 ):
     """The post-attention half of one decode step of one layer on rank
-    ``RANK``.
+    ``RANK``, or the part of it in ``PLAN``: the whole half
+    (:func:`layer_plan`), or the split's front or back launch
+    (:func:`front_plan`, :func:`back_plan`). The operands of the stages that
+    ``PLAN`` lacks are not read.
 
     ``attn_ops``: (o_proj tiles, ``z``, residual slice ``h``, post-attention
     gain, the gate's branch and stream coefficients, FFN-input gain).
@@ -207,6 +300,8 @@ def gluon_ergo_layer_gfx950(
     ``ffn_ops``: (residual output ``h_out``, shared-norm gain, post-FFN gain,
     the gate's branch and stream coefficients, next input gain, ``a_out``).
     Every gain and coefficient holds the rank's owned columns.
+    ``split_ops``: the split's hand-offs (``x_out``, ``ids_out``,
+    ``weights_out``, ``routed``; :mod:`handoff`).
     ``code_offset``, ``code_quads``: this binary's ``code_warm.text_range``.
     """
     table = trace.allocate(trace_buf)
@@ -229,54 +324,71 @@ def gluon_ergo_layer_gfx950(
             "code",
         )
     w_o, z, h, post_gain, branch_coef, stream_coef, ffn_gain = attn_ops
-    task, active = schedule.stage_task(PLAN, "oproj")
-    if active:
-        oproj.oproj_stage(mb, task, w_o, z, RANK, "oproj")
-    task, active = schedule.stage_task(PLAN, "bnd1")
-    if active:
-        attn_boundary.boundary_stages(
-            mb, task, h, post_gain, branch_coef, stream_coef, ffn_gain, RANK
-        )
-    w_router, router_bias = route_ops
-    task, active = schedule.stage_task(PLAN, "router")
-    if active:
-        route.router_stage(mb, task, w_router, "router")
-    task, active = schedule.stage_task(PLAN, "topk")
-    if active:
-        route.topk_stage(mb, task, router_bias, scaling, "topk")
+    x_out, ids_out, weights_out, routed = split_ops
+    if schedule.has_stage(PLAN, "oproj"):
+        task, active = schedule.stage_task(PLAN, "oproj")
+        if active:
+            oproj.oproj_stage(mb, task, w_o, z, RANK, "oproj")
+        task, active = schedule.stage_task(PLAN, "bnd1")
+        if active:
+            attn_boundary.boundary_stages(
+                mb, task, h, post_gain, branch_coef, stream_coef, ffn_gain, RANK
+            )
+        w_router, router_bias = route_ops
+        task, active = schedule.stage_task(PLAN, "router")
+        if active:
+            route.router_stage(mb, task, w_router, "router")
+        task, active = schedule.stage_task(PLAN, "topk")
+        if active:
+            route.topk_stage(mb, task, router_bias, scaling, "topk")
     w_up, w_down = shared_ops
-    task, active = schedule.stage_task(PLAN, "shu")
-    if active:
-        shared.shu_stage(mb, task, w_up, "shu")
-    task, active = schedule.stage_task(PLAN, "sha")
-    if active:
-        shared.sha_stage(mb, task, "sha")
-    task, active = schedule.stage_task(PLAN, "shd")
-    if active:
-        shared.shd_stage(mb, task, w_down, RANK, "shd")
-    w_up_e, s_up_e, w_down_e, s_down_e, expert_gain = expert_ops
-    experts.up_stage(mb, w_up_e, s_up_e, RANK)
-    experts.down_stage(mb, w_down_e, s_down_e, RANK)
-    experts.combine_stage(mb, expert_gain, RANK)
-    h_out, shared_gain, post_gain2, branch_coef2, stream_coef2, next_gain, a_out = (
-        ffn_ops
-    )
-    task, active = schedule.stage_task(PLAN, "fb1")
-    if active:
-        ffn_boundary.boundary_stages(
-            mb,
-            task,
-            h_out,
-            shared_gain,
-            post_gain2,
-            branch_coef2,
-            stream_coef2,
-            next_gain,
-            RANK,
+    if schedule.has_stage(PLAN, "shu"):
+        task, active = schedule.stage_task(PLAN, "shu")
+        if active:
+            shared.shu_stage(mb, task, w_up, "shu")
+        task, active = schedule.stage_task(PLAN, "sha")
+        if active:
+            shared.sha_stage(mb, task, "sha")
+    if schedule.has_stage(PLAN, "shd"):
+        task, active = schedule.stage_task(PLAN, "shd")
+        if active:
+            shared.shd_stage(mb, task, w_down, RANK, "shd")
+    if schedule.has_stage(PLAN, "eup"):
+        w_up_e, s_up_e, w_down_e, s_down_e, expert_gain = expert_ops
+        experts.up_stage(mb, w_up_e, s_up_e, RANK)
+        experts.down_stage(mb, w_down_e, s_down_e, RANK)
+        experts.combine_stage(mb, expert_gain, RANK)
+    if schedule.has_stage(PLAN, "xcopy"):
+        task, active = schedule.stage_task(PLAN, "xcopy")
+        if active:
+            handoff.xcopy_stage(mb, task, x_out, "xcopy")
+        task, active = schedule.stage_task(PLAN, "rcopy")
+        if active:
+            handoff.rcopy_stage(mb, task, ids_out, weights_out, "rcopy")
+    if schedule.has_stage(PLAN, "rsum"):
+        task, active = schedule.stage_task(PLAN, "rsum")
+        if active:
+            handoff.rsum_stage(mb, task, routed, RANK, "rsum")
+    if schedule.has_stage(PLAN, "fb1"):
+        h_out, shared_gain, post_gain2, branch_coef2, stream_coef2, next_gain, a_out = (
+            ffn_ops
         )
-    task, active = schedule.stage_task(PLAN, "xout")
-    if active:
-        ffn_boundary.xout_stage(mb, task, a_out, "xout")
+        task, active = schedule.stage_task(PLAN, "fb1")
+        if active:
+            ffn_boundary.boundary_stages(
+                mb,
+                task,
+                h_out,
+                shared_gain,
+                post_gain2,
+                branch_coef2,
+                stream_coef2,
+                next_gain,
+                RANK,
+            )
+        task, active = schedule.stage_task(PLAN, "xout")
+        if active:
+            ffn_boundary.xout_stage(mb, task, a_out, "xout")
     trace.flush(table, trace_buf)
 
 
@@ -413,91 +525,30 @@ def pack_layer(
     )
 
 
-def launch_gluon_ergo_layer_gfx950(
+def _check(name: str, t: torch.Tensor, dtype: torch.dtype, shape: tuple) -> None:
+    if t.dtype != dtype or t.shape != shape or not t.is_contiguous():
+        raise ValueError(f"{name}: contiguous {dtype} {list(shape)}")
+
+
+def _launch(
     weights: LayerWeights,
-    *,
-    z: torch.Tensor,
-    h: torch.Tensor,
-    h_out: torch.Tensor,
-    a_out: torch.Tensor,
-    next_gain: torch.Tensor,
+    plan: Plan,
+    attn: tuple,
+    ffn: tuple,
+    split: tuple,
     scratch: torch.Tensor,
     step: torch.Tensor,
     peer_bases: torch.Tensor,
     layer: int,
-    chain: int,
     trace_buf,
     stuck_rec,
     check_parity: bool,
     compile_only: bool,
 ) -> None:
-    """The post-attention half of one decode step of a packed layer for the
-    rows of one or more requests of ``chain`` tokens each. The row count
-    ``rows`` comes from ``z``; ``rows`` and ``chain`` select the plan.
-
-    Args:
-        weights: From :func:`pack_layer`.
-        z: BF16 ``[rows, 1024]``, the rank's attention output (o_proj input).
-        h: FP32 ``[rows, 1024]``, the owned residual columns before the layer.
-        h_out: FP32 ``[rows, 1024]``, the owned residual columns after it.
-        a_out: BF16 ``[rows, 8192]``, the next layer's input: the residual
-            after the layer, normed with ``next_gain`` (whole rows).
-        next_gain: FP32 ``[1024]``, the owned columns of the next layer's
-            input-norm gain (the final norm's after the last layer).
-        scratch: int64 mailbox pairs on the Iris symmetric heap, at least
-            ``layer_plan(...).scratch_pairs``.
-        step: int32 ``[1]``, the step counter (it moves once a forward).
-        peer_bases: int64 ``[8]``, the heap bases of the group's ranks.
-        layer: The decoder layer index (the tag and the peer copy).
-        chain: Tokens a request: 1 for decode, ``k + 1`` for a verify.
-        trace_buf: None, or a trace buffer (``trace.py``).
-        stuck_rec: None, or a host-visible ``int64 [STUCK_ROWS,
-            mailbox.STUCK_WORDS]`` stuck-poll record buffer.
-        check_parity: Trap when this launch's parity (``layer & 1``) repeats
-            the last launch's on this rank (tests and benches).
-        compile_only: Only compile the launch for these operands. A rank's
-            launch polls its peers for about a minute before it traps, so the
-            ranks compile before any of them launches.
-    """
-    rows = z.shape[0] if z.dim() == 2 else 0
-    owned, hidden = int(OWNED), int(HIDDEN)
-    if (
-        z.dtype != torch.bfloat16
-        or z.shape != (rows, int(ATTN))
-        or not z.is_contiguous()
-    ):
-        raise ValueError(f"z: contiguous BF16 [rows, {int(ATTN)}]")
-    # The launch reads h while other CTAs already write h_out.
-    if (
-        h.dtype != torch.float32
-        or h.shape != (rows, owned)
-        or not h.is_contiguous()
-        or h.data_ptr() == h_out.data_ptr()
-    ):
-        raise ValueError(
-            f"h: contiguous FP32 [rows, {owned}] that does not alias h_out"
-        )
-    if (
-        h_out.dtype != torch.float32
-        or h_out.shape != (rows, owned)
-        or not h_out.is_contiguous()
-    ):
-        raise ValueError(f"h_out: contiguous FP32 [rows, {owned}]")
-    if (
-        a_out.dtype != torch.bfloat16
-        or a_out.shape != (rows, hidden)
-        or not a_out.is_contiguous()
-    ):
-        raise ValueError(f"a_out: contiguous BF16 [rows, {hidden}]")
-    if (
-        next_gain.dtype != torch.float32
-        or next_gain.shape != (owned,)
-        or not next_gain.is_contiguous()
-    ):
-        raise ValueError(f"next_gain: contiguous FP32 [{owned}]")
+    """Launch ``plan`` (or with ``compile_only`` only compile it). The
+    operand bundles of stages the plan lacks hold placeholders."""
     if stuck_rec is not None and stuck_rec.shape[0] < STUCK_ROWS:
         raise ValueError(f"stuck_rec: int64 [>= {STUCK_ROWS}, STUCK_WORDS]")
-    plan = layer_plan(rows=rows, chain=chain, check_parity=check_parity)
     if scratch.dtype != torch.int64 or scratch.numel() < plan.scratch_pairs:
         raise ValueError(f"scratch: int64 [>= {plan.scratch_pairs}]")
     w = weights
@@ -509,20 +560,13 @@ def launch_gluon_ergo_layer_gfx950(
             layer,
             peer_bases,
             *code,
-            (w.oproj, z, h, w.post_attn_gain, w.attn_branch, w.attn_stream, w.ffn_gain),
+            attn,
             (w.router, w.router_bias),
             w.routed_scaling,
             (w.shared_up, w.shared_down),
             w.experts,
-            (
-                h_out,
-                w.shared_gain,
-                w.post_ffn_gain,
-                w.ffn_branch,
-                w.ffn_stream,
-                next_gain,
-                a_out,
-            ),
+            ffn,
+            split,
             trace_buf,
             stuck_rec,
             plan.key,
@@ -543,6 +587,219 @@ def launch_gluon_ergo_layer_gfx950(
     )
 
 
+def _attn_ops(w: LayerWeights, z: torch.Tensor, h: torch.Tensor) -> tuple:
+    rows, owned = z.shape[0], int(OWNED)
+    _check("z", z, torch.bfloat16, (rows, int(ATTN)))
+    _check("h", h, torch.float32, (rows, owned))
+    return (w.oproj, z, h, w.post_attn_gain, w.attn_branch, w.attn_stream, w.ffn_gain)
+
+
+def _ffn_ops(
+    w: LayerWeights,
+    h_out: torch.Tensor,
+    a_out: torch.Tensor,
+    next_gain: torch.Tensor,
+) -> tuple:
+    rows, owned, hidden = h_out.shape[0], int(OWNED), int(HIDDEN)
+    _check("h_out", h_out, torch.float32, (rows, owned))
+    _check("a_out", a_out, torch.bfloat16, (rows, hidden))
+    _check("next_gain", next_gain, torch.float32, (owned,))
+    return (
+        h_out,
+        w.shared_gain,
+        w.post_ffn_gain,
+        w.ffn_branch,
+        w.ffn_stream,
+        next_gain,
+        a_out,
+    )
+
+
+def launch_gluon_ergo_layer_gfx950(
+    weights: LayerWeights,
+    *,
+    z: torch.Tensor,
+    h: torch.Tensor,
+    h_out: torch.Tensor,
+    a_out: torch.Tensor,
+    next_gain: torch.Tensor,
+    scratch: torch.Tensor,
+    step: torch.Tensor,
+    peer_bases: torch.Tensor,
+    layer: int,
+    chain: int,
+    trace_buf,
+    stuck_rec,
+    check_parity: bool,
+    compile_only: bool,
+) -> None:
+    """The post-attention half of one decode step of a packed layer for the
+    rows of one or more requests of ``chain`` tokens each, as one launch.
+    The row count ``rows`` comes from ``z``; ``rows`` and ``chain`` select
+    the plan.
+
+    Args:
+        weights: From :func:`pack_layer`.
+        z: BF16 ``[rows, 1024]``, the rank's attention output (o_proj input).
+        h: FP32 ``[rows, 1024]``, the owned residual columns before the layer.
+        h_out: FP32 ``[rows, 1024]``, the owned residual columns after it. It
+            does not alias ``h``: other CTAs write it while the launch reads
+            ``h``.
+        a_out: BF16 ``[rows, 8192]``, the next layer's input: the residual
+            after the layer, normed with ``next_gain`` (whole rows).
+        next_gain: FP32 ``[1024]``, the owned columns of the next layer's
+            input-norm gain (the final norm's after the last layer).
+        scratch: int64 mailbox pairs on the Iris symmetric heap, at least
+            ``layer_plan(...).scratch_pairs``.
+        step: int32 ``[1]``, the step counter (it moves once a forward).
+        peer_bases: int64 ``[8]``, the heap bases of the group's ranks.
+        layer: The decoder layer index (the tag and the peer copy).
+        chain: Tokens a request: 1 for decode, ``k + 1`` for a verify.
+        trace_buf: None, or a trace buffer (``trace.py``).
+        stuck_rec: None, or a host-visible ``int64 [STUCK_ROWS,
+            mailbox.STUCK_WORDS]`` stuck-poll record buffer.
+        check_parity: Trap when this launch's parity (``layer & 1``) repeats
+            the last launch's on this rank (tests and benches).
+        compile_only: Only compile the launch for these operands. A rank's
+            launch polls its peers for about a minute before it traps, so the
+            ranks compile before any of them launches.
+    """
+    if h.data_ptr() == h_out.data_ptr():
+        raise ValueError("h and h_out: two buffers (the launch reads h)")
+    plan = layer_plan(rows=z.shape[0], chain=chain, check_parity=check_parity)
+    _launch(
+        weights,
+        plan,
+        _attn_ops(weights, z, h),
+        _ffn_ops(weights, h_out, a_out, next_gain),
+        # No hand-offs in one launch: placeholders.
+        (a_out, z, h, h),
+        scratch,
+        step,
+        peer_bases,
+        layer,
+        trace_buf,
+        stuck_rec,
+        check_parity,
+        compile_only,
+    )
+
+
+def launch_gluon_ergo_layer_front_gfx950(
+    weights: LayerWeights,
+    *,
+    z: torch.Tensor,
+    h: torch.Tensor,
+    x_out: torch.Tensor,
+    ids_out: torch.Tensor,
+    weights_out: torch.Tensor,
+    scratch: torch.Tensor,
+    step: torch.Tensor,
+    peer_bases: torch.Tensor,
+    layer: int,
+    chain: int,
+    trace_buf,
+    stuck_rec,
+    check_parity: bool,
+    compile_only: bool,
+) -> None:
+    """The split's front launch: the post-attention half up to the shared
+    expert, for the regular path's EP8 experts to run next on ``x_out``,
+    ``ids_out`` and ``weights_out``, then the back launch
+    (:func:`launch_gluon_ergo_layer_back_gfx950`) of the same ``layer`` and
+    ``step``. The two launches share the layer's peer copy.
+
+    Args:
+        x_out: BF16 ``[rows, 8192]``: the FFN input, whole rows.
+        ids_out: int32 ``[rows, 8]``: each row's top-8 expert ids.
+        weights_out: FP32 ``[rows, 8]``: their routing weights (BF16 values,
+            with the routed scaling).
+        The other arguments are :func:`launch_gluon_ergo_layer_gfx950`'s.
+    """
+    rows, hidden = z.shape[0], int(HIDDEN)
+    _check("x_out", x_out, torch.bfloat16, (rows, hidden))
+    _check("ids_out", ids_out, torch.int32, (rows, int(TOP_K)))
+    _check("weights_out", weights_out, torch.float32, (rows, int(TOP_K)))
+    plan = front_plan(rows=rows, chain=chain, check_parity=check_parity)
+    w = weights
+    _launch(
+        weights,
+        plan,
+        _attn_ops(weights, z, h),
+        # No FFN boundary in the front launch: placeholders.
+        (h, w.shared_gain, w.post_ffn_gain, w.ffn_branch, w.ffn_stream, h, x_out),
+        (x_out, ids_out, weights_out, weights_out),
+        scratch,
+        step,
+        peer_bases,
+        layer,
+        trace_buf,
+        stuck_rec,
+        check_parity,
+        compile_only,
+    )
+
+
+def launch_gluon_ergo_layer_back_gfx950(
+    weights: LayerWeights,
+    *,
+    routed: torch.Tensor,
+    h_out: torch.Tensor,
+    a_out: torch.Tensor,
+    next_gain: torch.Tensor,
+    scratch: torch.Tensor,
+    step: torch.Tensor,
+    peer_bases: torch.Tensor,
+    layer: int,
+    chain: int,
+    trace_buf,
+    stuck_rec,
+    check_parity: bool,
+    compile_only: bool,
+) -> None:
+    """The split's back launch: this rank's routed local sum ``routed`` (FP32
+    ``[rows, 8192]``, the regular path's ``expert_norm_combine`` of the front
+    launch's routes) put to its owners, then the FFN boundary. Same
+    ``layer`` and ``step`` as the front launch, whose ``red2`` kind 0 and
+    ``hp`` it reads.
+
+    Args:
+        routed: FP32 ``[rows, 8192]``: this rank's routed local sum.
+        check_parity: As the front launch's: it lays the scratch out alike.
+            The back launch shares the front launch's peer copy and checks no
+            parity itself.
+        The other arguments are :func:`launch_gluon_ergo_layer_gfx950`'s.
+    """
+    rows = routed.shape[0]
+    _check("routed", routed, torch.float32, (rows, int(HIDDEN)))
+    plan = back_plan(rows=rows, chain=chain, check_parity=check_parity)
+    w = weights
+    _launch(
+        weights,
+        plan,
+        # No attention boundary in the back launch: placeholders.
+        (
+            w.oproj,
+            a_out,
+            h_out,
+            w.post_attn_gain,
+            w.attn_branch,
+            w.attn_stream,
+            w.ffn_gain,
+        ),
+        _ffn_ops(weights, h_out, a_out, next_gain),
+        (a_out, a_out, routed, routed),
+        scratch,
+        step,
+        peer_bases,
+        layer,
+        trace_buf,
+        stuck_rec,
+        False,
+        compile_only,
+    )
+
+
 __all__ = [
     "BASES",
     "GRID",
@@ -550,7 +807,11 @@ __all__ = [
     "MAX_ROWS",
     "STUCK_ROWS",
     "WAVES",
+    "back_plan",
+    "front_plan",
     "gluon_ergo_layer_gfx950",
+    "launch_gluon_ergo_layer_back_gfx950",
+    "launch_gluon_ergo_layer_front_gfx950",
     "launch_gluon_ergo_layer_gfx950",
     "layer_plan",
     "pack_layer",

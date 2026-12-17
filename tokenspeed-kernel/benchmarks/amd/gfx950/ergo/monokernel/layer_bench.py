@@ -101,6 +101,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import layer  # noqa: E402
 WORLD, HIDDEN, OWNED, ATTN, EPS = 8, 8192, 1024, 1024, 1e-12
 SCALING = 2 * 2**0.5
 LAYERS = 8  # an even count: the peer copy alternates across steps too
+SAMPLES = 4  # disjoint samples of a recorded routing (--sample)
 REPLAYS = 50
 
 
@@ -140,21 +141,25 @@ def _routed(w: Weights, ids: torch.Tensor, rank: int) -> Weights:
     return f
 
 
-def _recorded(path: str, rows: int) -> list[torch.Tensor]:
+def _recorded(path: str, rows: int, sample: int) -> list[torch.Tensor]:
     """``LAYERS`` recorded top-8s of ``rows`` rows: steps of that many rows,
-    each at another MoE layer."""
+    each at another MoE layer. Samples ``0 .. SAMPLES - 1`` take disjoint
+    steps."""
     steps = [s for s in torch.load(path, map_location="cpu")["steps"]]
     steps = [s for s in steps if s["rows"] == rows]
-    if len(steps) < LAYERS:
+    stride = len(steps) // (LAYERS * SAMPLES)
+    if stride < 1:
         raise ValueError(f"{path}: {len(steps)} steps of {rows} rows")
     layers = steps[0]["ids"].shape[0]
     return [
-        steps[i * (len(steps) // LAYERS)]["ids"][(5 + 7 * i) % layers].long()
+        steps[(i * SAMPLES + sample) * stride]["ids"][
+            (5 + 7 * i + 13 * sample) % layers
+        ].long()
         for i in range(LAYERS)
     ]
 
 
-def _worker(me: int, port: int, rows_list, routing, results) -> None:
+def _worker(me: int, port: int, rows_list, routing, sample, results) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -210,7 +215,7 @@ def _worker(me: int, port: int, rows_list, routing, results) -> None:
             else:
                 sets = [
                     _routed(w, ids, me)
-                    for w, ids in zip(weights, _recorded(routing, rows))
+                    for w, ids in zip(weights, _recorded(routing, rows, sample))
                 ]
                 stream = torch.zeros(rows, HIDDEN, device=device)
                 stream[torch.arange(rows), torch.arange(rows)] = 4.0
@@ -254,6 +259,77 @@ def _worker(me: int, port: int, rows_list, routing, results) -> None:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 forward(False)
+            times.append(_median_us(graph))
+
+            # The split: front launch, the regular EP8 experts, back launch.
+            x_buf = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=device)
+            id_buf = torch.empty(rows, 8, dtype=torch.int32, device=device)
+            weight_buf = torch.empty(rows, 8, device=device)
+            routed_buf = torch.empty(rows, HIDDEN, device=device)
+
+            def split(compile_only: bool) -> None:
+                for i in range(LAYERS):
+                    w = sets[i]
+                    shared_args = dict(
+                        scratch=scratch,
+                        step=step,
+                        peer_bases=group.bases,
+                        layer=i,
+                        chain=1,
+                        trace_buf=None,
+                        stuck_rec=None,
+                        check_parity=False,
+                        compile_only=compile_only,
+                    )
+                    layer.launch_gluon_ergo_layer_front_gfx950(
+                        w.packed,
+                        z=z[i],
+                        h=hs[i],
+                        x_out=x_buf,
+                        ids_out=id_buf,
+                        weights_out=weight_buf,
+                        **shared_args,
+                    )
+                    if not compile_only:
+                        ids = id_buf.long()
+                        expert_norm_combine(
+                            relu2_moe_routes(
+                                x_buf,
+                                ids,
+                                w.expert_start,
+                                w.up,
+                                w.down,
+                                w.up_scale,
+                                w.down_scale,
+                                output_dtype=torch.bfloat16,
+                            ),
+                            ids,
+                            weight_buf,
+                            w.expert_gain,
+                            w.expert_start,
+                            EPS,
+                            out=routed_buf,
+                        )
+                    layer.launch_gluon_ergo_layer_back_gfx950(
+                        w.packed,
+                        routed=routed_buf,
+                        h_out=h_outs[i],
+                        a_out=a_out[i],
+                        next_gain=sets[(i + 1) % LAYERS].input_gain[own].contiguous(),
+                        **shared_args,
+                    )
+                    if compile_only:
+                        return
+                step.add_(1)
+
+            split(True)
+            dist.barrier()
+            split(False)
+            torch.cuda.synchronize()
+            dist.barrier()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                split(False)
             times.append(_median_us(graph))
 
             def regular() -> None:
@@ -325,8 +401,9 @@ def _worker(me: int, port: int, rows_list, routing, results) -> None:
         dist.all_gather(gathered, torch.tensor(times, dtype=torch.float64))
         if me == 0:
             per_case = torch.stack(gathered).T.tolist()
-            results["layer"] = per_case[0::2]
-            results["regular"] = per_case[1::2]
+            results["layer"] = per_case[0::3]
+            results["split"] = per_case[1::3]
+            results["regular"] = per_case[2::3]
     finally:
         dist.destroy_process_group()
 
@@ -341,23 +418,35 @@ def main() -> None:
     assert torch.cuda.device_count() >= WORLD, f"requires {WORLD} GPUs"
     parser = argparse.ArgumentParser()
     parser.add_argument("--routing", default=None, help="a recorded routing .pt")
+    parser.add_argument(
+        "--sample",
+        type=int,
+        default=0,
+        help=f"which of {SAMPLES} disjoint samples of the recorded steps",
+    )
     parser.add_argument("rows", type=int, nargs="*", default=[1, 7, 14, 16])
     args = parser.parse_args()
-    routing = "random" if args.routing is None else os.path.basename(args.routing)
+    routing = (
+        "random"
+        if args.routing is None
+        else f"{os.path.basename(args.routing)} sample {args.sample}"
+    )
     with mp.Manager() as manager:
         results = manager.dict()
         mp.spawn(
             _worker,
-            args=(_port(), args.rows, args.routing, results),
+            args=(_port(), args.rows, args.routing, args.sample, results),
             nprocs=WORLD,
             join=True,
         )
-        for rows, launch, chain in zip(args.rows, results["layer"], results["regular"]):
+        for rows, launch, split, chain in zip(
+            args.rows, results["layer"], results["split"], results["regular"]
+        ):
             print(
                 f"BENCH8 rows={rows} ({routing} routing): layer launch "
-                f"{max(launch):.2f} us, regular chain {max(chain):.2f} us per layer "
-                f"(cold weights, 8 ranks, max over ranks); per rank "
-                f"{[round(t, 2) for t in launch]} | {[round(t, 2) for t in chain]}",
+                f"{max(launch):.2f} us, split {max(split):.2f} us, regular chain "
+                f"{max(chain):.2f} us per layer (cold weights, 8 ranks, max over "
+                f"ranks)",
                 flush=True,
             )
 

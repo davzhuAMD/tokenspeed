@@ -56,6 +56,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import handoff
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.dims import (
     HIDDEN,
     OWNED,
@@ -260,17 +261,5 @@ def xout_stage(mb, task, a_out, STAGE: gl.constexpr):
         STAGE: The stage name in the plan.
     """
     mb.stamp(STAGE, trace.START)
-    row, owner, _ = schedule.row_task(mb.plan, task, WORLD)
-    mb = mb.row(row)
-    nw: gl.constexpr = gl.num_warps()
-    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
-    mb.poll_flags("nflag", owner * TASKS + gl.arange(0, TASKS, lanes))
-    # No word load may issue before every wave's poll returned.
-    gl.barrier()
-    mb.stamp(STAGE, trace.READY)
-    wl: gl.constexpr = gl.BlockedLayout([OWNED // 2 // (64 * nw)], [64], [nw], [0])
-    j = gl.arange(0, OWNED // 2, wl)
-    words = mb.load_words("xnext", owner * (OWNED // 2) + j)
-    out = a_out.to(gl.pointer_type(gl.int32), bitcast=True)
-    gl.store(out + row * (HIDDEN // 2) + owner * (OWNED // 2) + j, words)
+    handoff.copy_published(mb, task, a_out, "xnext", "nflag")
     mb.stamp(STAGE, trace.END)

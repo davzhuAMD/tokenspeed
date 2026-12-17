@@ -19,7 +19,7 @@ EP8), and the ranks exchange values through the Iris symmetric heap
 |---|---|
 | `prepare_ergo_layer(max_rows, tensors, world, rank)` | Packs one layer of one rank from the regular modules' tensors (by role; the experts in checkpoint layout, read in place). Returns `None` when no kernel serves `max_rows` and `world` on this platform. |
 | `ergo_layer_compile(layer, *, ...)` | Compiles a launch for its operands without running it. A launch polls its peers for about a minute before it traps, so every rank compiles each launch shape before any rank launches it. |
-| `ergo_layer_decode(layer, *, z, h, h_out, a_out, next_gain, scratch, step, bases, layer_index, chain)` | One step for the rows of one or two requests (a decode row each, or a DSpark verify's `chain` tokens). `z` is the rank's attention output, `h` / `h_out` its owned FP32 residual columns, `a_out` the next layer's whole BF16 input, normed with `next_gain`. |
+| `ergo_layer_decode(layer, *, z, h, h_out, a_out, next_gain, scratch, step, bases, layer_index, chain)` | One step for the rows of one or two requests (a decode row each, or a DSpark verify's `chain` tokens). `z` is the rank's attention output, `h` / `h_out` its owned FP32 residual columns, `a_out` the next layer's whole BF16 input, normed with `next_gain`. It runs two launches around the regular path's EP8 experts kernels (the split), which outpace the in-launch expert stages. |
 
 The caller owns the values that every launch of a step shares:
 
