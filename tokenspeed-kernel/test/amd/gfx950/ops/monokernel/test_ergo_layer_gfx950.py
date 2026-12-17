@@ -47,9 +47,9 @@ The served variant runs through the kernel-boundary ops, as serving calls them
 (``prepare_ergo_layer`` from the regular modules' tensors, then
 ``ergo_layer_compile`` and ``ergo_layer_decode``): the binary without the
 parity check and the stuck-poll records, checked the same way. The split
-runs the half as two launches around the regular path's EP8 experts
-(``relu2_moe_routes``, ``expert_norm_combine``), checked the same way: its
-routed partials are those ops' output.
+runs the half as two launches around the regular path's EP8 expert
+projections (``relu2_moe_routes``), checked the same way; its routed
+partials must equal ``expert_norm_combine`` of those routes bit for bit.
 """
 
 from __future__ import annotations
@@ -227,11 +227,14 @@ def _rank_order_sum(parts: torch.Tensor) -> torch.Tensor:
     return total
 
 
-def _check_launch(me, plan, scratch, w, z, h, h_out, a_out, next_gain, step, lay):
+def _check_launch(
+    me, plan, scratch, w, z, h, h_out, a_out, next_gain, step, lay, routed_exact
+):
     """Check one launch stage by stage (see the module docstring). ``h`` is
     the whole FP32 stream before the layer, on the CPU; ``next_gain`` the
-    whole next input gain, on the device. Returns the whole stream after the
-    layer."""
+    whole next input gain, on the device. ``routed_exact``: the routed
+    partials are the regular ops' bit for bit (the split), not the in-launch
+    experts' (within rounding). Returns the whole stream after the layer."""
     device = z.device
     rows = z.shape[0]
     tag, copy = launch_tag(step, lay), lay & 1
@@ -362,10 +365,17 @@ def _check_launch(me, plan, scratch, w, z, h, h_out, a_out, next_gain, step, lay
         w.expert_start,
         EPS,
     ).cpu()
-    scale = max(want_routed.abs().max().item(), 1.0)
-    torch.testing.assert_close(
-        ffn_parts[me, 1], want_routed, atol=5e-3 * scale, rtol=8e-3
-    )
+    if routed_exact:
+        diff = ffn_parts[me, 1] != want_routed
+        assert not diff.any(), (
+            f"routed partial: {int(diff.sum())} values differ, by up to "
+            f"{(ffn_parts[me, 1] - want_routed).abs().max().item():.3g}"
+        )
+    else:
+        scale = max(want_routed.abs().max().item(), 1.0)
+        torch.testing.assert_close(
+            ffn_parts[me, 1], want_routed, atol=5e-3 * scale, rtol=8e-3
+        )
     local = (ids >= w.expert_start) & (ids < w.expert_start + LOCAL)
     assert torch.all(ffn_parts[me, 1][~local.any(1)] == 0), "rows with no local route"
     # 5. The FFN boundary on the partials every owner received.
@@ -465,10 +475,9 @@ def _worker(
             for _ in LAUNCHES
         ]
         id_bufs = [
-            torch.empty(rows, TOP_K, dtype=torch.int32, device=device) for _ in LAUNCHES
+            torch.empty(rows, TOP_K, dtype=torch.int64, device=device) for _ in LAUNCHES
         ]
         weight_bufs = [torch.empty(rows, TOP_K, device=device) for _ in LAUNCHES]
-        routed_bufs = [torch.empty(rows, HIDDEN, device=device) for _ in LAUNCHES]
 
         def split(i, h_in, h_out, a_out, compile_only):
             step, lay = LAUNCHES[i]
@@ -489,33 +498,30 @@ def _worker(
                 z=z[i],
                 h=h_in,
                 x_out=x_bufs[i],
-                ids_out=id_bufs[i],
-                weights_out=weight_bufs[i],
+                topk_ids=id_bufs[i],
+                topk_weights=weight_bufs[i],
                 **shared,
             )
-            if not compile_only:
-                ids = id_bufs[i].long()
-                expert_norm_combine(
-                    relu2_moe_routes(
-                        x_bufs[i],
-                        ids,
-                        w.expert_start,
-                        w.up,
-                        w.down,
-                        w.up_scale,
-                        w.down_scale,
-                        output_dtype=torch.bfloat16,
-                    ),
-                    ids,
-                    weight_bufs[i],
-                    w.expert_gain,
+            if compile_only:
+                routes = torch.empty(
+                    rows * TOP_K, HIDDEN, dtype=torch.bfloat16, device=device
+                )
+            else:
+                routes = relu2_moe_routes(
+                    x_bufs[i],
+                    id_bufs[i],
                     w.expert_start,
-                    EPS,
-                    out=routed_bufs[i],
+                    w.up,
+                    w.down,
+                    w.up_scale,
+                    w.down_scale,
+                    output_dtype=torch.bfloat16,
                 )
             layer.launch_gluon_ergo_layer_back_gfx950(
                 w.packed,
-                routed=routed_bufs[i],
+                routes=routes,
+                topk_ids=id_bufs[i],
+                topk_weights=weight_bufs[i],
                 h_out=h_out,
                 a_out=a_out,
                 next_gain=weights[1 - lay].input_gain[own].contiguous(),
@@ -586,6 +592,7 @@ def _worker(
                 weights[1 - lay].input_gain,
                 step,
                 lay,
+                routed_exact=mode != "test",
             )
             dist.barrier()
             h_in = hs[i]

@@ -22,13 +22,15 @@ rules for writing a stage.
 |---|---|---|
 | `layer_plan` | `launch_gluon_ergo_layer_gfx950` | The whole half in one launch, the experts included. |
 | `front_plan` | `launch_gluon_ergo_layer_front_gfx950` | The split's front: o_proj through the shared expert's up projection, then the FFN input and the top-8 copied out (`handoff.py`). |
-| `back_plan` | `launch_gluon_ergo_layer_back_gfx950` | The split's back: the shared down projection, this rank's routed local sum put to its owners, the FFN boundary. |
+| `back_plan` | `launch_gluon_ergo_layer_back_gfx950` | The split's back: the shared down projection, this rank's routed local sum of the regular experts' routes put to its owners, the FFN boundary. |
 
 Serving runs the split: `tokenspeed_kernel/ops/model/ergo/monokernel/`
 registers `prepare_ergo_layer`, `ergo_layer_compile` and `ergo_layer_decode`.
-The decode op runs the front launch, the regular path's EP8 experts kernels
-(`relu2_moe_routes`, `expert_norm_combine`), then the back launch. Those
-kernels outpace the in-launch expert stages. The two launches share the
+The decode op runs the front launch, the regular path's EP8 expert
+projections (`relu2_moe_routes`), then the back launch. Those projections
+outpace the in-launch expert stages. The back launch's `rsum` normalizes and
+sums the routes as `expert_norm_combine` does, bit for bit, on 8 tasks a row
+rather than that kernel's one program a row. The two launches share the
 layer's tag and peer copy. Every plan lays the scratch out alike, so the back
 launch reads what the front launch wrote.
 
@@ -46,7 +48,7 @@ In plan order; each module's docstring gives the details.
 | eup, edown, ecomb | `experts` | The rank's 32 EP8 experts: up GEMV + ReLU², down GEMV, per-expert norm, weighted FP32 sum to each owner's `red2` (kind 1). A rank with no local route puts zeros. |
 | fb1, fb2, fb3 | `ffn_boundary` | AR2/AR3 in rank order, the shared norm, the post-FFN norm, the gated residual (`h_out`) and the next layer's input norm (two exchanges of partial sums); the next input as words + flags in every rank's `xnext` / `nflag`. |
 | xout | `ffn_boundary` | Copy every owner's part of the next input into `a_out` once its flags are up. |
-| xcopy, rcopy, rsum | `handoff` | The split's hand-offs: the FFN input and the top-8 out to tensors (front), the regular experts' FP32 local sum into the owners' `red2` kind 1 (back). |
+| xcopy, rcopy, rsum | `handoff` | The split's hand-offs: the FFN input and the top-8 out to tensors (front); the routed local sum of the regular experts' routes (`expert_norm_combine`'s, bit for bit) into the owners' `red2` kind 1 (back). |
 
 `red` and `red2` are declared once in the plan. Every value passes from stage
 to stage through mailbox puts and polls.

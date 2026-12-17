@@ -261,11 +261,11 @@ def _worker(me: int, port: int, rows_list, routing, sample, results) -> None:
                 forward(False)
             times.append(_median_us(graph))
 
-            # The split: front launch, the regular EP8 experts, back launch.
+            # The split: front launch, the regular EP8 expert projections,
+            # back launch (their norm and sum included).
             x_buf = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=device)
-            id_buf = torch.empty(rows, 8, dtype=torch.int32, device=device)
+            id_buf = torch.empty(rows, 8, dtype=torch.int64, device=device)
             weight_buf = torch.empty(rows, 8, device=device)
-            routed_buf = torch.empty(rows, HIDDEN, device=device)
 
             def split(compile_only: bool) -> None:
                 for i in range(LAYERS):
@@ -286,33 +286,30 @@ def _worker(me: int, port: int, rows_list, routing, sample, results) -> None:
                         z=z[i],
                         h=hs[i],
                         x_out=x_buf,
-                        ids_out=id_buf,
-                        weights_out=weight_buf,
+                        topk_ids=id_buf,
+                        topk_weights=weight_buf,
                         **shared_args,
                     )
-                    if not compile_only:
-                        ids = id_buf.long()
-                        expert_norm_combine(
-                            relu2_moe_routes(
-                                x_buf,
-                                ids,
-                                w.expert_start,
-                                w.up,
-                                w.down,
-                                w.up_scale,
-                                w.down_scale,
-                                output_dtype=torch.bfloat16,
-                            ),
-                            ids,
-                            weight_buf,
-                            w.expert_gain,
+                    if compile_only:
+                        routes = torch.empty(
+                            rows * 8, HIDDEN, dtype=torch.bfloat16, device=device
+                        )
+                    else:
+                        routes = relu2_moe_routes(
+                            x_buf,
+                            id_buf,
                             w.expert_start,
-                            EPS,
-                            out=routed_buf,
+                            w.up,
+                            w.down,
+                            w.up_scale,
+                            w.down_scale,
+                            output_dtype=torch.bfloat16,
                         )
                     layer.launch_gluon_ergo_layer_back_gfx950(
                         w.packed,
-                        routed=routed_buf,
+                        routes=routes,
+                        topk_ids=id_buf,
+                        topk_weights=weight_buf,
                         h_out=h_outs[i],
                         a_out=a_out[i],
                         next_gain=sets[(i + 1) % LAYERS].input_gain[own].contiguous(),

@@ -31,9 +31,6 @@ from tokenspeed_kernel.signature import format_signatures
 
 try:
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import layer as _ergo_layer
-    from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.dims import (
-        RMS_EPS as _ERGO_RMS_EPS,
-    )
 except ImportError:
     _ergo_layer = None
 
@@ -101,32 +98,23 @@ if _ergo_layer is not None:
         )
         return weights, scratch_pairs
 
-    def _routed_local_sum(weights, x, ids, route_weights, out) -> None:
-        """The regular path's EP8 experts on the front launch's FFN input and
-        top-8: this rank's FP32 routed local sum into ``out``."""
+    def _routes(weights, x: torch.Tensor, topk_ids: torch.Tensor) -> torch.Tensor:
+        """The regular path's EP8 expert projections on the front launch's FFN
+        input and top-8: BF16 ``[rows * 8, 8192]``, zero for the routes of
+        other ranks' experts."""
         # Imported here: the regular MoE ops come from the kernel package.
-        from tokenspeed_kernel.ops.moe import expert_norm_combine, relu2_moe_routes
+        from tokenspeed_kernel.ops.moe import relu2_moe_routes
 
-        up, up_scale, down, down_scale, gain = weights.experts
-        start = weights.rank * int(_ergo_layer.LOCAL_EXPERTS)
-        ids = ids.long()
-        expert_norm_combine(
-            relu2_moe_routes(
-                x,
-                ids,
-                start,
-                up,
-                down,
-                up_scale,
-                down_scale,
-                output_dtype=torch.bfloat16,
-            ),
-            ids,
-            route_weights,
-            gain,
-            start,
-            float(_ERGO_RMS_EPS.value),
-            out=out,
+        up, up_scale, down, down_scale, _ = weights.experts
+        return relu2_moe_routes(
+            x,
+            topk_ids,
+            weights.rank * int(_ergo_layer.LOCAL_EXPERTS),
+            up,
+            down,
+            up_scale,
+            down_scale,
+            output_dtype=torch.bfloat16,
         )
 
     @register_kernel(
@@ -155,14 +143,13 @@ if _ergo_layer is not None:
         compile_only: bool,
     ) -> None:
         # Serving runs the half as two launches around the regular path's
-        # experts (layer.py: the split), which outpace the in-launch expert
-        # stages at every measured row count but one row.
+        # expert projections (layer.py: the split), which outpace the
+        # in-launch expert stages at every measured row count but one row.
         rows, hidden, top_k = z.shape[0], int(_ergo_layer.HIDDEN), 8
         device = z.device
         x = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
-        ids = torch.empty(rows, top_k, dtype=torch.int32, device=device)
-        route_weights = torch.empty(rows, top_k, dtype=torch.float32, device=device)
-        routed = torch.empty(rows, hidden, dtype=torch.float32, device=device)
+        topk_ids = torch.empty(rows, top_k, dtype=torch.int64, device=device)
+        topk_weights = torch.empty(rows, top_k, dtype=torch.float32, device=device)
         common = dict(
             scratch=scratch,
             step=step,
@@ -182,8 +169,8 @@ if _ergo_layer is not None:
             z=z,
             h=h,
             x_out=x,
-            ids_out=ids,
-            weights_out=route_weights,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
             **common,
         )
         if compile_only:
@@ -191,12 +178,13 @@ if _ergo_layer is not None:
             # shapes, so no rank compiles them between its two launches
             # while its peers poll.
             x.zero_()
-            ids.zero_()
-            route_weights.zero_()
-        _routed_local_sum(weights, x, ids, route_weights, routed)
+            topk_ids.zero_()
+            topk_weights.zero_()
         _ergo_layer.launch_gluon_ergo_layer_back_gfx950(
             weights,
-            routed=routed,
+            routes=_routes(weights, x, topk_ids),
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
             h_out=h_out,
             a_out=a_out,
             next_gain=next_gain,
