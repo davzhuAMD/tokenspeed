@@ -560,9 +560,10 @@ def test_decode_gemm_supports_only_measured_buckets() -> None:
     assert not supports_gluon_mm_a16w16_decode_gfx950(8, 8448, 7168)
     assert supports_gluon_mm_a16w16_decode_gfx950(9, 8448, 7168)
     # Past 64 rows only the listed buckets serve: the Muse TP8 pre-expert
-    # projection and the K3.1 TP8 verify shapes.
+    # projection, the K3.1 TP8 verify shapes, and Ergo's TP8 verify shapes
+    # (its attention output through 512 rows).
     assert supports_gluon_mm_a16w16_decode_gfx950(256, 512, 8192)
-    assert not supports_gluon_mm_a16w16_decode_gfx950(65, 8192, 1024)
+    assert supports_gluon_mm_a16w16_decode_gfx950(65, 8192, 1024)
     assert not supports_gluon_mm_a16w16_decode_gfx950(257, 512, 8192)
     # The Muse TP4 pre-expert projection (9-32 rows) shares its weight shape
     # with Ergo's TP8 shared-expert up projection (the 8-row bucket, 5-8 rows).
@@ -572,10 +573,10 @@ def test_decode_gemm_supports_only_measured_buckets() -> None:
     assert supports_gluon_mm_a16w16_decode_gfx950(9, 1024, 8192)
     assert supports_gluon_mm_a16w16_decode_gfx950(32, 1024, 8192)
     assert not supports_gluon_mm_a16w16_decode_gfx950(33, 1024, 8192)
-    # Ergo's TP8 QKV projection through 64 verify rows, and its router at 2-16
-    # and 33-64 rows (no 32-row bucket).
+    # Ergo's TP8 QKV projection through 512 verify rows, and its router at
+    # 2-16 and 33-512 rows (no 32-row bucket).
     assert supports_gluon_mm_a16w16_decode_gfx950(64, 1280, 8192)
-    assert not supports_gluon_mm_a16w16_decode_gfx950(65, 1280, 8192)
+    assert supports_gluon_mm_a16w16_decode_gfx950(65, 1280, 8192)
     assert supports_gluon_mm_a16w16_decode_gfx950(16, 256, 8192)
     assert not supports_gluon_mm_a16w16_decode_gfx950(17, 256, 8192)
     assert supports_gluon_mm_a16w16_decode_gfx950(33, 256, 8192)
