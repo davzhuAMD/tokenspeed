@@ -17,7 +17,11 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Screening microbench: the Ergo shared-expert down stage (shd) against the regular path.
+"""Screening microbench: the Ergo shared-expert stages against the regular path.
+
+Two screens. The first is shd alone (the down projection). The second is
+the whole shared expert (shu, sha and shd in one launch) against the
+regular ``mm`` (up, BF16) + ``relu2`` + ``mm`` (down, FP32) chain.
 
 One rank's program, launched alone with the ReLU^2 activations already in
 its mailbox; eight mailbox buffers on one GPU stand in for the ranks' heaps
@@ -37,6 +41,7 @@ import statistics
 import sys
 
 import torch
+from tokenspeed_kernel.ops.activation import relu2
 from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gl, gluon
@@ -59,6 +64,23 @@ def shd_kernel(scratch, step, bases, w, PLAN: gl.constexpr, RANK: gl.constexpr):
 
 
 COPIES = 24
+
+
+@gluon.jit
+def shared_kernel(
+    scratch, step, bases, w_up, w_down, PLAN: gl.constexpr, RANK: gl.constexpr
+):
+    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 8)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
+    task, active = schedule.stage_task(PLAN, "shu")
+    if active:
+        shared.shu_stage(mb, task, w_up, "shu")
+    task, active = schedule.stage_task(PLAN, "sha")
+    if active:
+        shared.sha_stage(mb, task, "sha")
+    task, active = schedule.stage_task(PLAN, "shd")
+    if active:
+        shared.shd_stage(mb, task, w_down, RANK, "shd")
 
 
 def graph_us(fn) -> float:
@@ -88,8 +110,8 @@ def main(rows_list: list[int]) -> None:
     for rows in rows_list:
         plan = Plan(
             grid=int(shared.DOWN_TASKS),
-            stages=shared.stages(0),
-            regions=(("sh", ATTN // 2),) + shared.regions(),
+            stages=shared.down_stages(0),
+            regions=shared.regions(),
             rows=rows,
             chain=7 if rows % 7 == 0 else 1,
             external=("sh",),
@@ -151,5 +173,79 @@ def main(rows_list: list[int]) -> None:
             )
 
 
+def main_full(rows_list: list[int]) -> None:
+    """The whole shared expert against the regular three-launch chain."""
+    torch.manual_seed(1)
+    rank, step = 3, 9
+    ups = [
+        (torch.randn(ATTN, HIDDEN, device="cuda") / HIDDEN**0.5).to(torch.bfloat16)
+        for _ in range(COPIES // 2)
+    ]
+    downs = [
+        (torch.randn(HIDDEN, ATTN, device="cuda") / ATTN**0.5).to(torch.bfloat16)
+        for _ in range(COPIES // 2)
+    ]
+    up_tiles = [bf16_tiles(w) for w in ups]
+    down_tiles = [bf16_tiles(w) for w in downs]
+    for rows in rows_list:
+        plan = Plan(
+            grid=int(shared.UP_TASKS),
+            stages=shared.stages(0, rows),
+            regions=(("x", HIDDEN // 2),) + shared.regions(),
+            rows=rows,
+            chain=7 if rows % 7 == 0 else 1,
+            external=("x",),
+            world=WORLD,
+            peers=shared.PEERS,
+        )
+        scratch = torch.zeros(
+            (WORLD, plan.scratch_pairs), dtype=torch.int64, device="cuda"
+        )
+        bases = torch.tensor(
+            [scratch[r].data_ptr() for r in range(WORLD)],
+            dtype=torch.int64,
+            device="cuda",
+        )
+        x = torch.randn(rows, HIDDEN, device="cuda").to(torch.bfloat16)
+        tag = launch_tag(step, 0)
+        for row in range(rows):
+            words = x[row].view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+            at = plan.offset("x") + row * plan.row_pairs
+            scratch[rank, at : at + HIDDEN // 2] = (tag << 32) | words
+        step_t = torch.full((1,), step, dtype=torch.int32, device="cuda")
+        up_out = torch.empty(rows, ATTN, dtype=torch.bfloat16, device="cuda")
+        down_out = torch.empty(rows, HIDDEN, dtype=torch.float32, device="cuda")
+
+        def stages(i):
+            j = i % (COPIES // 2)
+            shared_kernel[(plan.grid,)](
+                scratch[rank],
+                step_t,
+                bases,
+                up_tiles[j],
+                down_tiles[j],
+                plan.key,
+                rank,
+                num_warps=8,
+                **extern_compile_options(),
+            )
+
+        def regular(i):
+            j = i % (COPIES // 2)
+            mm(x, ups[j], out=up_out)
+            relu2(up_out, up_out, fp8_scale=None)
+            mm(up_out, downs[j], out_dtype=torch.float32, out=down_out)
+
+        print(
+            f"rows {rows:2d}  shared expert speed of light {2 * HIDDEN * ATTN * 2 / 5.28e6:5.2f} us (32 MiB at 5.28 TB/s)"
+        )
+        for name, fn in (
+            ("regular up+relu2+down", regular),
+            ("shu+sha+shd stages", stages),
+        ):
+            print(f"rows {rows:2d}  {name:22s} {graph_us(fn):7.2f} us")
+
+
 if __name__ == "__main__":
     main([int(a) for a in sys.argv[1:]] or [7, 14])
+    main_full([int(a) for a in sys.argv[1:]] or [7, 14])
