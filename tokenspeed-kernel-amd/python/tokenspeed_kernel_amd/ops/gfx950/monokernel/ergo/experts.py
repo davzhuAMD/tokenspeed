@@ -89,8 +89,9 @@ def _gemv_layouts(block_n, block_kb, num_warps):
 
 
 @gluon.jit
-def _selected_expert(ids_ptr, routes, expert_start, slot):
-    """Return the ``slot``-th selected local expert (by ID), or -1."""
+def ergo_experts_slots_gfx950(ids_ptr, slots_ptr, routes, expert_start):
+    """Write the union of selected local experts: ``slots[0]`` is its size and
+    ``slots[1 + i]`` its ``i``-th expert by ID."""
     layout: gl.constexpr = gl.BlockedLayout([1, 1], [2, 32], [4, 1], [1, 0])
     route = gl.arange(0, MAX_ROUTES, layout=gl.SliceLayout(1, layout))
     expert = gl.arange(0, LOCAL_EXPERTS, layout=gl.SliceLayout(0, layout))
@@ -99,13 +100,12 @@ def _selected_expert(ids_ptr, routes, expert_start, slot):
     # The selected experts as a bit mask (distinct bits, so the sum is an OR).
     bit = gl.full([LOCAL_EXPERTS], 1, gl.int64, gl.SliceLayout(0, layout))
     mask = gl.sum(gl.where(chosen, bit << expert.to(gl.int64), 0), 0)
-    found = -1
     seen = 0
     for e in gl.static_range(LOCAL_EXPERTS):
         hit = ((mask >> e) & 1) == 1
-        found = gl.where(hit & (seen == slot), e, found)
+        gl.store(slots_ptr + 1 + seen, e, mask=hit)
         seen = seen + hit.to(gl.int32)
-    return found
+    gl.store(slots_ptr, seen)
 
 
 @gluon.jit
@@ -156,6 +156,7 @@ def _route_gemv(
 def ergo_experts_up_gfx950(
     x_ptr,
     ids_ptr,
+    slots_ptr,
     w_ptr,
     s_ptr,
     act_ptr,
@@ -166,8 +167,8 @@ def ergo_experts_up_gfx950(
     N_BLOCKS: gl.constexpr = EXPERT_INTER // BLOCK_N
     slot = gl.program_id(0) // N_BLOCKS
     col0 = (gl.program_id(0) % N_BLOCKS) * BLOCK_N
-    expert = _selected_expert(ids_ptr, routes, expert_start, slot)
-    if expert >= 0:
+    if slot < gl.load(slots_ptr):
+        expert = gl.load(slots_ptr + 1 + slot)
         # The expert-major weight bank exceeds int32 offsets only past one expert.
         w = w_ptr + expert.to(gl.int64) * (EXPERT_INTER * (HIDDEN // 2))
         s = s_ptr + expert.to(gl.int64) * (EXPERT_INTER * (HIDDEN // MX_BLOCK))
@@ -198,6 +199,7 @@ def ergo_experts_up_gfx950(
 def ergo_experts_down_gfx950(
     act_ptr,
     ids_ptr,
+    slots_ptr,
     w_ptr,
     s_ptr,
     y_ptr,
@@ -208,8 +210,8 @@ def ergo_experts_down_gfx950(
     N_BLOCKS: gl.constexpr = HIDDEN // BLOCK_N
     slot = gl.program_id(0) // N_BLOCKS
     col0 = (gl.program_id(0) % N_BLOCKS) * BLOCK_N
-    expert = _selected_expert(ids_ptr, routes, expert_start, slot)
-    if expert >= 0:
+    if slot < gl.load(slots_ptr):
+        expert = gl.load(slots_ptr + 1 + slot)
         w = w_ptr + expert.to(gl.int64) * (HIDDEN * (EXPERT_INTER // 2))
         s = s_ptr + expert.to(gl.int64) * (HIDDEN * (EXPERT_INTER // MX_BLOCK))
         layouts: gl.constexpr = _gemv_layouts(BLOCK_N, BLOCK_KB, GEMV_WARPS)
@@ -318,13 +320,31 @@ def ergo_experts_stage(
     act = torch.empty((routes, inter), dtype=torch.bfloat16, device=x.device)
     y = torch.empty((routes, hidden), dtype=torch.bfloat16, device=x.device)
     partial = torch.empty((rows, hidden), dtype=torch.float32, device=x.device)
+    table = torch.empty(local + 1, dtype=torch.int32, device=x.device)
+    ergo_experts_slots_gfx950[(1,)](ids, table, routes, expert_start, num_warps=4)
     # One slot per selected local expert at most: min(LOCAL_EXPERTS, routes).
     slots = min(local, routes)
     ergo_experts_up_gfx950[(slots * (inter // block_n),)](
-        x, ids, up, up_scale, act, routes, expert_start, num_warps=GEMV_WARPS.value
+        x,
+        ids,
+        table,
+        up,
+        up_scale,
+        act,
+        routes,
+        expert_start,
+        num_warps=GEMV_WARPS.value,
     )
     ergo_experts_down_gfx950[(slots * (hidden // block_n),)](
-        act, ids, down, down_scale, y, routes, expert_start, num_warps=GEMV_WARPS.value
+        act,
+        ids,
+        table,
+        down,
+        down_scale,
+        y,
+        routes,
+        expert_start,
+        num_warps=GEMV_WARPS.value,
     )
     # Unfused products, as the regular path's expert_norm_combine compiles them.
     ergo_experts_combine_gfx950[(rows,)](
