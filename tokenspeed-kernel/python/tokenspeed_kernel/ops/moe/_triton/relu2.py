@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.moe._triton.mxfp4 import _upcast_mxfp4_tile
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -75,7 +74,9 @@ def _route_projection(
         x_base = X + (route // ROUTES_PER_INPUT)[:, None] * K
         # An expert-major weight can span more than 2^31 elements.
         weight_row = expert.to(tl.int64) * N + col
-        acc = tl.full((BLOCK_M, BLOCK_N), 0, tl.float32)
+        # Accumulate the transposed tile: output columns are the dot's rows, so
+        # MXFP4 weight rows feed the scaled dot as stored, without a transpose.
+        acc = tl.full((BLOCK_N, BLOCK_M), 0, tl.float32)
         for block in range(tl.cdiv(K, BLOCK_K)):
             k = block * BLOCK_K + tl.arange(0, BLOCK_K)
             x = tl.load(
@@ -94,7 +95,10 @@ def _route_projection(
                     mask=(col < N)[:, None] & (group < K // 32)[None, :],
                     other=0,
                 )
-                weight = tl.trans(_upcast_mxfp4_tile(packed, scales).to(tl.bfloat16))
+                # gfx950 lowers the E2M1 operand to hardware scaled upcasts.
+                acc = tl.dot_scaled(
+                    packed, scales, "e2m1", tl.trans(x), None, "bf16", acc
+                )
             else:
                 weight = tl.load(
                     W
@@ -104,7 +108,8 @@ def _route_projection(
                     mask=(k < K)[:, None] & (col < N)[None, :],
                     other=0,
                 )
-            acc = tl.dot(x, weight, acc)
+                acc = tl.dot(tl.trans(weight), tl.trans(x), acc)
+        acc = tl.trans(acc)
         if APPLY_RELU2:
             positive = tl.maximum(acc.to(tl.bfloat16).to(tl.float32), 0.0)
             acc = positive * positive
@@ -172,6 +177,9 @@ def triton_relu2_moe_routes(
     # keeps the launch graph-capturable even when routes change every step.
     tile_bound = min(routes, routes // block_rows + local_experts)
     activated = torch.empty((routes, intermediate), device=x.device, dtype=x.dtype)
+    mxfp4 = up_scale is not None
+    # Wide MXFP4 K tiles keep more weight bytes in flight per program.
+    block_k = 256 if mxfp4 else 64
     for inp, w, scale, out, routes_per_input, relu2 in (
         (x, up, up_scale, activated, topk_ids.size(1), True),
         (activated, down, down_scale, outputs, 1, False),
@@ -189,11 +197,11 @@ def triton_relu2_moe_routes(
             EXPERTS=local_experts,
             ROUTES_PER_INPUT=routes_per_input,
             APPLY_RELU2=relu2,
-            MXFP4=scale is not None,
+            MXFP4=mxfp4,
             BLOCK_E=triton.next_power_of_2(local_experts),
             BLOCK_M=block_rows,
             BLOCK_N=64,
-            BLOCK_K=64,
+            BLOCK_K=block_k,
         )
     return outputs
 
