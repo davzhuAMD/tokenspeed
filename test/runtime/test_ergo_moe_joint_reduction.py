@@ -101,3 +101,11 @@ def test_joint_reduction_sums_both_fp32_partials_in_one_all_reduce(monkeypatch):
         rtol=0,
         atol=0,
     )
+
+
+def test_decode_batches_of_64_verify_requests_take_the_joint_reduction():
+    """Up to 64 DSpark-6 verify requests (448 rows) at Ergo's width reduce the
+    shared and routed partials in one FP32 all-reduce; larger (prefill)
+    batches keep the separate reductions."""
+    assert ergo._joint_reduction_fits(torch.empty(448, 8192))
+    assert not ergo._joint_reduction_fits(torch.empty(449, 8192))
