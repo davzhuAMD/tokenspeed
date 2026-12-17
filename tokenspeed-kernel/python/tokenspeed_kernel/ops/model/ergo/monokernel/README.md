@@ -34,6 +34,8 @@ The caller owns the values that every launch of a step shares:
 ## Tests
 
 - `tokenspeed-kernel/test/amd/gfx950/ops/monokernel/test_ergo_layer_gfx950.py`:
-  the launch on 8 ranks against the regular path, stage by stage.
-- `test_ergo_layer_ops_gfx950.py` in the same directory: the packing and the
-  ops' launch against the vendor launch.
+  the launch on 8 ranks against the regular path, stage by stage, both the
+  test variant (parity check, stuck records) and the served one (through
+  these ops).
+- `test_ergo_layer_ops_gfx950.py` in the same directory: the packing. The
+  served launch through the ops runs in `test_ergo_layer_gfx950.py`.
