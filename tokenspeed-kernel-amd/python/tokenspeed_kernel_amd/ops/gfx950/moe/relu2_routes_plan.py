@@ -85,7 +85,9 @@ def _rank_layout(block_e, num_warps):
 
 # Like the Triton plan, the route count keeps Triton's divisibility-by-16
 # specialization (two variants): the aligned one loads the IDs in vectors.
-@gluon.jit(launch_metadata=_launch_metadata)
+# `routes` follows the batch. Without do_not_specialize, Triton keys a second
+# binary on whether it is a multiple of 16, which compiled while serving.
+@gluon.jit(launch_metadata=_launch_metadata, do_not_specialize=["routes"])
 def gluon_relu2_moe_routes_plan_gfx950(
     Ids,
     SortedRoutes,
