@@ -35,7 +35,7 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import fill  # noqa: E402
+
 from tokenspeed_kernel.ops.gemm import mm  # noqa: E402
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
@@ -54,23 +54,22 @@ VERIFY_ROWS = 7  # one DSpark-6 verify: a request's 7 consecutive rows
 
 
 @gluon.jit
-def oproj_kernel(scratch, step, bases, w, PLAN: gl.constexpr, RANK: gl.constexpr):
+def oproj_kernel(scratch, step, bases, w, z, PLAN: gl.constexpr, RANK: gl.constexpr):
     peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 8)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     task, active = schedule.stage_task(PLAN, "oproj")
     if active:
-        oproj.oproj_stage(mb, task, w, RANK, "oproj")
+        oproj.oproj_stage(mb, task, w, z, RANK, "oproj")
 
 
 def oproj_plan(rows: int) -> Plan:
-    """A launch of the oproj stage alone, the attention output ``z`` filled by the host."""
+    """A launch of the oproj stage alone; the attention output ``z`` is a tensor."""
     return Plan(
         grid=int(oproj.OPROJ_TASKS),
         stages=oproj.stages(0),
-        regions=(("z", ATTN // 2),) + oproj.regions(),
+        regions=oproj.regions(),
         rows=rows,
         chain=VERIFY_ROWS if rows % VERIFY_ROWS == 0 else 1,
-        external=("z",),
         world=WORLD,
         peers=oproj.PEERS,
     )
@@ -90,23 +89,15 @@ class StandInRanks:
             device=device,
         )
 
-    def fill_z(self, rank: int, z: torch.Tensor, step: int) -> None:
-        for row in range(z.shape[0]):
-            fill(
-                self.scratch[rank],
-                self.plan,
-                "z",
-                z[row].contiguous().view(torch.int32),
-                launch_tag(step, 0),
-                row=row,
-            )
-
-    def launch(self, rank: int, w_tiles: torch.Tensor, step: torch.Tensor) -> None:
+    def launch(
+        self, rank: int, w_tiles: torch.Tensor, z: torch.Tensor, step: torch.Tensor
+    ) -> None:
         oproj_kernel[(self.plan.grid,)](
             self.scratch[rank],
             step,
             self.bases,
             w_tiles,
+            z,
             self.plan.key,
             rank,
             num_warps=8,
@@ -153,8 +144,7 @@ def test_oproj_puts_the_regular_bf16_partial_into_every_owner(rows: int):
         step_t = torch.full((1,), step, dtype=torch.int32, device="cuda")
         for rank in (0, 5):
             z, w = _rank_inputs(rank, launch, rows)
-            ranks.fill_z(rank, z, step)
-            ranks.launch(rank, bf16_tiles(w), step_t)
+            ranks.launch(rank, bf16_tiles(w), z, step_t)
             torch.cuda.synchronize()
             want = mm(z, w)  # the regular path's o_proj partial, BF16
             spread = z.float().abs() @ w.float().abs().T
@@ -175,10 +165,10 @@ def test_oproj_relaunch_does_not_recompile():
     ranks = StandInRanks(plan, torch.device("cuda"))
     z, w = _rank_inputs(3, 0, 7)
     tiles = bf16_tiles(w)
-    ranks.fill_z(3, z, 9)
-    ranks.launch(3, tiles, torch.full((1,), 9, dtype=torch.int32, device="cuda"))
+    ranks.launch(3, tiles, z, torch.full((1,), 9, dtype=torch.int32, device="cuda"))
     z2, _ = _rank_inputs(3, 1, 7)
-    ranks.fill_z(3, z2, 10)
     with assert_no_triton_compile(oproj_kernel):
-        ranks.launch(3, tiles, torch.full((1,), 10, dtype=torch.int32, device="cuda"))
+        ranks.launch(
+            3, tiles, z2, torch.full((1,), 10, dtype=torch.int32, device="cuda")
+        )
         torch.cuda.synchronize()
