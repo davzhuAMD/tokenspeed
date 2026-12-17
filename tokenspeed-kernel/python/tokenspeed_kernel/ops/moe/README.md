@@ -7,8 +7,13 @@ Per-op notes for `ops/moe/`.
 `relu2_moe_routes` applies two expert projections to BF16 activations. It
 rounds the up projection to BF16 before squaring its positive part. Weights
 may be BF16 or packed E2M1 with an E8M0 scale per 32 input values. The
-Triton kernel decodes packed weights tile by tile. The output has one row per
-selected route, with zero-filled rows for experts owned by other EP ranks.
+output has one row per selected route, with zero-filled rows for experts owned
+by other EP ranks. The Triton solution runs three launches: one groups the
+local routes by expert and zeroes the other rows, then each projection runs
+16-route tiles per expert on a tile-major grid, so active tiles dispatch ahead
+of the empty ones left by the static grid bound. Packed weights feed
+`tl.dot_scaled` as the left operand, which gfx950 lowers to its hardware scaled
+E2M1 upcast.
 
 Ergo uses `expert_norm_combine` to apply each expert's FP32 RMSNorm scale
 to its complete down projection. Normalized rows round to BF16 before the
