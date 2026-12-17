@@ -203,7 +203,24 @@ class ErgoRoutedExperts(nn.Module):
         shard = loaded.narrow(shard_dim, width * self.mapping.tp_rank, width)
         default_weight_loader(param, shard)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    @property
+    def sums_over_ep(self) -> bool:
+        """Whether ``local_sum`` covers only this rank's experts.
+
+        Pure EP then sums the ranks' local sums over ``mapping.tp_ep_group``.
+        With MoE TP the routes are reduced before normalization instead, and
+        the local sum is already complete.
+        """
+        return self.mapping.has_ep and not self.mapping.has_tp
+
+    def local_sum(self, x: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
+        """Return the FP32 [tokens, hidden] weighted sum of normalized experts.
+
+        When ``sums_over_ep``, the sum covers this rank's experts and still
+        needs the reduction over ``mapping.tp_ep_group``. ``out`` is an
+        optional contiguous FP32 [tokens, hidden] destination, such as memory
+        that reduction reads in place.
+        """
         logits = mm(x, self.gate_kernel, out_dtype=torch.float32)
         # Sigmoid, biased top-k, gather and renormalization in one launch.
         weights, ids = sigmoid_bias_topk_fp32(
@@ -223,15 +240,19 @@ class ErgoRoutedExperts(nn.Module):
         # other EP ranks' zeros. Pure EP can sum the smaller final outputs.
         if self.mapping.has_tp:
             routes = all_reduce(routes, self.mapping.tp_ep_group)
-        output = expert_norm_combine(
+        return expert_norm_combine(
             routes,
             ids,
             weights,
             self.expert_output_norm.scale,
             self.norm_expert_start,
             self.eps,
+            out=out,
         )
-        if self.mapping.has_ep and not self.mapping.has_tp:
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        output = self.local_sum(x, None)
+        if self.sums_over_ep:
             # The layer boundary rounds the FP32 sum to BF16 itself, which
             # spares a separate cast launch.
             return all_reduce(output, self.mapping.tp_ep_group)
