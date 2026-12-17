@@ -39,6 +39,11 @@ reduction): each rank puts both of the owner's columns into the owner's
   next layer's input ``v = bf16(w_n (inv2 h''))`` as BF16 words into every
   rank's ``xnext`` with a flag per task in ``nflag``. The sum of ``h''^2``
   is the expansion of the four sums, as in :mod:`attn_boundary`.
+* xout, 8 tasks a row, one per owner rank: waits for that owner's 8
+  ``nflag`` flags of the row and copies its 1024 columns of ``xnext`` into
+  ``a_out``, the next layer's BF16 input in global memory. The next layer's
+  attention runs on the regular path, which reads a tensor, and the copy
+  also holds the launch until every rank's part of its output has landed.
 
 Numerics against the regular path (``rms_norm_gated_residual`` on the
 FP32 joint all-reduce): the same rounding points (BF16 ``s``, ``t``, ``q``,
@@ -89,6 +94,13 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
         Stage("fb1", tasks, base, reads=("red2", "hp"), writes=("ssa",)),
         Stage("fb2", tasks, base, reads=("ssa",), writes=("ssb",)),
         Stage("fb3", tasks, base, reads=("ssb",), writes=("xnext", "nflag")),
+    )
+
+
+def xout_stages(base: int, rows: int) -> tuple[Stage, ...]:
+    """xout of ``rows`` token rows, task 0 on CTA ``base``."""
+    return (
+        Stage("xout", int(WORLD) * rows, base, reads=("xnext", "nflag"), writes=()),
     )
 
 
@@ -234,3 +246,31 @@ def boundary_stages(
         mb.store_words_peer("xnext", p, RANK * (OWNED // 2) + c // 2, word)
     mb.raise_flag_peers("nflag", RANK * TASKS + task)
     mb.stamp("fb3", trace.END)
+
+
+@gluon.jit
+def xout_stage(mb, task, a_out, STAGE: gl.constexpr):
+    """Task ``task`` of xout: owner rank ``task % 8``'s columns of row
+    ``task // 8`` of the next layer's input, from ``xnext`` into ``a_out``.
+
+    Args:
+        mb: The launch's mailbox.
+        task: The task index, ``0 .. 8 * rows - 1``.
+        a_out: BF16 ``[rows, 8192]``, the next layer's input on this rank.
+        STAGE: The stage name in the plan.
+    """
+    mb.stamp(STAGE, trace.START)
+    row, owner, _ = schedule.row_task(mb.plan, task, WORLD)
+    mb = mb.row(row)
+    nw: gl.constexpr = gl.num_warps()
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
+    mb.poll_flags("nflag", owner * TASKS + gl.arange(0, TASKS, lanes))
+    # No word load may issue before every wave's poll returned.
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    wl: gl.constexpr = gl.BlockedLayout([OWNED // 2 // (64 * nw)], [64], [nw], [0])
+    j = gl.arange(0, OWNED // 2, wl)
+    words = mb.load_words("xnext", owner * (OWNED // 2) + j)
+    out = a_out.to(gl.pointer_type(gl.int32), bitcast=True)
+    gl.store(out + row * (HIDDEN // 2) + owner * (OWNED // 2) + j, words)
+    mb.stamp(STAGE, trace.END)
