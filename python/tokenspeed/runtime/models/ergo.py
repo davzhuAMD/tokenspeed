@@ -72,9 +72,21 @@ if TYPE_CHECKING:
         LamportResidualRMSNorm,
     )
 
-# FP32 all-reduce capacity prepared for the routed-expert sums: decode verify
-# rows of up to 256 tokens at width 8192, within the gfx950 Iris window.
+# FP32 all-reduce capacity prepared for the MoE sums at width 8192: routed sums
+# of up to 256 rows, or ErgoMoE's joint shared + routed partials of up to 128
+# rows (decode verify batches), within the gfx950 Iris window.
 _MOE_FP32_ALL_REDUCE_MAX_BYTES = 8 << 20
+
+
+def _joint_reduction_fits(x: torch.Tensor) -> bool:
+    """Whether ErgoMoE's two FP32 partials fit the prepared FP32 all-reduce.
+
+    Decode batches do. Larger (prefill) batches reduce the shared expert in
+    BF16 on its own rather than doubling its reduction bytes in FP32.
+    Collective decision: every rank of the group sees the same rows.
+    """
+    joint_bytes = 2 * x.size(0) * x.size(1) * torch.float32.itemsize
+    return 0 < joint_bytes <= _MOE_FP32_ALL_REDUCE_MAX_BYTES
 
 
 def _reduction_output(
@@ -390,17 +402,50 @@ class ErgoMoE(nn.Module):
         )
         self.shared_norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.routed = ErgoRoutedExperts(config, mapping, mxfp4=mxfp4)
+        # When the routed experts sum their local sums over the same ranks that
+        # sum the shared expert's TP partials, one all-reduce serves both.
+        self.joint_group = (
+            mapping.moe.tp_ep_group
+            if self.routed.sums_over_ep
+            and mapping.dense.has_tp
+            and mapping.dense.tp_group == mapping.moe.tp_ep_group
+            else None
+        )
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the routed sum and the unnormalized shared-expert rows.
 
-        The routed sum is FP32 after an expert-parallel reduction and BF16
-        otherwise. The layer boundary rounds an FP32 sum to BF16, normalizes
-        the shared rows with ``shared_norm``, rounds them to BF16 and adds them
-        to the routed sum.
+        Both are FP32 after the joint reduction (``_joint_forward``). Otherwise
+        the routed sum is FP32 after an expert-parallel reduction and BF16
+        without one, and the shared rows are BF16. The layer boundary rounds
+        FP32 inputs to BF16, normalizes the shared rows with ``shared_norm``,
+        rounds them to BF16 and adds them to the routed sum.
         """
+        if self.joint_group is not None and _joint_reduction_fits(x):
+            return self._joint_forward(x)
         shared = self.shared(x)
         return self.routed(x), shared
+
+    def _joint_forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Sum the shared TP partial and the routed local sum in one all-reduce.
+
+        Both FP32 partials land in one buffer. The shared down projection
+        writes its unreduced FP32 GEMM output, so the boundary's one BF16
+        rounding of the FP32 sum replaces the BF16 rounding of each rank's
+        partial and of their BF16 sum. The routed local sum is unchanged.
+        """
+        partials = torch.empty(
+            (2, x.size(0), self.shared.down.output_size),
+            dtype=torch.float32,
+            device=x.device,
+        )
+        projected, _ = self.shared.up(x)
+        activated = relu2(projected, projected, fp8_scale=None)
+        # The shared expert is BF16, so its down projection is a plain GEMM.
+        mm(activated, self.shared.down.weight, out_dtype=torch.float32, out=partials[0])
+        self.routed.local_sum(x, partials[1])
+        shared, routed = all_reduce(partials, self.joint_group).unbind(0)
+        return routed, shared
 
 
 class ErgoDecoderLayer(nn.Module):
@@ -714,8 +759,9 @@ class ErgoForCausalLM(BaseCausalLM):
         moe = self.mapping.moe
         if moe.tp_ep_size == 1:
             return prepared
+        # ErgoMoE's joint reduction sums two [rows, hidden] partials.
         capacity = min(
-            max_num_tokens * self.config.hidden_size,
+            2 * max_num_tokens * self.config.hidden_size,
             _MOE_FP32_ALL_REDUCE_MAX_BYTES // torch.float32.itemsize,
         )
         return (

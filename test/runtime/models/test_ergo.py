@@ -725,7 +725,8 @@ def test_prepares_fp32_capacity_for_the_moe_all_reduce(monkeypatch):
         (
             mapping.moe.tp_ep_group,
             dict(
-                staged_max_numel=64 * config.hidden_size,
+                # ErgoMoE's joint reduction sums two [rows, hidden] partials.
+                staged_max_numel=2 * 64 * config.hidden_size,
                 producer_direct_max_numel=0,
                 dtype=torch.float32,
             ),
