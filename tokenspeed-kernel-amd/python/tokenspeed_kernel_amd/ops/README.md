@@ -4767,8 +4767,12 @@ and the next input's norm.
 One program of four waves normalizes one row. The row's operands and every
 gain and coefficient load before the first reduction, and the three mean
 squares each meet across waves through one LDS exchange. On MI350X (CUDA
-graph, 8192 wide) it runs at 0.87-1.04x the Triton kernel's time from 7 to
-448 rows, 3.7-4.8 us at 7 rows and 10-16 us at 448.
+graph, 8192 wide) it runs at 0.87-1.00x the Triton kernel's time up to 256
+rows (3.7-4.8 us at 7 rows), and at 0.78-0.83x with caches flushed before
+each launch, since it waits for memory once where the Triton kernel waits
+three times. Past 256 rows two programs share a CU, and the second one's
+loads queue behind the first's (each program moves 176-256 KiB, most of it
+the gains and coefficients): 448 rows measured 1.0-1.13x.
 
 ### gfx950 Kimi K3 AttnRes
 
