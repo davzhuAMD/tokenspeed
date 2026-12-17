@@ -1821,13 +1821,23 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         8: (32, 32, 256, 2, 2, 3, 4, 1),
         16: (32, 32, 256, 2, 2, 3, 4, 1),
     },
+    # The 32 and 64 buckets serve Ergo's TP8 QKV projection at speculative
+    # verify of 3-9 requests (seven rows each): 8.5 against 12.6 us at 28 rows
+    # and 10.6 against 18.0 us at 56 rows for hipBLASLt, cold-weight graph
+    # replay on MI350X. Shallow 64-deep K tiles with four to eight buffers
+    # keep more weight bytes in flight than 256-deep ones at these rows.
     (1280, 8192): {
         8: (32, 32, 256, 2, 2, 3, 4, 1),
         16: (32, 32, 256, 2, 2, 3, 4, 1),
+        32: (32, 32, 64, 2, 2, 8, 4, 1),
+        64: (64, 64, 64, 2, 2, 4, 8, 1),
     },
+    # The 64 bucket serves Ergo's TP8 MoE router (FP32 logits) at 33-64
+    # verify rows: 5.5 against 11.8 us for hipBLASLt at 56 rows (MI350X).
     (256, 8192): {
         8: (16, 16, 512, 2, 2, 4, 4, 8),
         16: (32, 16, 256, 2, 2, 4, 8, 1),
+        64: (64, 16, 64, 4, 1, 8, 16, 1),
     },
     # Muse TP8 attention output. All K tiles in flight per output tile; from 17
     # rows (speculative verify) one tile covers every row of a bucket.
@@ -1853,8 +1863,12 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         128: (32, 32, 256, 2, 2, 3, 4, 1),
         256: (64, 32, 256, 2, 2, 3, 4, 1),
     },
-    # Muse TP4 pre-expert projection at 9-32 rows.
+    # Muse TP4 pre-expert projection at 9-32 rows, and Ergo's TP8 shared-expert
+    # up projection at 5-8 rows (speculative verify of one request, seven
+    # rows): 6.4 against 11.1 us for hipBLASLt at 7 rows, cold-weight graph
+    # replay on MI350X. From 33 rows the skinny GEMM takes this shape.
     (1024, 8192): {
+        8: (16, 32, 64, 2, 2, 8, 8, 1),
         16: (16, 16, 512, 2, 2, 4, 4, 8),
         32: (32, 32, 256, 2, 2, 4, 8, 8),
     },

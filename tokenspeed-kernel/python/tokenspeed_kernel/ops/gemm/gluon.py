@@ -527,6 +527,73 @@ if platform.is_amd:
     @register_kernel(
         "gemm",
         "mm",
+        name="gluon_mm_a16w16_decode_fp32_out_gfx950",
+        solution="gluon",
+        capability=_GFX950_CAPABILITY,
+        signatures=_DENSE16_SIGNATURES,
+        # Ahead of torch_mm, whose hipBLASLt solutions run these small FP32
+        # projections as a GEMM plus a separate split-K reduction launch.
+        priority=Priority.SPECIALIZED,
+        traits={
+            "mnk_problem_filter": frozenset({_supports_mm_a16w16_decode}),
+            "a_contiguous": frozenset({True}),
+            "b_contiguous": frozenset({True}),
+            "b_layout": frozenset({"NK"}),
+            "has_alpha": frozenset({False}),
+            "out_dtype": frozenset({torch.float32}),
+            "out_inner_stride_one": frozenset({True}),
+        },
+    )
+    def gluon_mm_a16w16_decode_fp32_out_gfx950(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        A_scales: torch.Tensor | None,
+        B_scales: torch.Tensor | None,
+        out_dtype: torch.dtype,
+        *,
+        alpha: torch.Tensor | None,
+        block_size: list[int] | None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """``A @ B.T`` with an FP32 output on the decode GEMM's measured rows.
+
+        The BF16 products accumulate and store in FP32, as for the FP32 router
+        logits of a BF16 model. The split-K configuration follows the decode
+        GEMM's row bucket for the weight's ``[N, K]``.
+
+        Args:
+            A: Contiguous BF16 activation ``[M, K]``.
+            B: Contiguous BF16 weight ``[N, K]``.
+            A_scales, B_scales, block_size: Must be None (dense operands).
+            out_dtype: Must be ``torch.float32``.
+            alpha: Must be None (the ``has_alpha`` trait).
+            out: Optional FP32 ``[M, N]`` destination with unit inner stride.
+
+        Returns:
+            ``[M, N]`` FP32 product.
+        """
+        _validate_dense16_mm_arguments(A_scales, B_scales, block_size)
+        if alpha is not None:
+            raise ValueError("decode GEMM with FP32 output does not accept alpha")
+        if out_dtype != torch.float32:
+            raise ValueError(f"decode GEMM FP32 output requires FP32, got {out_dtype}")
+        counters = zeroed_state(
+            _mm_a16w16_decode_counters(A.shape[0], B.shape[0], A.shape[1]),
+            dtype=torch.int32,
+            device=A.device,
+        )
+        return _mm_a16w16_decode_impl(
+            A,
+            B,
+            torch.float32,
+            counters=counters,
+            out=out,
+            warm_variants=is_warming_up(),
+        )
+
+    @register_kernel(
+        "gemm",
+        "mm",
         name="gluon_mm_a16w16_prefill_gfx950",
         solution="gluon",
         capability=_GFX950_CAPABILITY,

@@ -485,6 +485,53 @@ def test_kimi3_router_gluon_decode_matches_reference() -> None:
         torch.testing.assert_close(out, a.float() @ b.float().T, atol=1e-4, rtol=1e-5)
 
 
+@pytest.mark.parametrize("m", [7, 56])
+def test_mm_fp32_output_takes_the_decode_gemm_on_its_buckets(m: int) -> None:
+    """Ergo's TP8 router logits: BF16 rows and weight, FP32 accumulate and store.
+
+    mm(out_dtype=FP32) takes the decode GEMM where its table holds the rows,
+    here the router weight's 8 and 64 buckets: the bits equal the decode
+    GEMM's own, and repeated calls stay correct as split-K counters reset."""
+    torch.manual_seed(0)
+    n, k = 256, 8192
+    assert supports_gluon_mm_a16w16_decode_gfx950(m, n, k)
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    for _ in range(2):
+        a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
+        out = mm(a, b, out_dtype=torch.float32)
+        assert out.dtype == torch.float32
+        torch.testing.assert_close(out, a.float() @ b.float().T, atol=1e-4, rtol=1e-5)
+        assert torch.equal(out, _decode(a, b, torch.float32))
+
+
+def test_mm_fp32_output_row_count_does_not_recompile() -> None:
+    # The row count is a runtime argument: rows inside the router weight's
+    # 64-row bucket reuse the binary of either integer class.
+    torch.manual_seed(0)
+    n, k = 256, 8192
+    a = torch.randn((64, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    for rows in (48, 56):
+        mm(a[:rows], b, out_dtype=torch.float32)
+    with assert_no_triton_compile(gluon_mm_a16w16_medium_gfx950):
+        for rows in (33, 40, 63, 64):
+            out = mm(a[:rows], b, out_dtype=torch.float32)
+            torch.testing.assert_close(
+                out, a[:rows].float() @ b.float().T, atol=1e-4, rtol=1e-5
+            )
+
+
+def test_mm_fp32_output_keeps_other_kernels_outside_the_decode_buckets() -> None:
+    # The router weight has no 17-32 row bucket, so mm runs another kernel.
+    torch.manual_seed(0)
+    m, n, k = 24, 256, 8192
+    assert not supports_gluon_mm_a16w16_decode_gfx950(m, n, k)
+    a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    out = mm(a, b, out_dtype=torch.float32)
+    torch.testing.assert_close(out, a.float() @ b.float().T, atol=1e-4, rtol=1e-5)
+
+
 def test_decode_gemm_writes_strided_out() -> None:
     torch.manual_seed(0)
     m, n, k = 4, 896, 7168
@@ -517,11 +564,22 @@ def test_decode_gemm_supports_only_measured_buckets() -> None:
     assert supports_gluon_mm_a16w16_decode_gfx950(256, 512, 8192)
     assert not supports_gluon_mm_a16w16_decode_gfx950(65, 8192, 1024)
     assert not supports_gluon_mm_a16w16_decode_gfx950(257, 512, 8192)
-    # The Muse TP4 pre-expert projection: 9-32 rows.
-    assert not supports_gluon_mm_a16w16_decode_gfx950(8, 1024, 8192)
+    # The Muse TP4 pre-expert projection (9-32 rows) shares its weight shape
+    # with Ergo's TP8 shared-expert up projection (the 8-row bucket, 5-8 rows).
+    assert not supports_gluon_mm_a16w16_decode_gfx950(4, 1024, 8192)
+    assert supports_gluon_mm_a16w16_decode_gfx950(5, 1024, 8192)
+    assert supports_gluon_mm_a16w16_decode_gfx950(8, 1024, 8192)
     assert supports_gluon_mm_a16w16_decode_gfx950(9, 1024, 8192)
     assert supports_gluon_mm_a16w16_decode_gfx950(32, 1024, 8192)
     assert not supports_gluon_mm_a16w16_decode_gfx950(33, 1024, 8192)
+    # Ergo's TP8 QKV projection through 64 verify rows, and its router at 2-16
+    # and 33-64 rows (no 32-row bucket).
+    assert supports_gluon_mm_a16w16_decode_gfx950(64, 1280, 8192)
+    assert not supports_gluon_mm_a16w16_decode_gfx950(65, 1280, 8192)
+    assert supports_gluon_mm_a16w16_decode_gfx950(16, 256, 8192)
+    assert not supports_gluon_mm_a16w16_decode_gfx950(17, 256, 8192)
+    assert supports_gluon_mm_a16w16_decode_gfx950(33, 256, 8192)
+    assert supports_gluon_mm_a16w16_decode_gfx950(64, 256, 8192)
     # Row-tail entries serve only the rows their tiles cover.
     assert supports_gluon_mm_a16w16_decode_gfx950(144, 6288, 7168)
     assert not supports_gluon_mm_a16w16_decode_gfx950(145, 6288, 7168)
@@ -598,6 +656,14 @@ _QWEN4_TP1_BUCKETS = [
     ((256, 2048), (17, 40, 64, 65, 129, 200, 256)),
 ]
 
+# Ergo TP8 buckets at speculative verify rows (seven a request) and at the
+# edges of each bucket: QKV, shared-expert up, and the router's weight.
+_ERGO_TP8_BUCKETS = [
+    ((1280, 8192), (17, 28, 32, 33, 56, 64)),
+    ((1024, 8192), (5, 7, 8)),
+    ((256, 8192), (33, 56, 64)),
+]
+
 
 @pytest.mark.parametrize(
     "n,k,rows",
@@ -607,6 +673,7 @@ _QWEN4_TP1_BUCKETS = [
         + _K31_DSPARK_BUCKETS
         + _QWEN38_TP1_BUCKETS
         + _QWEN4_TP1_BUCKETS
+        + _ERGO_TP8_BUCKETS
     ],
 )
 def test_decode_gemm_k31_buckets(n: int, k: int, rows: tuple[int, ...]) -> None:
@@ -1218,11 +1285,12 @@ def test_decode_gemm_serves_muse_pre_expert_verify_rows() -> None:
 
 
 def test_decode_gemm_serves_muse_tp4_pre_expert_rows() -> None:
-    # The Muse TP4 pre-expert projection takes the decode GEMM at 9-32 rows;
+    # The Muse TP4 pre-expert projection takes the decode GEMM at 9-32 rows,
+    # and Ergo's shared-expert up projection of the same shape at 5-8 rows;
     # fewer rows and 33 rows and up do not take it.
     torch.manual_seed(0)
     n, k = 1024, 8192
-    for rows in (1, 2, 8, 33, 64, 128, 256):
+    for rows in (1, 2, 4, 33, 64, 128, 256):
         assert not supports_gluon_mm_a16w16_decode_gfx950(rows, n, k)
     a = torch.randn((32, k), device="cuda", dtype=torch.bfloat16) * 0.25
     b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
@@ -1254,10 +1322,11 @@ def test_decode_gemm_serves_muse_tp4_pre_expert_rows() -> None:
 def test_mm_warmup_compiles_the_decode_gemm_for_every_row_count() -> None:
     """A warm-up mm on a weight compiles every decode GEMM config it has.
 
-    The Muse TP4 pre-expert projection takes the decode GEMM only at 9-32
-    rows, with another config from 17 rows. A warm-up GEMM at 2 rows, which
-    the decode GEMM does not take, still compiles both, so a startup that never
-    runs 17 rows compiles nothing of it while serving."""
+    The weight of the Muse TP4 pre-expert projection and Ergo's TP8 shared
+    expert up projection takes the decode GEMM only at 5-32 rows, with other
+    configs from 9 and from 17 rows. A warm-up GEMM at 2 rows, which the decode
+    GEMM does not take, still compiles all three, so a startup that never runs
+    17 rows compiles nothing of it while serving."""
     torch.manual_seed(0)
     n, k = 1024, 8192
     a = torch.randn((32, k), device="cuda", dtype=torch.bfloat16) * 0.25
@@ -1716,7 +1785,9 @@ def test_mm_selects_the_skinny_gemm_in_its_measured_row_range(m: int, selected: 
 @pytest.mark.parametrize(
     ("m", "kernel"),
     [
-        (8, None),
+        (4, None),
+        (5, "gluon_mm_a16w16_decode_gfx950"),
+        (8, "gluon_mm_a16w16_decode_gfx950"),
         (9, "gluon_mm_a16w16_decode_gfx950"),
         (32, "gluon_mm_a16w16_decode_gfx950"),
         (_SKINNY_FIRST_M, "gluon_mm_a16w16_skinny_gfx950"),
@@ -1727,8 +1798,9 @@ def test_mm_selects_the_skinny_gemm_in_its_measured_row_range(m: int, selected: 
 def test_tp4_pre_expert_projection_selects_by_row_count(m: int, kernel: str | None):
     """The Muse TP4 pre-expert projection's kernels by row count.
 
-    In any mm call it takes the decode GEMM at 9-32 rows and the skinny GEMM
-    at 33-160 rows; outside those rows mm selects neither."""
+    In any mm call it takes the decode GEMM at 5-32 rows (Ergo's TP8 shared
+    expert up projection, of the same shape, at 5-8) and the skinny GEMM at
+    33-160 rows; outside those rows mm selects neither."""
     name = _select_mv(
         m, _SKINNY_N, _SKINNY_K, True, torch.bfloat16, torch.bfloat16, False, True, True
     ).__name__

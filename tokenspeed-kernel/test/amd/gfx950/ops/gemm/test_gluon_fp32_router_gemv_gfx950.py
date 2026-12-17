@@ -326,11 +326,12 @@ def test_registered_router_with_mm_warms_every_decode_bucket() -> None:
     )
 
 
-def test_tp4_router_with_mm_warms_two_binaries_and_reuses_them() -> None:
+def test_tp4_router_with_mm_warms_three_binaries_and_reuses_them() -> None:
     """Warmup compiles one shared launch binary per decode GEMM bucket served.
 
-    For TP4's 1024 x 8192 pre-expert projection those buckets are 16 and 32
-    rows, and row counts inside them reuse the binaries."""
+    For TP4's 1024 x 8192 pre-expert projection those buckets are 8, 16 and
+    32 rows (the 8-row one measured for Ergo's TP8 shared-expert up projection
+    of the same shape), and row counts inside them reuse the binaries."""
     plan = _router_plan()
     x, weight = _problem(32, 8192, 256, 7)
     prepared = fp32_router_gemv_process_weight(plan, weight)
@@ -350,9 +351,9 @@ def test_tp4_router_with_mm_warms_two_binaries_and_reuses_them() -> None:
             run(16)
 
     assert_warmup_covers(
-        (gluon_fp32_router_gemv_mm_a16w16_gfx950,), warm, run, range(9, 33)
+        (gluon_fp32_router_gemv_mm_a16w16_gfx950,), warm, run, range(5, 33)
     )
-    assert len(compiled_kernels(gluon_fp32_router_gemv_mm_a16w16_gfx950)) == 2
+    assert len(compiled_kernels(gluon_fp32_router_gemv_mm_a16w16_gfx950)) == 3
 
 
 def _compile_splitk(**config):
@@ -511,11 +512,11 @@ def _shares_launch(output_size: int, rows: int, mm_n: int) -> bool:
 
 @pytest.mark.parametrize(
     "rows,shares",
-    # TP4's pre-expert projection: hipBLASLt at 1-8 rows, the shared launch at
-    # 9-32 (its decode GEMM entries); 33 rows and up are not shared.
-    [(8, False), (9, True), (32, True), (33, False)],
+    # TP4's pre-expert projection: hipBLASLt at 1-4 rows, the shared launch at
+    # 5-32 (its decode GEMM entries); 33 rows and up are not shared.
+    [(4, False), (5, True), (8, True), (9, True), (32, True), (33, False)],
 )
-def test_tp4_pre_expert_shares_the_router_launch_at_9_to_32_rows(
+def test_tp4_pre_expert_shares_the_router_launch_at_5_to_32_rows(
     rows: int, shares: bool
 ) -> None:
     assert _shares_launch(256, rows, 1024) == shares

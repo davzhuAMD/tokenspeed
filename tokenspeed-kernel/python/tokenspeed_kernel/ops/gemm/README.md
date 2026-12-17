@@ -91,7 +91,14 @@ accumulator directly. It must not widen a result already rounded to the input
 dtype. Scaling and bias operate on that FP32 result, including when the caller
 supplies a strided output buffer. On gfx950, `gluon_mm_bf16_fp32_gfx950` serves
 measured BF16 projections; the AMD ops README records its shapes and reductions,
-which need not match a vendor GEMM bit for bit.
+which need not match a vendor GEMM bit for bit. On the other weight shapes and
+row buckets of the gfx950 decode GEMM's table (those of
+`supports_gluon_mm_a16w16_decode_gfx950`, such as FP32 router logits at decode
+and verify rows), `gluon_mm_a16w16_decode_fp32_out_gfx950` runs that GEMM with
+an FP32 store, in one launch where hipBLASLt adds a split-K reduction. Its
+split-K configuration, and so its summation order, follows the row bucket; it
+does not offer `batch_invariant`. `gluon_mm_bf16_fp32_gfx950`, registered
+first at the same priority, keeps its own shapes.
 
 ## Small dense projections
 
