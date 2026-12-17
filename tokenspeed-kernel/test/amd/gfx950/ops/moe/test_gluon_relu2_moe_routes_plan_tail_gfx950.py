@@ -1,0 +1,71 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""GFX950 Gluon route plan on partial 32-route steps.
+
+The plan's zeroing loop reads each step's expert IDs with masked-off lanes
+past the last route. Every route count from 8 to 264 in steps of 8 (top-8
+decode rows of 1 to 33 tokens, so every residue of the 32-route step and of
+the 16-route vector) must zero the same rows and place the same routes as the
+Triton plan, for the first, a middle and the last EP rank."""
+
+import pytest
+import torch
+from utils import is_cdna4
+
+if not is_cdna4():
+    pytest.skip("AMD CDNA4 is required", allow_module_level=True)
+
+from tokenspeed_kernel.ops.moe._triton.relu2 import _plan_routes  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes_plan import (  # noqa: E402
+    plan_relu2_routes_gfx950,
+)
+
+GLOBAL_EXPERTS, LOCAL_EXPERTS, TOP_K, HIDDEN = 256, 32, 8, 8192
+
+
+def _ids(tokens, start, seed):
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    scores = torch.rand(tokens, GLOBAL_EXPERTS, generator=gen, device="cuda")
+    # Half of the routes on this rank, so every step mixes local and
+    # nonlocal routes.
+    scores[:, start : start + LOCAL_EXPERTS] += 0.5
+    return scores.topk(TOP_K, dim=1).indices.to(torch.int32).contiguous()
+
+
+@pytest.mark.parametrize("start", [0, 96, 224])
+def test_partial_steps_match_triton(start):
+    for tokens in range(1, 34):
+        ids = _ids(tokens, start, tokens)
+        out, sorted_routes, starts, tile_ends = plan_relu2_routes_gfx950(
+            ids, start, LOCAL_EXPERTS, 16, HIDDEN, torch.bfloat16
+        )
+        ref_out, ref_sorted, ref_starts, ref_tile_ends = _plan_routes(
+            ids, start, LOCAL_EXPERTS, 16, HIDDEN, torch.bfloat16
+        )
+        assert torch.equal(starts, ref_starts), tokens
+        assert torch.equal(tile_ends, ref_tile_ends), tokens
+        placed = int(ref_starts[-1])
+        assert torch.equal(sorted_routes[:placed], ref_sorted[:placed]), tokens
+        expert = ids.reshape(-1).long() - start
+        nonlocal_rows = (expert < 0) | (expert >= LOCAL_EXPERTS)
+        assert nonlocal_rows.any() and not nonlocal_rows.all(), tokens
+        assert not out[nonlocal_rows].any(), tokens
+        assert torch.equal(out[nonlocal_rows], ref_out[nonlocal_rows]), tokens
