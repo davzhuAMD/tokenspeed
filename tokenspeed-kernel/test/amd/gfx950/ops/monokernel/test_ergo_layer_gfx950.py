@@ -42,6 +42,11 @@ read), then the same launches back to back on a cleared scratch, with no host
 barrier: two layers of two steps. Their outputs must be equal bit for bit. One
 case routes no row to rank 5's experts, whose launch must still publish its
 zero partials. No poll may leave a stuck record.
+
+The served variant runs through the kernel-boundary ops, as serving calls them
+(``prepare_ergo_layer`` from the regular modules' tensors, then
+``ergo_layer_compile`` and ``ergo_layer_decode``): the binary without the
+parity check and the stuck-poll records, checked the same way.
 """
 
 from __future__ import annotations
@@ -65,6 +70,11 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     get_or_create_context,
 )
 from tokenspeed_kernel.ops.gemm import mm  # noqa: E402
+from tokenspeed_kernel.ops.model.ergo.monokernel import (  # noqa: E402
+    ergo_layer_compile,
+    ergo_layer_decode,
+    prepare_ergo_layer,
+)
 from tokenspeed_kernel.ops.moe import (  # noqa: E402
     expert_norm_combine,
     relu2_moe_routes,
@@ -82,6 +92,7 @@ SCALING = 2 * 2**0.5
 # copy (layer & 1) alternates from one launch to the next.
 LAUNCHES = ((7, 0), (7, 1), (8, 0), (8, 1))
 ZERO_RANK = 5
+MAX_ROWS = 16
 
 
 class Weights:
@@ -166,6 +177,32 @@ class Weights:
             ffn_branch=self.ffn_branch,
             ffn_stream=self.ffn_stream,
         )
+
+
+def layer_tensors(w: Weights) -> dict:
+    """The roles of ``prepare_ergo_layer``, as the regular modules hold them."""
+    return {
+        "o_proj": w.o_proj,
+        "post_attn_gain": w.post_attn_gain,
+        "attn_branch": w.attn_branch,
+        "attn_stream": w.attn_stream,
+        "ffn_gain": w.ffn_gain,
+        "router": w.router,
+        "router_bias": w.router_bias,
+        "routed_scaling": SCALING,
+        "up_proj": w.up,
+        "up_proj_scale": w.up_scale,
+        "down_proj": w.down,
+        "down_proj_scale": w.down_scale,
+        "expert_output_norm": w.expert_gain,
+        "expert_start": w.expert_start,
+        "shared_up": w.shared_up,
+        "shared_down": w.shared_down,
+        "shared_gain": w.shared_gain,
+        "post_ffn_gain": w.post_ffn_gain,
+        "ffn_branch": w.ffn_branch,
+        "ffn_stream": w.ffn_stream,
+    }
 
 
 def _gather(t: torch.Tensor) -> torch.Tensor:
@@ -378,7 +415,9 @@ def _check_launch(me, plan, scratch, w, z, h, h_out, a_out, next_gain, step, lay
     return stream
 
 
-def _worker(me: int, port: int, rows: int, chain: int, no_route_rank) -> None:
+def _worker(
+    me: int, port: int, rows: int, chain: int, no_route_rank, served: bool
+) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -391,11 +430,17 @@ def _worker(me: int, port: int, rows: int, chain: int, no_route_rank) -> None:
         device = torch.device(f"cuda:{me}")
         ctx = get_or_create_context(heap_size=1 << 30)
         group = IrisGroup(ctx, dist.group.WORLD, me, device)
-        plan = layer.layer_plan(rows=rows, chain=chain, check_parity=True)
-        scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
+        # The served binary has no parity check, so no parity region.
+        plan = layer.layer_plan(rows=rows, chain=chain, check_parity=not served)
+        weights = [Weights(i, me, no_route_rank, device) for i in range(2)]
+        fused = [
+            prepare_ergo_layer(MAX_ROWS, layer_tensors(w), WORLD, me) for w in weights
+        ]
+        scratch = ctx.zeros(
+            (max(plan.scratch_pairs, fused[0].scratch_pairs),), dtype=torch.int64
+        )
         group.finish_prepare()
         own = slice(me * OWNED, (me + 1) * OWNED)
-        weights = [Weights(i, me, no_route_rank, device) for i in range(2)]
         rec = stuck.stuck_buffer(layer.GRID, layer.WAVES, None, scratch.data_ptr(), me)
         # Each rank's attention output; the stream is the same on every rank.
         g = torch.Generator().manual_seed(1000 * me + rows)
@@ -409,10 +454,8 @@ def _worker(me: int, port: int, rows: int, chain: int, no_route_rank) -> None:
 
         def launch(i, h_in, h_out, a_out, compile_only=False):
             step, lay = LAUNCHES[i]
-            w = weights[lay]
             step_t.fill_(step)
-            layer.launch_gluon_ergo_layer_gfx950(
-                w.packed,
+            operands = dict(
                 z=z[i],
                 h=h_in,
                 h_out=h_out,
@@ -420,13 +463,21 @@ def _worker(me: int, port: int, rows: int, chain: int, no_route_rank) -> None:
                 next_gain=weights[1 - lay].input_gain[own].contiguous(),
                 scratch=scratch,
                 step=step_t,
+                chain=chain,
+            )
+            if served:
+                op = ergo_layer_compile if compile_only else ergo_layer_decode
+                op(fused[lay], bases=group.bases, layer_index=lay, **operands)
+                return
+            layer.launch_gluon_ergo_layer_gfx950(
+                weights[lay].packed,
                 peer_bases=group.bases,
                 layer=lay,
-                chain=chain,
                 trace_buf=None,
                 stuck_rec=rec.tensor,
                 check_parity=True,
                 compile_only=compile_only,
+                **operands,
             )
 
         def outputs():
@@ -498,10 +549,17 @@ def _port() -> int:
 def test_layer_matches_the_regular_path_on_8_ranks(rows: int, chain: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    mp.spawn(_worker, args=(_port(), rows, chain, None), nprocs=WORLD, join=True)
+    mp.spawn(_worker, args=(_port(), rows, chain, None, False), nprocs=WORLD, join=True)
+
+
+@pytest.mark.parametrize("rows,chain", [(1, 1), (7, 7), (14, 7), (16, 1)])
+def test_served_layer_matches_the_regular_path_on_8_ranks(rows: int, chain: int):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(_worker, args=(_port(), rows, chain, None, True), nprocs=WORLD, join=True)
 
 
 def test_layer_with_a_rank_without_routes():
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    mp.spawn(_worker, args=(_port(), 7, 7, ZERO_RANK), nprocs=WORLD, join=True)
+    mp.spawn(_worker, args=(_port(), 7, 7, ZERO_RANK, False), nprocs=WORLD, join=True)

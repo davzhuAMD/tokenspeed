@@ -72,10 +72,13 @@ from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.server_args import spec_rope_positions
 
-# FP32 all-reduce capacity prepared for the MoE sums at width 8192: routed sums
-# of up to 256 rows, or ErgoMoE's joint shared + routed partials of up to 128
-# rows (decode verify batches), within the gfx950 Iris window.
-_MOE_FP32_ALL_REDUCE_MAX_BYTES = 8 << 20
+# FP32 all-reduce capacity prepared for the MoE sums at width 8192: ErgoMoE's
+# joint shared + routed partials of up to 448 rows (64 requests of a DSpark-6
+# verify), or routed sums of up to 896 rows. On 8 gfx950 ranks the Iris FP32
+# all-reduce of the joint partials beats RCCL's FP32 routed sum plus Iris's
+# BF16 shared sum at every decode size up to 448 rows (149 against 159 us
+# there); its staging takes 88 MiB of the symmetric heap.
+_MOE_FP32_ALL_REDUCE_MAX_BYTES = 28 << 20
 
 
 def _joint_reduction_fits(x: torch.Tensor) -> bool:
