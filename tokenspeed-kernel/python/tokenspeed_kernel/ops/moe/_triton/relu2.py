@@ -73,16 +73,17 @@ def _route_projection(
         row_mask = row < tl.load(ExpertStarts + expert + 1)
         route = tl.load(SortedRoutes + row, mask=row_mask, other=0).to(tl.int64)
         col = tl.program_id(0) % tl.cdiv(N, BLOCK_N) * BLOCK_N + tl.arange(0, BLOCK_N)
-        x_base = X + (route // ROUTES_PER_INPUT)[:, None] * K
+        x_base = X + (route // ROUTES_PER_INPUT)[None, :] * K
         # An expert-major weight can span more than 2^31 elements.
         weight_row = expert.to(tl.int64) * N + col
         # Accumulate the transposed tile: output columns are the dot's rows, so
-        # MXFP4 weight rows feed the scaled dot as stored, without a transpose.
+        # MXFP4 weight rows feed the scaled dot as stored, without a transpose,
+        # and the input rows load directly as the [BLOCK_K, BLOCK_M] operand.
         acc = tl.full((BLOCK_N, BLOCK_M), 0, tl.float32)
         for block in range(tl.cdiv(K, BLOCK_K)):
             k = block * BLOCK_K + tl.arange(0, BLOCK_K)
             x = tl.load(
-                x_base + k[None, :], mask=row_mask[:, None] & (k < K)[None, :], other=0
+                x_base + k[:, None], mask=(k < K)[:, None] & row_mask[None, :], other=0
             )
             if MXFP4:
                 byte = block * (BLOCK_K // 2) + tl.arange(0, BLOCK_K // 2)
@@ -104,7 +105,7 @@ def _route_projection(
                     packed,
                     scales,
                     "e2m1",
-                    tl.trans(x),
+                    x,
                     None,
                     "bf16",
                     acc,
@@ -119,7 +120,7 @@ def _route_projection(
                     mask=(k < K)[:, None] & (col < N)[None, :],
                     other=0,
                 )
-                acc = tl.dot(tl.trans(weight), tl.trans(x), acc)
+                acc = tl.dot(tl.trans(weight), x, acc)
         acc = tl.trans(acc)
         if APPLY_RELU2:
             positive = tl.maximum(acc.to(tl.bfloat16).to(tl.float32), 0.0)
@@ -273,9 +274,10 @@ def triton_relu2_moe_routes(
     activated = torch.empty((routes, intermediate), device=x.device, dtype=x.dtype)
     mxfp4 = up_scale is not None
     # Measured on gfx950 for MXFP4: the up projection streams 512-wide K
-    # tiles of 64 rows, the down projection 256-wide K tiles of 128 rows.
-    up_tile, down_tile = ((64, 512), (128, 256)) if mxfp4 else ((64, 64), (64, 64))
-    for inp, w, scale, out, routes_per_input, relu2, (block_n, block_k) in (
+    # tiles of 64 rows in two stages, the down projection 256-wide K tiles of
+    # 128 rows in three.
+    up_tile, down_tile = ((64, 512, 2), (128, 256, 3)) if mxfp4 else ((64, 64, 2),) * 2
+    for inp, w, scale, out, routes_per_input, relu2, (block_n, block_k, stages) in (
         (x, up, up_scale, activated, topk_ids.size(1), True, up_tile),
         (activated, down, down_scale, outputs, 1, False, down_tile),
     ):
@@ -297,6 +299,7 @@ def triton_relu2_moe_routes(
             BLOCK_M=block_rows,
             BLOCK_N=block_n,
             BLOCK_K=block_k,
+            num_stages=stages,
         )
     return outputs
 
