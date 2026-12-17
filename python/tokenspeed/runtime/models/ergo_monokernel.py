@@ -55,18 +55,17 @@ every packed layer launches or none does.
 **Boundary layers.** Layer 0 (the dense layer, after the embedding) and the
 last layer (before the LM head) keep the regular code in every forward.
 
-**The boundary between launches.** A launch takes the regular layer's
-arguments:
-- the whole FP32 residual rows, of which the first launch after a regular
-  layer reads its rank's owned slice;
-- the attention output before ``wo``.
-
-It returns ``(residual, hidden)``. ``hidden`` is the next layer's BF16
-attention input, as whole rows. ``residual`` is the whole FP32 rows when the
-next layer keeps the regular code or a draft's capture taps them
-(:meth:`ErgoMonokernelState.returns_whole_rows`). Otherwise it is the input
-rows unchanged: the next launch reads the owned columns that this launch
-wrote.
+**The boundary between launches.** Rank ``r`` keeps hidden columns ``1024 r ..``
+of the FP32 residual (``h``) from one launch to the next. It also hands the next
+layer the whole BF16 attention input (``a_out``, normalized with that layer's
+input norm).
+- The first launch after a regular layer takes its owned columns of the whole
+  residual rows.
+- A launch returns the whole residual rows (an all-gather of the owned
+  columns) when the next layer keeps the regular code or a draft's capture
+  taps them (:meth:`ErgoMonokernelState.returns_whole_rows`). Otherwise it
+  returns the input rows unchanged: the next launch reads the owned columns
+  from the state.
 """
 
 from __future__ import annotations
@@ -151,20 +150,19 @@ def layer_reasons(config, layer: torch.nn.Module) -> list[str]:
 
 
 def layer_tensors(model: torch.nn.Module, index: int) -> dict[str, object]:
-    """The tensors that layer ``index``'s launch packs, as this rank's
-    regular modules hold them (no copies, no tile order), plus the routed
-    scaling factor. The next layer's input norm belongs to the launch: its
-    FFN boundary normalizes the next attention input."""
+    """The tensors that layer ``index``'s launch packs (``prepare_ergo_layer``
+    roles), as this rank's regular modules hold them: no copies, no tile
+    order."""
     layer = model.layers[index]
     moe = layer.feed_forward
     routed = moe.routed
     return {
-        "wo": layer.attention.wo.weight,
-        "post_attention_norm": layer.post_attention_norm.weight,
-        "attention_gate_branch": layer.post_attention_residual.branch_coefficient,
-        "attention_gate_stream": layer.post_attention_residual.stream_coefficient,
-        "ffn_norm": layer.ffn_norm.weight,
-        "gate_kernel": routed.gate_kernel,
+        "o_proj": layer.attention.wo.weight,
+        "post_attn_gain": layer.post_attention_norm.weight,
+        "attn_branch": layer.post_attention_residual.branch_coefficient,
+        "attn_stream": layer.post_attention_residual.stream_coefficient,
+        "ffn_gain": layer.ffn_norm.weight,
+        "router": routed.gate_kernel,
         "router_bias": routed.router_bias,
         "routed_scaling": float(routed.routed_scaling_factor),
         "up_proj": routed.up_proj,
@@ -175,12 +173,17 @@ def layer_tensors(model: torch.nn.Module, index: int) -> dict[str, object]:
         "expert_start": routed.expert_start,
         "shared_up": moe.shared.up.weight,
         "shared_down": moe.shared.down.weight,
-        "shared_norm": moe.shared_norm.weight,
-        "post_ffn_norm": layer.post_ffn_norm.weight,
-        "ffn_gate_branch": layer.post_ffn_residual.branch_coefficient,
-        "ffn_gate_stream": layer.post_ffn_residual.stream_coefficient,
-        "next_attention_norm": model.layers[index + 1].attention_norm.weight,
+        "shared_gain": moe.shared_norm.weight,
+        "post_ffn_gain": layer.post_ffn_norm.weight,
+        "ffn_branch": layer.post_ffn_residual.branch_coefficient,
+        "ffn_stream": layer.post_ffn_residual.stream_coefficient,
     }
+
+
+def owned_columns(rank: int) -> slice:
+    """The hidden columns that TP rank ``rank`` owns."""
+    owned = KERNEL_SHAPES["hidden_size"] // WORLD
+    return slice(owned * rank, owned * (rank + 1))
 
 
 def prepare_layer(model: torch.nn.Module, index: int):
@@ -194,7 +197,9 @@ def prepare_layer(model: torch.nn.Module, index: int):
         return reasons
     from tokenspeed_kernel.ops.model.ergo.monokernel import prepare_ergo_layer
 
-    fused = prepare_ergo_layer(MAX_ROWS, layer_tensors(model, index), WORLD)
+    fused = prepare_ergo_layer(
+        MAX_ROWS, layer_tensors(model, index), WORLD, model.mapping.attn.tp_rank
+    )
     return [NO_KERNEL] if fused is None else fused
 
 
@@ -240,6 +245,7 @@ class ErgoMonokernelState(MonokernelState):
         self,
         fused: dict[int, object],
         whole_rows: frozenset,
+        tp_group,
         group: dist.ProcessGroup,
         cpu_group: dist.ProcessGroup,
         rank: int,
@@ -252,10 +258,22 @@ class ErgoMonokernelState(MonokernelState):
         super().__init__(context.zeros(self.scratch_shape(fused), dtype=torch.int64))
         self.fused = fused
         self.whole_rows = whole_rows
+        # The TP8 group (Mapping's rank tuple) that gathers whole rows, and
+        # the CPU group where ranks meet after compiling a launch.
+        self.tp_group = tp_group
         self.cpu_group = cpu_group
         self.rank = rank
         self.bases = iris_group.bases.to(device)
         iris_group.finish_prepare()
+        # The launch binaries every rank has compiled: (layer, rows, chain).
+        self.compiled: set[tuple[int, int, int]] = set()
+        # The owned residual columns that the last launch wrote, while the
+        # next layer launches too. start_step resets it.
+        self.owned: torch.Tensor | None = None
+
+    def start_step(self) -> None:
+        super().start_step()
+        self.owned = None
 
     @staticmethod
     def scratch_shape(fused: dict[int, object]) -> tuple[int]:
@@ -280,6 +298,9 @@ class ErgoMonokernelLayer(MonokernelLayer):
         # This layer's packed launch, set after loading by
         # enable_decode_monokernels. None for a boundary layer.
         self.fused: object | None = None
+        # This rank's owned slice of the next layer's input norm gain (a view
+        # of the weight, so live weight updates reach it), set with fused.
+        self.next_gain: torch.Tensor | None = None
 
     def launch_chain(self, rows: int, ctx: ForwardContext) -> int | None:
         if self.fused is None or not takes_monokernels(rows, ctx):
@@ -298,22 +319,50 @@ class ErgoMonokernelLayer(MonokernelLayer):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The attention core with the regular code, then the post-attention
         half as one launch. ``next_norm`` is the next layer's input norm,
-        which the launch packed (``layer_tensors``)."""
-        from tokenspeed_kernel.ops.model.ergo.monokernel import ergo_layer_decode
+        whose owned slice the launch applies (``next_gain``)."""
+        from tokenspeed_kernel.ops.model.ergo.monokernel import (
+            ergo_layer_compile,
+            ergo_layer_decode,
+        )
+
+        from tokenspeed.runtime.distributed.comm_ops import all_gather
 
         state = self.monokernel_state
-        attended = self.attention.core(hidden_states, positions, ctx)
-        return ergo_layer_decode(
-            self.fused,
-            attended,
-            residual,
+        rows = hidden_states.shape[0]
+        z = self.attention.core(hidden_states, positions, ctx)
+        h = (
+            residual[:, owned_columns(state.rank)].contiguous()
+            if state.owned is None
+            else state.owned
+        )
+        h_out = torch.empty_like(h)
+        a_out = torch.empty_like(hidden_states)
+        operands = dict(
+            z=z,
+            h=h,
+            h_out=h_out,
+            a_out=a_out,
+            next_gain=self.next_gain,
             scratch=state.scratch,
             step=state.step,
             bases=state.bases,
-            rank=state.rank,
+            layer_index=self.layer_id,
             chain=chain,
-            whole_rows=state.returns_whole_rows(self.layer_id),
         )
+        key = (self.layer_id, rows, chain)
+        if key not in state.compiled:
+            # A launch traps when its peers' values do not come within about a
+            # minute, and a first launch compiles for longer on some ranks than
+            # on others: every rank compiles, then the ranks meet.
+            ergo_layer_compile(self.fused, **operands)
+            dist.barrier(group=state.cpu_group)
+            state.compiled.add(key)
+        ergo_layer_decode(self.fused, **operands)
+        if state.returns_whole_rows(self.layer_id):
+            state.owned = None
+            return all_gather(h_out, state.tp_group, dim=-1), a_out
+        state.owned = h_out
+        return residual, a_out
 
 
 def enable_decode_monokernels(model: torch.nn.Module) -> None:
@@ -330,6 +379,9 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
             unserved[index] = packed
         else:
             layer.fused = packed
+            layer.next_gain = model.layers[index + 1].attention_norm.weight[
+                owned_columns(model.mapping.attn.tp_rank)
+            ]
     if unserved:
         raise ValueError(unserved_error("Ergo", unserved))
     reserve_monokernel_heap(model)
@@ -365,7 +417,9 @@ def prepare_monokernel_state(
         return
     fused = launching_layers(model)
     whole_rows = whole_rows_layers(fused, model.layers_to_capture)
-    state = ErgoMonokernelState(fused, whole_rows, group, cpu_group, rank)
+    state = ErgoMonokernelState(
+        fused, whole_rows, model.mapping.attn.tp_group, group, cpu_group, rank
+    )
     for index in fused:
         model.layers[index].monokernel_state = state
     model.monokernel_state = state
@@ -379,6 +433,7 @@ __all__ = [
     "layer_reasons",
     "layer_tensors",
     "model_reasons",
+    "owned_columns",
     "prepare_layer",
     "prepare_monokernel_state",
     "reserve_monokernel_heap",
