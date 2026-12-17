@@ -50,8 +50,11 @@ def _unfused(
     return stream, F.rms_norm(stream, width, next_weight, EPS).to(torch.bfloat16)
 
 
-def _operands(rows, width, with_shared, seed, branch_dtype=torch.bfloat16):
-    # FP32 branch and shared rows stand for FP32 all-reduce outputs.
+def _operands(
+    rows, width, with_shared, seed, branch_dtype=torch.bfloat16, shared_dtype=None
+):
+    # FP32 branch and shared rows stand for FP32 all-reduce outputs. The shared
+    # rows default to the branch's dtype.
     generator = torch.Generator(device="cuda").manual_seed(seed)
 
     def normal(*shape, scale=1.0):
@@ -60,7 +63,8 @@ def _operands(rows, width, with_shared, seed, branch_dtype=torch.bfloat16):
     # Rows of very different magnitudes, as residual streams grow with depth.
     stream = normal(rows, width) * normal(rows, 1).abs().mul(40).add(0.1)
     branch = normal(rows, width, scale=3.0).to(branch_dtype)
-    shared = normal(rows, width, scale=0.5).to(branch_dtype) if with_shared else None
+    shared_dtype = branch_dtype if shared_dtype is None else shared_dtype
+    shared = normal(rows, width, scale=0.5).to(shared_dtype) if with_shared else None
     gains = [1 + normal(width, scale=0.2) for _ in range(3)]
     shared_weight = 1 + normal(width, scale=0.2) if with_shared else None
     scale = normal(width, scale=4.0)
@@ -72,10 +76,27 @@ def _operands(rows, width, with_shared, seed, branch_dtype=torch.bfloat16):
 @pytest.mark.parametrize("width", [8192, 3072, 1000])
 @pytest.mark.parametrize("rows", [0, 1, 7, 56, 129])
 @pytest.mark.parametrize("with_shared", [False, True])
-@pytest.mark.parametrize("branch_dtype", [torch.bfloat16, torch.float32])
-def test_matches_unfused_pytorch_boundary(rows, width, with_shared, branch_dtype):
+@pytest.mark.parametrize(
+    "branch_dtype, shared_dtype",
+    [
+        (torch.bfloat16, torch.bfloat16),
+        # Ergo decode with the joint FP32 all-reduce: both FP32.
+        (torch.float32, torch.float32),
+        # Ergo prefill and decode above the joint reduction's row limit: an FP32
+        # routed sum with BF16 shared rows.
+        (torch.float32, torch.bfloat16),
+    ],
+)
+def test_matches_unfused_pytorch_boundary(
+    rows, width, with_shared, branch_dtype, shared_dtype
+):
     operands = _operands(
-        rows, width, with_shared, seed=rows * 7 + width, branch_dtype=branch_dtype
+        rows,
+        width,
+        with_shared,
+        seed=rows * 7 + width,
+        branch_dtype=branch_dtype,
+        shared_dtype=shared_dtype,
     )
     got_stream, got_next = rms_norm_gated_residual(*operands, EPS)
     want_stream, want_next = _unfused(*operands)
