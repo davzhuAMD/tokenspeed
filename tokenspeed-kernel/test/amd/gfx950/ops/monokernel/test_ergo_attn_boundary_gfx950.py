@@ -128,6 +128,18 @@ def _reduced(partials: torch.Tensor, present) -> torch.Tensor:
     return b
 
 
+def _whole_rows(own_columns: torch.Tensor, present) -> torch.Tensor:
+    """Every process's owned columns ``[rows, 1024]`` gathered into whole
+    ``[rows, 8192]`` rows; the columns of ranks no process runs stay zero."""
+    parts = [torch.empty_like(own_columns) for _ in range(dist.get_world_size())]
+    dist.all_gather(parts, own_columns)
+    whole = torch.zeros(own_columns.size(0), HIDDEN)
+    for process, part in enumerate(parts):
+        rank = process if present is None else present[process]
+        whole[:, rank * OWNED : (rank + 1) * OWNED] = part
+    return whole
+
+
 def _worker(me: int, port: int, rows: int, present) -> None:
     """``present``: None for the whole TP8 group, one process a rank; or the
     rank programs that run (process ``me`` runs ``present[me]``) in a
@@ -203,6 +215,9 @@ def _worker(me: int, port: int, rows: int, present) -> None:
                 **extern_compile_options(),
             )
             torch.cuda.synchronize()
+            # The peers' puts into this rank's next input land by the time
+            # every rank's kernel is done.
+            dist.barrier()
             b = _reduced(partials, model)
             want_stream, want_next = rms_norm_gated_residual(
                 h.to(device),
@@ -222,10 +237,17 @@ def _worker(me: int, port: int, rows: int, present) -> None:
             size = (branch_coef * post_gain * rstd * b.float()).abs() + (
                 stream_coef * h
             ).abs()
-            got_stream = torch.zeros(rows, HIDDEN)
-            for row in range(rows):
-                hp = payloads(scratch, plan, "hp", OWNED, tag, row=row)
-                got_stream[row, own] = hp.view(torch.float32).cpu()
+            got_stream = _whole_rows(
+                torch.stack(
+                    [
+                        payloads(scratch, plan, "hp", OWNED, tag, row=row)
+                        .view(torch.float32)
+                        .cpu()
+                        for row in range(rows)
+                    ]
+                ),
+                present,
+            )
             err = (got_stream[:, own] - want_stream[:, own]).abs()
             assert torch.all(err <= 2**-20 * size[:, own] + 1e-30), float(
                 (err / size[:, own]).max()

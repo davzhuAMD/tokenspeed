@@ -137,6 +137,18 @@ def _sums(partials: torch.Tensor, present) -> tuple[torch.Tensor, torch.Tensor]:
     return total[0], total[1]
 
 
+def _whole_rows(own_columns: torch.Tensor, present) -> torch.Tensor:
+    """Every process's owned columns ``[rows, 1024]`` gathered into whole
+    ``[rows, 8192]`` rows; the columns of ranks no process runs stay zero."""
+    parts = [torch.empty_like(own_columns) for _ in range(dist.get_world_size())]
+    dist.all_gather(parts, own_columns)
+    whole = torch.zeros(own_columns.size(0), HIDDEN)
+    for process, part in enumerate(parts):
+        rank = process if present is None else present[process]
+        whole[:, rank * OWNED : (rank + 1) * OWNED] = part
+    return whole
+
+
 def _worker(me: int, port: int, rows: int, present) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
@@ -179,17 +191,19 @@ def _worker(me: int, port: int, rows: int, present) -> None:
                     copy,
                     True,
                 )
-            for row in range(rows):
                 # The absent ranks' columns of the next input: zero words (the
                 # stand-ins write word regions only for Muse Spark's names).
-                fill_words(
-                    scratch,
-                    plan,
-                    "xnext",
-                    torch.zeros(HIDDEN // 2, dtype=torch.int32, device=device),
-                    row=row,
-                    copy=copy,
-                )
+                # Real peers' puts fill them; a host write could race those.
+                for row in range(rows):
+                    fill_words(
+                        scratch,
+                        plan,
+                        "xnext",
+                        torch.zeros(HIDDEN // 2, dtype=torch.int32, device=device),
+                        row=row,
+                        copy=copy,
+                    )
+            for row in range(rows):
                 # red2: what every source rank put into this owner.
                 fill(
                     scratch,
@@ -229,6 +243,9 @@ def _worker(me: int, port: int, rows: int, present) -> None:
                 **extern_compile_options(),
             )
             torch.cuda.synchronize()
+            # The peers' puts into this rank's next input land by the time
+            # every rank's kernel is done.
+            dist.barrier()
             shared, routed = _sums(partials, model)
             want_stream, want_next = (
                 x.cpu()
@@ -261,8 +278,7 @@ def _worker(me: int, port: int, rows: int, present) -> None:
                 * (a.float().abs() + q.float().abs())
             )
             bound = step_carried + 2**-20 * size
-            got_stream = torch.zeros(rows, HIDDEN)
-            got_stream[:, own] = h_out.cpu()
+            got_stream = _whole_rows(h_out.cpu(), present)
             err = (got_stream[:, own] - want_stream[:, own]).abs()
             assert torch.all(err <= bound[:, own]), float((err / bound[:, own]).max())
             got_next = torch.stack(
