@@ -2974,6 +2974,44 @@ FP8 conversion. A wave skips the rescale when none of its rows moved. Empty
 asm statements keep LLVM from moving each cluster's results across cluster
 barriers.
 
+### gfx950 GQA prologue
+
+`gluon_gqa_prologue_gfx950` (`attention/gqa_prologue.py`) serves
+`attention.gqa_prologue` for BF16 heads (Ergo's decode and prefill
+prologue): the per-head Q/K RMSNorm, RoPE, and the K/V cache write.
+
+#### Contract
+
+- Heads of 64, 128 or 256; no norm or a norm whose heads round to BF16
+  before the rotation (`materialized_qk_norm`); whole-head NEOX or GPT-J RoPE
+  from an FP32 table, or none; native BF16 or unit-scale FP8 caches;
+  the query returned in its own dtype; optional returned keys. Other requests
+  (a norm that rounds after the rotation, partial or multimodal RoPE, scaled,
+  FP4 or MXFP8 caches, FP8 queries) keep the Triton or composite solution.
+- Bit for bit the Triton kernel's bytes: each head's mean square sums in the
+  per-head norm kernel's order (column `c` in lane `c % 64` of wave
+  `c // 64`, a wave tree, then the waves' sums), the normalized head rounds
+  before `fma(x1, cos, -(x2 * sin))` and `fma(x2, cos, x1 * sin)`, and the
+  cache rows are the rotated keys and the values in the cache's dtype.
+- Token counts are runtime arguments in two token buckets (2 tokens a
+  program for 128-wide heads up to 512 tokens, 8 above), and the cache
+  pointers are not specialized, so a KV arena past 2 GiB reuses the small
+  arena's binary. Startup warmup compiles both buckets, with and without
+  returned keys.
+
+#### Algorithm
+
+A program handles one head of a token bucket. Its tokens sit in the waves and
+registers the one-row reduction leaves free, so all of them reduce at once
+with that row's order, and the per-token scale needs no data movement to the
+pair layout that rotates the head (a GPT-J pair, or two, a lane: one 32-bit
+load and store a lane). Key programs load their slots first and write the
+rotated keys and the values straight into the cache. Without a serial
+per-token reduction, small programs win: on MI350X (CUDA graph, Ergo's 8 query
+heads and 1 KV head of 128), 2 tokens a program take 2.1-3.4 us from 7 to 448
+tokens, 0.45-0.85x the Triton kernel's time, and 8 tokens a program take
+4.8-34 us from 1024 to 16384 prefill tokens (0.45-0.79x).
+
 ### gfx950 MHA decode
 
 `gluon_mha_decode_gfx950` computes paged MHA decode with grouped-query
@@ -3958,6 +3996,31 @@ Taking over the A4W4 prep saves its launch but puts the sort after the
 routing, on the router's critical path, which gives back part of the saved
 launch.
 
+### gfx950 FP32 sigmoid router selection
+
+`gluon_sigmoid_bias_topk_fp32_gfx950` (`moe/sigmoid_bias_topk_fp32.py`)
+serves `sigmoid_bias_topk_fp32`, Ergo's router after its FP32 logits GEMM.
+
+#### Contract
+
+- Same arguments, checks and outputs as the portable Triton kernel
+  (`tokenspeed_kernel/ops/moe/_triton/sigmoid_bias_topk_fp32.py`): FP32
+  `[tokens, experts]` logits with contiguous rows (any row stride), an FP32
+  bias, `topk` a power of two up to 16; weights in the requested dtype and
+  int64 ids, slots in descending biased score with ties to the lower id.
+- Bit for bit the Triton kernel's result (and on ROCm the torch ops'): the
+  same libdevice `exp` and IEEE division for the sigmoid, the same selection
+  passes, the adjacent pairwise sum, no FMA contraction.
+- The token count is the grid size; the expert count and `topk` are
+  compile-time constants.
+
+#### Algorithm
+
+One wave selects one row, each lane holding consecutive experts, so every
+reduction stays inside the wave. Slot `s` lives in lane `s`, so each lane
+divides one weight. On MI350X (CUDA graph, 256 experts, top-8) it runs at
+0.97-1.00x the Triton kernel's time from 7 to 448 rows, 3.2-3.4 us.
+
 ### gfx950 softmax top-k routing
 
 `gluon_softmax_topk_gfx950` serves `moe_topk(score_function="softmax")`
@@ -4678,6 +4741,34 @@ on its inputs. The kernel is modified from sgl-amd-mono (Apache License
 2.0); see `THIRDPARTYNOTICES`.
 
 ## Residual
+
+### gfx950 output-gain RMSNorm boundary
+
+`gluon_rms_norm_gated_residual_gfx950` (`residual/rms_gated_boundary.py`)
+serves `rms_norm_gated_residual`, Ergo's layer boundary: the optional
+shared-expert norm and BF16 add, the branch norm, the FP32 gated residual,
+and the next input's norm.
+
+#### Contract
+
+- Same arguments, checks and outputs as the portable Triton kernel
+  (`tokenspeed_kernel/ops/residual/_triton/rms_gated_boundary.py`): an FP32
+  stream, a BF16 or FP32 branch and optional shared rows (FP32 rows round to
+  BF16 first), FP32 gains and gate coefficients, any width.
+- Bit for bit the Triton kernel's result, and so the unfused ROCm torch ops':
+  the same rounding points, no FMA contraction, and the same summation order
+  for each mean square (thread `t` of 256 adds columns `1024 j + 4 t + v` in
+  `(j, v)` order, each wave folds with shuffle-down offsets 32 to 1, then
+  waves 2 and 3 fold into 0 and 1, and 1 into 0).
+- The row count is the grid size; the width is a compile-time constant.
+
+#### Algorithm
+
+One program of four waves normalizes one row. The row's operands and every
+gain and coefficient load before the first reduction, and the three mean
+squares each meet across waves through one LDS exchange. On MI350X (CUDA
+graph, 8192 wide) it runs at 0.87-1.04x the Triton kernel's time from 7 to
+448 rows, 3.7-4.8 us at 7 rows and 10-16 us at 448.
 
 ### gfx950 Kimi K3 AttnRes
 

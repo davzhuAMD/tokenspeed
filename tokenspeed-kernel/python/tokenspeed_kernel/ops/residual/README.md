@@ -86,7 +86,9 @@ after the normalization, in FP32, as `F.rms_norm` applies them. Each mean
 square adds its squares in the order of PyTorch's vectorized FP32 RMSNorm on
 ROCm (256 threads of 4-value vectors, a wave64 shuffle tree, then a halving
 tree over the four waves), so ROCm results equal the unfused torch ops bit
-for bit. Products and sums round separately (no FMA contraction).
+for bit. Products and sums round separately (no FMA contraction). On gfx950
+the Gluon solution `gluon_rms_norm_gated_residual_gfx950` serves it with the
+same order and rounding points, so its bits equal the Triton kernel's.
 
 ## Engram gate
 

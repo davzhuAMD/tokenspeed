@@ -585,6 +585,42 @@ if platform.is_amd:
 
 
 if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx950.moe import (
+        launch_gluon_sigmoid_bias_topk_fp32_gfx950,
+    )
+
+    @register_kernel(
+        "moe",
+        "sigmoid_bias_topk_fp32",
+        name="gluon_sigmoid_bias_topk_fp32_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures("router_logits", "dense", {torch.float32}),
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_sigmoid_bias_topk_fp32_gfx950(
+        router_logits: torch.Tensor,
+        correction_bias: torch.Tensor,
+        topk: int,
+        routed_scaling_factor: float,
+        weights_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Select FP32 sigmoid-scored experts in one wave a row, bit for bit
+        the portable Triton kernel's result."""
+        return launch_gluon_sigmoid_bias_topk_fp32_gfx950(
+            router_logits,
+            correction_bias,
+            topk,
+            routed_scaling_factor,
+            weights_dtype,
+        )
+
+
+if platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp4_gemm import (
         A4W4PreparedRouting,
     )
