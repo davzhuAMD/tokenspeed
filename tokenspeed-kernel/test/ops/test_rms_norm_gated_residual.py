@@ -41,6 +41,7 @@ def _unfused(
     width = (stream.size(1),)
     branch = branch.to(torch.bfloat16)
     if shared is not None:
+        shared = shared.to(torch.bfloat16)
         branch = branch + F.rms_norm(shared.float(), width, shared_weight, EPS).to(
             torch.bfloat16
         )
@@ -50,6 +51,7 @@ def _unfused(
 
 
 def _operands(rows, width, with_shared, seed, branch_dtype=torch.bfloat16):
+    # FP32 branch and shared rows stand for FP32 all-reduce outputs.
     generator = torch.Generator(device="cuda").manual_seed(seed)
 
     def normal(*shape, scale=1.0):
@@ -58,7 +60,7 @@ def _operands(rows, width, with_shared, seed, branch_dtype=torch.bfloat16):
     # Rows of very different magnitudes, as residual streams grow with depth.
     stream = normal(rows, width) * normal(rows, 1).abs().mul(40).add(0.1)
     branch = normal(rows, width, scale=3.0).to(branch_dtype)
-    shared = normal(rows, width, scale=0.5).to(torch.bfloat16) if with_shared else None
+    shared = normal(rows, width, scale=0.5).to(branch_dtype) if with_shared else None
     gains = [1 + normal(width, scale=0.2) for _ in range(3)]
     shared_weight = 1 + normal(width, scale=0.2) if with_shared else None
     scale = normal(width, scale=4.0)

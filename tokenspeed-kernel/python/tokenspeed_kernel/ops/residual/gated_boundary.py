@@ -184,7 +184,8 @@ def rms_norm_gated_residual(
     In FP32, with every product and sum rounded separately::
 
         branch = bf16(branch)
-        branch = bf16(branch + bf16(rms_norm(shared) * shared_weight))  # with shared
+        shared = bf16(shared)  # with shared
+        branch = bf16(branch + bf16(rms_norm(shared) * shared_weight))
         new_stream = branch_coefficient * (rms_norm(branch) * branch_weight)
                      + stream_coefficient * stream
         next_input = bf16(rms_norm(new_stream) * next_weight)
@@ -198,8 +199,8 @@ def rms_norm_gated_residual(
         stream: FP32 residual stream ``[rows, width]``.
         branch: Branch output ``[rows, width]``, BF16 or FP32. FP32 rows
             round to BF16 first, as ``.to(torch.bfloat16)`` would.
-        shared: BF16 rows ``[rows, width]`` normalized and added to the branch
-            in BF16 before its norm, or None.
+        shared: Rows ``[rows, width]``, BF16 or FP32 (rounded to BF16 first),
+            normalized and added to the branch in BF16 before its norm, or None.
         shared_weight: FP32 gain ``[width]`` of the ``shared`` norm; None
             exactly when ``shared`` is None.
         branch_weight: FP32 gain ``[width]`` of the branch norm.

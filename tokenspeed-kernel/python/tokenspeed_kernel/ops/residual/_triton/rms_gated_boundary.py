@@ -98,8 +98,11 @@ def _rms_norm_gated_residual_kernel(
         .to(tl.float32)
     )
     if HAS_SHARED:
-        shared = tl.load(shared_ptr + row + offsets, mask=mask, other=0.0).to(
-            tl.float32
+        # FP32 shared rows round to BF16 first, as a BF16 all-reduce would.
+        shared = (
+            tl.load(shared_ptr + row + offsets, mask=mask, other=0.0)
+            .to(tl.bfloat16)
+            .to(tl.float32)
         )
         rstd = tl.rsqrt(_ordered_mean_square(shared, width, ITERS) + eps)
         weight = tl.load(shared_weight_ptr + offsets, mask=mask, other=0.0)
@@ -159,9 +162,10 @@ def triton_rms_norm_gated_residual(
     if (shared is None) != (shared_weight is None):
         raise ValueError("shared rows and their norm weight come together")
     if shared is not None and (
-        shared.shape != stream.shape or shared.dtype != torch.bfloat16
+        shared.shape != stream.shape
+        or shared.dtype not in (torch.bfloat16, torch.float32)
     ):
-        raise ValueError("the shared rows must be BF16 with the stream's shape")
+        raise ValueError("the shared rows must be BF16 or FP32 with the stream's shape")
     for name, vector in (
         ("shared_weight", shared_weight),
         ("branch_weight", branch_weight),
