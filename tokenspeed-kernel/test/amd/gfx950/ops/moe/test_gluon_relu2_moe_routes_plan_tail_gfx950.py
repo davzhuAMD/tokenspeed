@@ -42,12 +42,20 @@ GLOBAL_EXPERTS, LOCAL_EXPERTS, TOP_K, HIDDEN = 256, 32, 8, 8192
 
 
 def _ids(tokens, start, seed):
+    """Four local and four remote experts a token, in a random slot order, so
+    every step mixes routes that are placed and routes whose rows are zeroed."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
-    scores = torch.rand(tokens, GLOBAL_EXPERTS, generator=gen, device="cuda")
-    # Half of the routes on this rank, so every step mixes local and
-    # nonlocal routes.
-    scores[:, start : start + LOCAL_EXPERTS] += 0.5
-    return scores.topk(TOP_K, dim=1).indices.to(torch.int32).contiguous()
+    local = torch.rand(tokens, LOCAL_EXPERTS, generator=gen, device="cuda")
+    local = local.argsort(dim=1)[:, : TOP_K // 2] + start
+    others = torch.tensor(
+        [e for e in range(GLOBAL_EXPERTS) if not start <= e < start + LOCAL_EXPERTS],
+        device="cuda",
+    )
+    remote = torch.rand(tokens, others.numel(), generator=gen, device="cuda")
+    remote = others[remote.argsort(dim=1)[:, : TOP_K // 2]]
+    order = torch.rand(tokens, TOP_K, generator=gen, device="cuda").argsort(dim=1)
+    ids = torch.cat((local, remote), dim=1).gather(1, order)
+    return ids.to(torch.int32).contiguous()
 
 
 @pytest.mark.parametrize("start", [0, 96, 224])
@@ -66,6 +74,5 @@ def test_partial_steps_match_triton(start):
         assert torch.equal(sorted_routes[:placed], ref_sorted[:placed]), tokens
         expert = ids.reshape(-1).long() - start
         nonlocal_rows = (expert < 0) | (expert >= LOCAL_EXPERTS)
-        assert nonlocal_rows.any() and not nonlocal_rows.all(), tokens
         assert not out[nonlocal_rows].any(), tokens
         assert torch.equal(out[nonlocal_rows], ref_out[nonlocal_rows]), tokens
