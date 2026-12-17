@@ -33,6 +33,7 @@ from torch import nn
 from tokenspeed.runtime.configs.ergo_config import ErgoConfig
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_all_reduce_outputs,
+    all_reduce,
     can_acquire_all_reduce_outputs,
     prepare_all_reduce_buffers,
 )
