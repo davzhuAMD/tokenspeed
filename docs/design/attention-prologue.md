@@ -215,9 +215,11 @@ them rounded once.
 A model whose normalized Q/K must round to the activation dtype before rotation
 passes `HeadNorm(round_before_rope=True)` as `PagedAttention.qk_norm`. Only a
 solution with the `materialized_qk_norm` feature serves it: the composite one,
-through its separate normalization step, and the Triton one, which sums each
-head's statistic in the per-head norm kernel's order and rounds the normalized
-heads before rotating, so the two produce the same bytes. An override naming
+through its separate normalization step, and the Triton and gfx950 Gluon ones,
+which sum each head's statistic in the per-head norm kernel's order and round
+the normalized heads before rotating, so they produce the same bytes. A norm
+that rounds only after the rotation (trait `fused_qk_norm`) sums its statistic
+in the Triton kernel's tile order, which the Gluon kernel declines. An override naming
 another fails rather than drop that rounding point. Norm-module pairs keep their current
 selection, and models still never normalize heads themselves.
 
@@ -459,6 +461,7 @@ The following table compares the GQA prologue solutions by kernel and coverage:
 | `triton` | one launch over tiles of one head, with RoPE lookup and KV packing in the kernel | AMD and NVIDIA, native, FP8 or FP4 caches. FP4 supports inline and separate scales. |
 | `triton` (`triton_relative_gqa_prologue`) | relative head steps and the K/V store in `rel_mha_head_norms`' launch, whose K and V programs first convolve their rows over a decode batch; past 128 tokens the clipped relative heads go through one GEMM | relative head steps, no RoPE, native caches of the activation dtype, K/V convolutions of decode batches |
 | `composite` | `qk_rmsnorm`, `embedding.rope`, then the cache store; or `inkling_ring_sconv` per K/V stream, `rel_mha_head_norms`, then the cache store | everything. Rounds between steps. Serves Ascend, MXFP8 GQA, and K/V convolutions of extend batches. |
+| `gluon` (`gluon_gqa_prologue_gfx950`) | the `triton` kernel's steps in one gfx950 launch over tiles of one head, every token of a tile reduced at once in the per-head norm kernel's order | gfx950, BF16 heads of 64, 128 or 256, no norm or a materialized one, whole-head NEOX or GPT-J RoPE or none, native BF16 or unit-scale FP8 caches, the query in its own dtype; the `triton` kernel's bytes |
 
 The tiled Triton kernel beats the CUDA `embedding.rope` with its fused K/V
 store at every size measured (1 to 8192 tokens, 64 to 512 wide heads), so no
@@ -508,8 +511,8 @@ Register it under `("attention", "gqa_prologue")` or
 it rounds like the solutions it competes with. Add a test that compares it
 with them byte for byte over those cases, and one that shows it declines the
 rest. A trait the kernel does not declare admits every value, so declare each
-behavioral trait (`has_norm`, `relative_norm`, `kv_conv`, `mrope`, `return_kv`,
-`expanded`, and the rest)
+behavioral trait (`has_norm`, `fused_qk_norm`, `relative_norm`, `kv_conv`,
+`mrope`, `return_kv`, `expanded`, and the rest)
 the kernel does not implement for every value. An `override` naming a kernel
 this platform cannot run, or whose traits exclude the request, raises.
 

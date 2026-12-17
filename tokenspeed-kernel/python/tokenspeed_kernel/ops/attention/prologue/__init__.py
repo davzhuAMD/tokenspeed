@@ -182,6 +182,8 @@ def gqa_prologue(
         "head_dim": head_dim,
         "token_heads": num_tokens * num_q_heads,
         "has_norm": isinstance(norm, HeadNorm),
+        # A norm whose heads stay unrounded until after the rotation.
+        "fused_qk_norm": isinstance(norm, HeadNorm) and not norm.round_before_rope,
         "relative_norm": isinstance(norm, RelativeHeadNorm),
         "kv_conv": _kv_conv_trait(norm),
         "kv_format": cache.format.value,
@@ -500,4 +502,5 @@ __all__ = [
 # Backend registration (side-effect imports)
 import tokenspeed_kernel.ops.attention.prologue.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.prologue.composite  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.prologue.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.prologue.triton  # noqa: E402,F401

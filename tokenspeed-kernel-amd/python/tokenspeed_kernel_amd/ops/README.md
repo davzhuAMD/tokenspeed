@@ -2974,6 +2974,44 @@ FP8 conversion. A wave skips the rescale when none of its rows moved. Empty
 asm statements keep LLVM from moving each cluster's results across cluster
 barriers.
 
+### gfx950 GQA prologue
+
+`gluon_gqa_prologue_gfx950` (`attention/gqa_prologue.py`) serves
+`attention.gqa_prologue` for BF16 heads (Ergo's decode and prefill
+prologue): the per-head Q/K RMSNorm, RoPE, and the K/V cache write.
+
+#### Contract
+
+- Heads of 64, 128 or 256; no norm or a norm whose heads round to BF16
+  before the rotation (`materialized_qk_norm`); whole-head NEOX or GPT-J RoPE
+  from an FP32 table, or none; native BF16 or unit-scale FP8 caches;
+  the query returned in its own dtype; optional returned keys. Other requests
+  (a norm that rounds after the rotation, partial or multimodal RoPE, scaled,
+  FP4 or MXFP8 caches, FP8 queries) keep the Triton or composite solution.
+- Bit for bit the Triton kernel's bytes: each head's mean square sums in the
+  per-head norm kernel's order (column `c` in lane `c % 64` of wave
+  `c // 64`, a wave tree, then the waves' sums), the normalized head rounds
+  before `fma(x1, cos, -(x2 * sin))` and `fma(x2, cos, x1 * sin)`, and the
+  cache rows are the rotated keys and the values in the cache's dtype.
+- Token counts are runtime arguments in two token buckets (2 tokens a
+  program for 128-wide heads up to 512 tokens, 8 above), and the cache
+  pointers are not specialized, so a KV arena past 2 GiB reuses the small
+  arena's binary. Startup warmup compiles both buckets, with and without
+  returned keys.
+
+#### Algorithm
+
+A program handles one head of a token bucket. Its tokens sit in the waves and
+registers the one-row reduction leaves free, so all of them reduce at once
+with that row's order, and the per-token scale needs no data movement to the
+pair layout that rotates the head (a GPT-J pair, or two, a lane: one 32-bit
+load and store a lane). Key programs load their slots first and write the
+rotated keys and the values straight into the cache. Without a serial
+per-token reduction, small programs win: on MI350X (CUDA graph, Ergo's 8 query
+heads and 1 KV head of 128), 2 tokens a program take 2.1-3.4 us from 7 to 448
+tokens, 0.45-0.85x the Triton kernel's time, and 8 tokens a program take
+4.8-34 us from 1024 to 16384 prefill tokens (0.45-0.79x).
+
 ### gfx950 MHA decode
 
 `gluon_mha_decode_gfx950` computes paged MHA decode with grouped-query
