@@ -68,17 +68,25 @@ from test_ergo_attn_boundary_gfx950 import _plan as attn_plan  # noqa: E402
 from test_ergo_attn_boundary_gfx950 import boundary_kernel as attn_kernel  # noqa: E402
 from test_ergo_ffn_boundary_gfx950 import _plan as ffn_plan  # noqa: E402
 from test_ergo_ffn_boundary_gfx950 import boundary_kernel as ffn_kernel  # noqa: E402
+from test_ergo_oproj_boundary_gfx950 import _plan as oproj_plan  # noqa: E402
+from test_ergo_oproj_boundary_gfx950 import (  # noqa: E402
+    oproj_boundary_kernel,
+)
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
 )
 from tokenspeed_kernel.ops.communication.iris import create_iris_state  # noqa: E402
+from tokenspeed_kernel.ops.gemm import mm  # noqa: E402
 from tokenspeed_kernel.ops.residual import rms_norm_gated_residual  # noqa: E402
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import LAYER_SLOTS  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
+    bf16_tiles,
+)
 
-HIDDEN, OWNED, WORLD, EPS = 8192, 1024, 8, 1e-12
-ROWS = (7, 14)
+HIDDEN, OWNED, WORLD, EPS, ATTN = 8192, 1024, 8, 1e-12, 1024
+ROWS = {"attn": (7, 14), "ffn": (7, 14), "oproj": (7,)}
 LAUNCHES = 10
 REPLAYS = 100
 
@@ -152,7 +160,23 @@ def _stage_worker(me: int, rows: int, kind: str, ctx, group, out: list) -> None:
     def vec():
         return (1 + 0.2 * torch.randn(HIDDEN, generator=g))[own].contiguous().to(device)
 
-    if kind == "attn":
+    if kind == "oproj":
+        # o_proj and the attention boundary in one launch; the host stands
+        # in for attention's z.
+        plan, kernel = oproj_plan(rows), oproj_boundary_kernel
+        z = torch.randn(rows, ATTN, generator=g).bfloat16()
+        w = (torch.randn(HIDDEN, ATTN, generator=g) / ATTN**0.5).bfloat16()
+        sources = [("z", (0,), z.view(torch.int32))]
+        stream = (4 * torch.randn(rows, OWNED, generator=g)).to(device)
+        args = (
+            bf16_tiles(w.to(device)),
+            stream,
+            vec(),
+            gate[own].to(device),
+            carry[own].to(device),
+            vec(),
+        )
+    elif kind == "attn":
         plan, kernel = attn_plan(rows), attn_kernel
         partial = (2 * torch.randn(rows, WORLD * OWNED, generator=g)).bfloat16()
         sources = [("red", (0, 1), partial.view(torch.int32))]
@@ -202,7 +226,7 @@ def _stage_worker(me: int, rows: int, kind: str, ctx, group, out: list) -> None:
 def _regular_worker(me: int, rows: int, kind: str, state, out: list) -> None:
     device = torch.device(f"cuda:{me}")
     dtype = state.dtype
-    width = 1 if kind == "attn" else 2
+    width = 2 if kind == "ffn" else 1
     g = torch.Generator().manual_seed(4321 + rows)
     scale = 4 * torch.randn(HIDDEN, generator=g)
     gate = scale.sigmoid().to(device)
@@ -227,12 +251,20 @@ def _regular_worker(me: int, rows: int, kind: str, state, out: list) -> None:
     stream = (30 * torch.randn(rows, HIDDEN, generator=g)).to(device)
     gains = [vec() for _ in range(3)]
 
+    z = torch.randn(rows, ATTN, generator=g).bfloat16().to(device)
+    w = (torch.randn(HIDDEN, ATTN, generator=g) / ATTN**0.5).bfloat16().to(device)
+
     def fill():
         x.copy_(partial)
 
     def launch():
-        reduced = state.all_reduce(x, safe=False)
-        if kind == "attn":
+        if kind == "oproj":
+            # The regular chain: the decode GEMM's BF16 partial, then the
+            # all-reduce in place and the boundary.
+            reduced = state.all_reduce(mm(z, w).unsqueeze(0), safe=False)
+        else:
+            reduced = state.all_reduce(x, safe=False)
+        if kind in ("attn", "oproj"):
             rms_norm_gated_residual(
                 stream, reduced[0], None, None, gains[0], gate, carry, gains[1], EPS
             )
@@ -267,20 +299,20 @@ def _worker(me: int, port: int, path: str, kind: str, results) -> None:
         if path == "stage":
             ctx = get_or_create_context(heap_size=256 << 20)
             group = IrisGroup(ctx, dist.group.WORLD, me, device)
-            for rows in ROWS:
+            for rows in ROWS[kind]:
                 _stage_worker(me, rows, kind, ctx, group, times)
         else:
-            width = 1 if kind == "attn" else 2
+            width = 2 if kind == "ffn" else 1
             state = create_iris_state(
                 group=dist.group.WORLD,
                 rank_in_group=me,
                 staged_max_numel=width * 16 * HIDDEN,
                 producer_direct_max_numel=0,
-                dtype=torch.bfloat16 if kind == "attn" else torch.float32,
+                dtype=torch.float32 if kind == "ffn" else torch.bfloat16,
                 heap_size=None,
                 device=device,
             )
-            for rows in ROWS:
+            for rows in ROWS[kind]:
                 _regular_worker(me, rows, kind, state, times)
         gathered = [torch.empty(len(times), dtype=torch.float64) for _ in range(WORLD)]
         dist.all_gather(gathered, torch.tensor(times, dtype=torch.float64))
@@ -310,12 +342,13 @@ def main() -> None:
                     join=True,
                 )
         for kind in kinds:
-            for i, rows in enumerate(ROWS):
+            for i, rows in enumerate(ROWS[kind]):
                 stage = results[("stage", kind)][i]
                 regular = results[("regular", kind)][i]
                 print(
                     f"BENCH8 {kind} boundary rows={rows}: stage {max(stage):.2f} us | "
-                    f"regular Iris all-reduce + rms_norm_gated_residual "
+                    f"regular {'mm + ' if kind == 'oproj' else ''}"
+                    f"Iris all-reduce + rms_norm_gated_residual "
                     f"{max(regular):.2f} us (8 ranks, max over ranks)",
                     flush=True,
                 )
