@@ -1,0 +1,39 @@
+# Ergo decode monokernel
+
+This directory holds the Ergo op: the post-attention half of each MoE decoder
+layer as one launch. The design and its invariants are in
+[`docs/design/monokernel.md`](../../../../../../../docs/design/monokernel.md).
+The general API, how a runtime seam calls the ops, and the steps to add a
+model are in the
+[Qwen4-Exp ops' README](../../qwen4_exp/monokernel/README.md). The gfx950
+kernel, its stages and its placement are in
+[`gfx950/monokernel/ergo/layer.py`](../../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/monokernel/ergo/layer.py).
+
+## The ops
+
+Every launch runs on all 8 ranks of the TP8 group at once (the routed experts
+EP8), and the ranks exchange values through the Iris symmetric heap
+(`bases`). Attention runs on the regular path before the launch.
+
+| Op | Packs or runs |
+|---|---|
+| `prepare_ergo_layer(max_rows, tensors, world, rank)` | Packs one layer of one rank from the regular modules' tensors (by role; the experts in checkpoint layout, read in place). Returns `None` when no kernel serves `max_rows` and `world` on this platform. |
+| `ergo_layer_compile(layer, *, ...)` | Compiles a launch for its operands without running it. A launch polls its peers for about a minute before it traps, so every rank compiles each launch shape before any rank launches it. |
+| `ergo_layer_decode(layer, *, z, h, h_out, a_out, next_gain, scratch, step, bases, layer_index, chain)` | One step for the rows of one or two requests (a decode row each, or a DSpark verify's `chain` tokens). `z` is the rank's attention output, `h` / `h_out` its owned FP32 residual columns, `a_out` the next layer's whole BF16 input, normed with `next_gain`. |
+
+The caller owns the values that every launch of a step shares:
+
+- The mailbox scratch buffer, of at least each packed layer's
+  `scratch_pairs` int64 pairs, at the same offset of the Iris symmetric heap
+  on every rank. Nothing clears it.
+- The device step counter, which changes once per forward inside the CUDA
+  graph. The launches of one forward alternate the parity of `layer_index`
+  (the peer regions' copy), across forwards too: an even count of layers
+  launches every step.
+
+## Tests
+
+- `tokenspeed-kernel/test/amd/gfx950/ops/monokernel/test_ergo_layer_gfx950.py`:
+  the launch on 8 ranks against the regular path, stage by stage.
+- `test_ergo_layer_ops_gfx950.py` in the same directory: the packing and the
+  ops' launch against the vendor launch.
