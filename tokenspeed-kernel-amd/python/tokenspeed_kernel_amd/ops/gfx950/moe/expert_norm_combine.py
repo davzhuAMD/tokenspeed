@@ -38,6 +38,7 @@ agree bitwise:
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel_amd._extern import extern_compile_options, wave_uniform_i32
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 
 __all__ = ["launch_gluon_expert_norm_combine_gfx950"]
@@ -78,6 +79,12 @@ def _row_layout(vec):
     return gl.BlockedLayout([vec], [_WAVE], [_NUM_WARPS], [0])
 
 
+@gluon.constexpr_function
+def _slot_layout(slots):
+    """All of a token's ``slots`` ids or weights in every thread."""
+    return gl.BlockedLayout([slots], [_WAVE], [_NUM_WARPS], [0])
+
+
 @gluon.jit(launch_metadata=_launch_metadata)
 def gluon_expert_norm_combine_gfx950(
     Routes,
@@ -92,6 +99,7 @@ def gluon_expert_norm_combine_gfx950(
     TOP_K: gl.constexpr,
     BLOCK: gl.constexpr,
     VEC: gl.constexpr,
+    SLOTS: gl.constexpr,
 ):
     """Program ``t``: the FP32 weighted sum of token ``t``'s local routes.
 
@@ -104,9 +112,22 @@ def gluon_expert_norm_combine_gfx950(
     token = gl.program_id(0).to(gl.int64)
     col = gl.arange(0, BLOCK, layout=layout)
     total = gl.full([BLOCK], 0, gl.float32, layout)
-    for slot in range(TOP_K):
+    # The token's ids and weights load together before its first slot, so
+    # the slots do not each wait for a scalar load. Every thread holds all
+    # of them; picking one is an in-register select.
+    slots = gl.arange(0, SLOTS, layout=_slot_layout(SLOTS))
+    ids = gl.load(Ids + token * TOP_K + slots, mask=slots < TOP_K, other=0)
+    # BF16 weights widen exactly, as the FP32 product would widen them.
+    coefficients = gl.load(
+        Weights + token * TOP_K + slots, mask=slots < TOP_K, other=0
+    ).to(gl.float32)
+    for slot in gl.static_range(TOP_K):
         route = token * TOP_K + slot
-        expert = gl.load(Ids + route) - START
+        # The expert sets a buffer base, which must be provably wave-uniform.
+        expert = (
+            wave_uniform_i32(gl.sum(gl.where(slots == slot, ids, 0), 0).to(gl.int32))
+            - START
+        )
         if (expert >= 0) & (expert < EXPERTS):
             # A TP reduction can supply FP32 partial projections; the full
             # down projection rounds to BF16 before the per-expert RMSNorm.
@@ -121,7 +142,9 @@ def gluon_expert_norm_combine_gfx950(
             normalized = (row * gl.rsqrt(gl.sum(row * row, 0) / H + EPS) * gamma).to(
                 gl.bfloat16
             )
-            total += normalized.to(gl.float32) * gl.load(Weights + route)
+            # -0.0 is the exact additive identity, so the pick is exact.
+            weight = gl.sum(gl.where(slots == slot, coefficients, -0.0), 0)
+            total += normalized.to(gl.float32) * weight
     gl.amd.cdna4.buffer_store(total, Out + token * H, col, mask=col < H)
 
 
@@ -177,8 +200,10 @@ def launch_gluon_expert_norm_combine_gfx950(
             TOP_K=ids.size(1),
             BLOCK=block,
             VEC=_row_vector(hidden, block, routes.element_size()),
+            SLOTS=triton.next_power_of_2(ids.size(1)),
             num_warps=_NUM_WARPS,
             # Each product and sum rounds separately, as in the Triton kernel.
             enable_fp_fusion=False,
+            **extern_compile_options(),
         )
     return outputs

@@ -4123,7 +4123,11 @@ the Triton kernel does; the deeper down projection reads first.
 
 The combine runs one program per token over its `top_k` slots in order:
 BF16 rounding, the RMS reduction in Triton's per-lane layout, the gain, BF16
-rounding and the weighted FP32 sum, with `enable_fp_fusion=False`.
+rounding and the weighted FP32 sum, with `enable_fp_fusion=False`. Unlike
+the Triton kernel, it loads the token's ids and routing weights together
+before the first slot (every thread holds all of them and picks a slot's in
+registers; the expert goes through `wave_uniform_i32` for the gain's buffer
+base), so the slots do not each wait on a scalar load.
 
 ### MXFP4 sorted experts
 
