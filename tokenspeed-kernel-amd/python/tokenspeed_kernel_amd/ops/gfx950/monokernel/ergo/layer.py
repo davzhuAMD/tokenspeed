@@ -47,12 +47,19 @@ next, across steps too.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gl, gluon
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, stuck, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
+    code_warm,
+    mailbox,
+    schedule,
+    stuck,
+    trace,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import (
     attn_boundary,
     experts,
@@ -74,6 +81,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     DEFAULT_POLL_CHECK,
     DEFAULT_POLL_TIMEOUT_SHIFT,
     Plan,
+    Stage,
 )
 
 # The launch's grid (CTAs, one per compute unit) and waves a CTA.
@@ -83,6 +91,11 @@ MAX_ROWS = 16
 # Rows of a launch's stuck-poll record buffer: a record per wave, then the
 # header.
 STUCK_ROWS = stuck.buffer_rows(GRID, WAVES)
+# CTAs 0 .. CODE_TASKS - 1 first read the launch's own code into the L2s
+# (code_warm.py): 8 tasks on each XCD. The experts' weight streams would
+# evict it from the L2 otherwise, and every later stage would first wait on
+# its instructions.
+CODE_TASKS = 64
 
 # The first placement: each stage's task 0. The boundary tasks (8 a row)
 # start past o_proj's 128 CTAs, so their polls do not wait behind o_proj's
@@ -100,6 +113,8 @@ BASES = {
 }
 
 
+# A plan is immutable; the launcher asks for it on every launch.
+@functools.cache
 def layer_plan(
     *,
     rows: int,
@@ -132,7 +147,8 @@ def layer_plan(
         + ((("parity", 1),) if check_parity else ())
     )
     stages = (
-        oproj.stages(BASES["oproj"])
+        (Stage("code", CODE_TASKS, 0),)
+        + oproj.stages(BASES["oproj"])
         + attn_boundary.stages({"bnd": BASES["bnd"]}, rows)
         + route.stages(BASES["router"], BASES["topk"], rows)
         + shared.stages(BASES["shared"], rows)
@@ -159,12 +175,14 @@ def layer_plan(
     )
 
 
-@gluon.jit(do_not_specialize=("layer",))
+@gluon.jit(do_not_specialize=("layer", "code_offset", "code_quads"))
 def gluon_ergo_layer_gfx950(
     scratch,
     step,
     layer,
     bases,
+    code_offset,
+    code_quads,
     attn_ops,
     route_ops,
     scaling,
@@ -189,6 +207,7 @@ def gluon_ergo_layer_gfx950(
     ``ffn_ops``: (residual output ``h_out``, shared-norm gain, post-FFN gain,
     the gate's branch and stream coefficients, next input gain, ``a_out``).
     Every gain and coefficient holds the rank's owned columns.
+    ``code_offset``, ``code_quads``: this binary's ``code_warm.text_range``.
     """
     table = trace.allocate(trace_buf)
     peers = mailbox.load_peers(bases, RANK, layer & 1, WORLD)
@@ -198,6 +217,17 @@ def gluon_ergo_layer_gfx950(
     if CHECK_PARITY:
         if gl.program_id(0) == 0:
             mb.check_parity(layer & 1)
+    task, active = schedule.stage_task(PLAN, "code")
+    if active:
+        code_warm.code_warm_stage(
+            mb,
+            task,
+            schedule.stage_tasks(PLAN, "code"),
+            scratch,
+            code_offset,
+            code_quads,
+            "code",
+        )
     w_o, z, h, post_gain, branch_coef, stream_coef, ffn_gain = attn_ops
     task, active = schedule.stage_task(PLAN, "oproj")
     if active:
@@ -471,38 +501,45 @@ def launch_gluon_ergo_layer_gfx950(
     if scratch.dtype != torch.int64 or scratch.numel() < plan.scratch_pairs:
         raise ValueError(f"scratch: int64 [>= {plan.scratch_pairs}]")
     w = weights
-    args = (
-        scratch,
-        step,
-        layer,
-        peer_bases,
-        (w.oproj, z, h, w.post_attn_gain, w.attn_branch, w.attn_stream, w.ffn_gain),
-        (w.router, w.router_bias),
-        w.routed_scaling,
-        (w.shared_up, w.shared_down),
-        w.experts,
-        (
-            h_out,
-            w.shared_gain,
-            w.post_ffn_gain,
-            w.ffn_branch,
-            w.ffn_stream,
-            next_gain,
-            a_out,
-        ),
-        trace_buf,
-        stuck_rec,
-        plan.key,
-        w.rank,
-        check_parity,
+
+    def args(code: tuple[int, int]) -> tuple:
+        return (
+            scratch,
+            step,
+            layer,
+            peer_bases,
+            *code,
+            (w.oproj, z, h, w.post_attn_gain, w.attn_branch, w.attn_stream, w.ffn_gain),
+            (w.router, w.router_bias),
+            w.routed_scaling,
+            (w.shared_up, w.shared_down),
+            w.experts,
+            (
+                h_out,
+                w.shared_gain,
+                w.post_ffn_gain,
+                w.ffn_branch,
+                w.ffn_stream,
+                next_gain,
+                a_out,
+            ),
+            trace_buf,
+            stuck_rec,
+            plan.key,
+            w.rank,
+            check_parity,
+        )
+
+    kernel = gluon_ergo_layer_gfx950.warmup(
+        *args((0, 0)), num_warps=WAVES, grid=(plan.grid,), **extern_compile_options()
     )
     if compile_only:
-        gluon_ergo_layer_gfx950.warmup(
-            *args, num_warps=WAVES, grid=(plan.grid,), **extern_compile_options()
-        )
         return
+    # The code range is a runtime argument: the same binary.
     gluon_ergo_layer_gfx950[(plan.grid,)](
-        *args, num_warps=WAVES, **extern_compile_options()
+        *args(code_warm.text_range(kernel)),
+        num_warps=WAVES,
+        **extern_compile_options(),
     )
 
 
