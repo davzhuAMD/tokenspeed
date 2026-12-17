@@ -751,61 +751,6 @@ def iris_lamport_residual_rmsnorm(
     return state.run(tensor, residual, weight, eps)
 
 
-def iris_lamport_gated_residual_rmsnorm(
-    state: "LamportResidualRMSNorm",
-    tensor: torch.Tensor,
-    stream: torch.Tensor,
-    branch_weight: torch.Tensor,
-    branch_coefficient: torch.Tensor,
-    stream_coefficient: torch.Tensor,
-    next_weight: torch.Tensor,
-    eps: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sum ``tensor`` over the group, then run a gated sandwich-norm boundary.
-
-    Uses the mailboxes of ``prepare_iris_lamport_residual_rmsnorm``. The
-    reduced branch is the group sum in FP32 rank order rounded once to BF16,
-    as ``iris_lamport_residual_rmsnorm`` sums. Then, in FP32 with every product
-    and sum rounded separately::
-
-        new_stream = branch_coefficient * (rmsnorm(branch) * branch_weight)
-                     + stream_coefficient * stream
-        next_input = bf16(rmsnorm(new_stream) * next_weight)
-
-    with ``rmsnorm(x) = rsqrt(mean(x**2) + eps) * x``, as
-    ``rms_norm_gated_residual`` computes on a reduced branch, but with the
-    mean squares summed in the workgroup's order.
-
-    Args:
-        state: The group's prepared operation.
-        tensor: BF16 ``[rows, hidden]`` partial, at most the prepared rows.
-        stream: FP32 ``[rows, hidden]`` residual stream, the same on every rank.
-        branch_weight: FP32 ``[hidden]`` gain of the branch norm.
-        branch_coefficient: FP32 ``[hidden]`` weight of the normalized branch.
-        stream_coefficient: FP32 ``[hidden]`` weight of the incoming stream.
-        next_weight: FP32 ``[hidden]`` gain of the next input's norm.
-        eps: Epsilon of both norms, a model constant (it is compiled in).
-
-    Returns:
-        ``(new_stream, next_input)``: new FP32 and BF16 ``[rows, hidden]``
-        tensors.
-    """
-    from tokenspeed_kernel.ops.communication._iris.gated_residual_rmsnorm import (
-        lamport_gated_residual_rmsnorm,
-    )
-
-    return lamport_gated_residual_rmsnorm(
-        state,
-        tensor,
-        stream,
-        branch_weight,
-        branch_coefficient,
-        stream_coefficient,
-        next_weight,
-        eps,
-    )
-
-
 def iris_quantized_residual_rmsnorm_supported(
     world_size: int, hidden_size: int, group_size: int
 ) -> bool:
