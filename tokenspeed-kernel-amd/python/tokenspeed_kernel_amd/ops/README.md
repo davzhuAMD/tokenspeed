@@ -148,15 +148,17 @@ Qwen3.8-Flash-Next decode batches.
   `_DECODE_CONFIGS`, or, for the buckets `_DERIVED_DECODE_BUCKETS` lists, one
   `_derived_decode_config` computes from the bucket, the weight shape and the
   CU count. A measured shape may also list finer bounds inside a bucket
-  (`144, 160, 192, 288, 384`), each serving the rows from the bucket below up
-  to it, so a few rows past a power of two do not take the next bucket's
-  tiles. Each measured entry beat `torch.mm` (hipBLASLt) by at least 4%, at
-  the row counts its model sends, in cold-cache sweeps at Kimi K3 TP8, Muse
-  Spark TP4/TP8, Qwen3.8-Flash-Next TP1/TP2, Qwen4-35B-A3B TP1 and Ergo TP8
-  shapes; table comments note the exceptions (Ergo's QKV projection at 448-512
-  rows is within 5% of hipBLASLt, not faster). Each derived bucket beat
+  (`144, 160, 192, 288, 384, 480`), each serving the rows from the bucket
+  below up to it, so a few rows past a power of two do not take the next
+  bucket's tiles. Each measured entry beat `torch.mm` (hipBLASLt) by at least
+  4%, at the row counts its model sends, in cold-cache sweeps at Kimi K3 TP8,
+  Muse Spark TP4/TP8, Qwen3.8-Flash-Next TP1/TP2, Qwen4-35B-A3B TP1 and Ergo
+  TP8 shapes; table comments note the exceptions. Each derived bucket beat
   `torch.mm` at every row count timed inside it (Qwen4-35B-A3B TP1 MoE
-  router), in cold-cache graph replay on MI350X.
+  router), in cold-cache graph replay on MI350X. Time split-K configs in
+  graphs captured inside `capture_session`, as serving captures them: outside
+  one, `zeroed_state` zeroes each launch's arrival counters with an extra
+  launch in the graph, about 1.5-2 us per GEMM.
 - `launch_gluon_mm_a16w16_decode_add3_gfx950` computes `A @ B.T + X + Y` in
   one launch, adding both BF16 addends to the FP32 accumulator before the
   single rounding. It reuses the decode tile for `M` and accepts only buckets

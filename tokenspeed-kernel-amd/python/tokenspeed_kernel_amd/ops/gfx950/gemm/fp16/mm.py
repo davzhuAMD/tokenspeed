@@ -1787,7 +1787,7 @@ DECODE_M_BUCKETS = (4, 8, 16, 32, 64, 128, 256, 512)
 # bucket below up to the smallest listed one covering them with that entry, and
 # the rest with the bucket's own. A row-tail entry is keyed by the rows its
 # tiles cover, as one more row adds a whole tile.
-DECODE_M_SUB_BUCKETS = (144, 160, 192, 288, 384)
+DECODE_M_SUB_BUCKETS = (144, 160, 192, 288, 384, 480)
 # A ninth config element is a row tail (TAIL_M of gluon_mm_a16w16_medium_gfx950).
 _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # GLM-5.3 indexer wk + weights_proj (128 + 32 rows) over the 6144 hidden
@@ -1828,22 +1828,32 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # keep more weight bytes in flight than 256-deep ones at these rows. On
     # MI350X 16x16 tiles split eight ways beat the 32x32 four-way split at
     # every row count of the 8 and 16 buckets: 8.7-9.5 against 9.6-9.7 us.
-    # The 128-512 buckets serve verify of 10-73 requests (cold-weight graph
-    # replay on MI350X, against hipBLASLt's tile and its separate split-K
-    # reduction): 15.0-15.5 against 16.4-18.3 us at 65-128 rows, 19.6-21.7
-    # against 19.4-22.5 at 129-256, 20.6-21.2 against 22.6-23.3 at 288-364
-    # (three 128-row tiles, sub-bucket 384), and 27.0-27.5 against 26.0-29.7
-    # at 392-512: four 128-row tiles of 128 columns, 1.02-1.04x hipBLASLt at
-    # 448-512 rows, kept within 5% so the regular path's projection is
-    # Gluon; 64-column tiles there take a second round of programs.
+    # The 128-512 buckets serve verify of 10-73 requests (graph replay on
+    # MI350X inside capture_session, against hipBLASLt's tile and its
+    # separate split-K reduction): 19.6-21.7 against 19.4-22.5 us at 129-256
+    # rows and 20.6-21.2 against 22.6-23.3 at 288-364 (three 128-row tiles,
+    # sub-bucket 384), cold weights. At 65-128 rows 48-row tiles (a 32-row
+    # block and a 16-row tail) of 64 columns, four waves along N, take 14.9
+    # against 16.2 us at 112 rows cold and 12.6 against 13.8 warm, where four
+    # times wider 128-row tiles took 15.6 and 15.7 us. Split eight ways, the
+    # 128 and 256 buckets give hipBLASLt's bits at 112 and 224 rows (its GSU8
+    # splits K the same way). At 385-512 rows 160-row tiles (a 128-row block
+    # and a 32-row tail) of 64 columns, four waves, split four ways, keep 240
+    # programs busy up to 480 rows (sub-bucket 480): at 448 rows 25.1 against
+    # 27.3 us for hipBLASLt and for four 128-row tiles of 128 columns, cold
+    # (24.7 against 24.6 and 26.5 warm), with the same split, so the same
+    # bits; split eight ways, no tile tried came within 30% of that. From 481
+    # rows a fourth row of those tiles takes a second round of programs (45
+    # against 28 us at 512 rows), so 481-512 keep the 128-row tiles.
     (1280, 8192): {
         8: (16, 16, 256, 1, 4, 3, 8, 8),
         16: (16, 16, 256, 1, 4, 3, 8, 8),
         32: (32, 32, 64, 2, 2, 8, 4, 1),
         64: (64, 64, 64, 2, 2, 4, 8, 1),
-        128: (128, 64, 64, 4, 1, 4, 8, 1),
+        128: (32, 64, 64, 1, 4, 4, 8, 8, 16),
         256: (128, 128, 64, 2, 4, 4, 8, 1),
         384: (128, 64, 64, 4, 1, 4, 4, 1),
+        480: (128, 64, 64, 2, 2, 4, 4, 8, 32),
         512: (128, 128, 64, 4, 2, 4, 4, 1),
     },
     # The 64 bucket serves Ergo's TP8 MoE router (FP32 logits) at 33-64
