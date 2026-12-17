@@ -4679,6 +4679,34 @@ on its inputs. The kernel is modified from sgl-amd-mono (Apache License
 
 ## Residual
 
+### gfx950 output-gain RMSNorm boundary
+
+`gluon_rms_norm_gated_residual_gfx950` (`residual/rms_gated_boundary.py`)
+serves `rms_norm_gated_residual`, Ergo's layer boundary: the optional
+shared-expert norm and BF16 add, the branch norm, the FP32 gated residual,
+and the next input's norm.
+
+#### Contract
+
+- Same arguments, checks and outputs as the portable Triton kernel
+  (`tokenspeed_kernel/ops/residual/_triton/rms_gated_boundary.py`): an FP32
+  stream, a BF16 or FP32 branch and optional shared rows (FP32 rows round to
+  BF16 first), FP32 gains and gate coefficients, any width.
+- Bit for bit the Triton kernel's result, and so the unfused ROCm torch ops':
+  the same rounding points, no FMA contraction, and the same summation order
+  for each mean square (thread `t` of 256 adds columns `1024 j + 4 t + v` in
+  `(j, v)` order, each wave folds with shuffle-down offsets 32 to 1, then
+  waves 2 and 3 fold into 0 and 1, and 1 into 0).
+- The row count is the grid size; the width is a compile-time constant.
+
+#### Algorithm
+
+One program of four waves normalizes one row. The row's operands and every
+gain and coefficient load before the first reduction, and the three mean
+squares each meet across waves through one LDS exchange. On MI350X (CUDA
+graph, 8192 wide) it runs at 0.87-1.04x the Triton kernel's time from 7 to
+448 rows, 3.7-4.8 us at 7 rows and 10-16 us at 448.
+
 ### gfx950 Kimi K3 AttnRes
 
 The operation mixes the current BF16 residual with up to 11 stored block

@@ -364,6 +364,7 @@ def test_residual_family_exports_and_modes():
         "mhc_shifted_post_pre_norm_quantize_fp8",
         *({"mhc_shifted_weight"} if Platform.get().is_amd else set()),
         "normalized_dot_gate",
+        *({"rms_norm_gated_residual"} if Platform.get().is_amd else set()),
     }
 
 

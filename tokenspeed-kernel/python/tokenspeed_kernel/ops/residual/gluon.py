@@ -373,6 +373,9 @@ if current_platform().is_amd:
         prepare_gluon_mhc_shifted_weight_gfx950,
         set_mega_mhc_counters_region,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.residual import (
+        launch_gluon_rms_norm_gated_residual_gfx950,
+    )
 
     add_state_region_setter(set_mega_mhc_counters_region)
 
@@ -789,6 +792,46 @@ if current_platform().is_amd:
             activated, up_weight, normalized, hc_count, hidden_size, lowrank
         )
         return mixed, inject
+
+    @register_kernel(
+        "residual",
+        "rms_norm_gated_residual",
+        name="gluon_rms_norm_gated_residual_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=frozenset(
+            format_signature(
+                stream=dense_tensor_format(torch.float32),
+                branch=dense_tensor_format(branch_dtype),
+            )
+            for branch_dtype in (torch.bfloat16, torch.float32)
+        ),
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_rms_norm_gated_residual_gfx950(
+        stream: torch.Tensor,
+        branch: torch.Tensor,
+        shared: torch.Tensor | None,
+        shared_weight: torch.Tensor | None,
+        branch_weight: torch.Tensor,
+        branch_coefficient: torch.Tensor,
+        stream_coefficient: torch.Tensor,
+        next_weight: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the Ergo layer boundary as one Gluon row program, bit for bit
+        the portable Triton kernel's result."""
+        return launch_gluon_rms_norm_gated_residual_gfx950(
+            stream,
+            branch,
+            shared,
+            shared_weight,
+            branch_weight,
+            branch_coefficient,
+            stream_coefficient,
+            next_weight,
+            eps,
+        )
 
 
 if current_platform().is_amd:
