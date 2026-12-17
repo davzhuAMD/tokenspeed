@@ -186,8 +186,9 @@ def owned_columns(rank: int) -> slice:
     return slice(owned * rank, owned * (rank + 1))
 
 
-def prepare_layer(model: torch.nn.Module, index: int):
-    """Layer ``index``'s packed launch, or why it has none."""
+def prepare_layer(model: torch.nn.Module, index: int, max_rows: int):
+    """Layer ``index``'s packed launch for up to ``max_rows`` rows, or why it
+    has none."""
     if index in (0, len(model.layers) - 1):
         return [BOUNDARY_LAYER]
     reasons = model_reasons(model.config, model.mapping) + layer_reasons(
@@ -198,24 +199,39 @@ def prepare_layer(model: torch.nn.Module, index: int):
     from tokenspeed_kernel.ops.model.ergo.monokernel import prepare_ergo_layer
 
     fused = prepare_ergo_layer(
-        MAX_ROWS, layer_tensors(model, index), WORLD, model.mapping.attn.tp_rank
+        max_rows, layer_tensors(model, index), WORLD, model.mapping.attn.tp_rank
     )
     return [NO_KERNEL] if fused is None else fused
 
 
-def takes_monokernels(rows: int, ctx: ForwardContext) -> bool:
+def takes_monokernels(rows: int, ctx: ForwardContext, max_rows: int) -> bool:
     """Whether a forward of ``rows`` token rows launches: a decode step of 1
     to ``MAX_REQUESTS`` requests of equal rows (one token each, or a DSpark
-    verify), at most ``CHAIN_ROWS`` rows a request and ``MAX_ROWS`` in all.
-    A decode step gives every request the same rows, so ``rows / ctx.bs`` is
-    each request's chain."""
+    verify), at most ``CHAIN_ROWS`` rows a request and ``max_rows`` in all (the
+    serving row gate, at most ``MAX_ROWS``). A decode step gives every request
+    the same rows, so ``rows / ctx.bs`` is each request's chain."""
     return (
         ctx.forward_mode.is_decode()
         and 1 <= ctx.bs <= MAX_REQUESTS
-        and 1 <= rows <= MAX_ROWS
+        and 1 <= rows <= max_rows
         and rows % ctx.bs == 0
         and rows // ctx.bs <= CHAIN_ROWS
     )
+
+
+def row_gate() -> int:
+    """The most rows a launch takes: ``--decode-monokernel-max-rows``, or
+    every row count the kernels serve."""
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    gate = global_server_args_dict["decode_monokernel_max_rows"]
+    if gate is None:
+        return MAX_ROWS
+    if not 1 <= gate <= MAX_ROWS:
+        raise ValueError(
+            f"--decode-monokernel-max-rows {gate}: Ergo's monokernels take 1-{MAX_ROWS} rows"
+        )
+    return gate
 
 
 def whole_rows_layers(fused: dict[int, object], taps) -> frozenset:
@@ -301,9 +317,12 @@ class ErgoMonokernelLayer(MonokernelLayer):
         # This rank's owned slice of the next layer's input norm gain (a view
         # of the weight, so live weight updates reach it), set with fused.
         self.next_gain: torch.Tensor | None = None
+        # The serving row gate the layer was packed for (row_gate), set with
+        # fused.
+        self.max_rows = 0
 
     def launch_chain(self, rows: int, ctx: ForwardContext) -> int | None:
-        if self.fused is None or not takes_monokernels(rows, ctx):
+        if self.fused is None or not takes_monokernels(rows, ctx, self.max_rows):
             return None
         return rows // ctx.bs
 
@@ -368,17 +387,29 @@ class ErgoMonokernelLayer(MonokernelLayer):
 def enable_decode_monokernels(model: torch.nn.Module) -> None:
     """Pack every launching layer of ``model`` (an ``ErgoModel``), or fail
     startup naming each layer that cannot launch, with its reasons."""
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    if global_server_args_dict["decode_monokernel_ffn_split"]:
+        # The two-launch layer (front + shared, regular experts, FFN boundary)
+        # is not in the layer kernel yet: refuse rather than run the one-launch
+        # layer under the switch.
+        raise ValueError(
+            "--decode-monokernel-ffn-split: Ergo's split layer launches are not "
+            "available in this build. Serve without it."
+        )
     unserved: dict[int, list[str]] = {}
     last = len(model.layers) - 1
+    max_rows = row_gate()
     for index, layer in enumerate(model.layers):
         if index in (0, last):
             layer.fused = None  # a boundary layer keeps the regular code
             continue
-        packed = prepare_layer(model, index)
+        packed = prepare_layer(model, index, max_rows)
         if isinstance(packed, list):
             unserved[index] = packed
         else:
             layer.fused = packed
+            layer.max_rows = max_rows
             layer.next_gain = model.layers[index + 1].attention_norm.weight[
                 owned_columns(model.mapping.attn.tp_rank)
             ]
@@ -437,6 +468,7 @@ __all__ = [
     "prepare_layer",
     "prepare_monokernel_state",
     "reserve_monokernel_heap",
+    "row_gate",
     "takes_monokernels",
     "whole_rows_layers",
 ]

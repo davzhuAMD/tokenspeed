@@ -57,9 +57,11 @@ from tokenspeed.runtime.models.ergo_monokernel import (  # noqa: E402
     OTHER_SHAPES,
     enable_decode_monokernels,
     model_reasons,
+    row_gate,
     takes_monokernels,
     whole_rows_layers,
 )
+from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
 from tokenspeed.runtime.utils.server_args import (  # noqa: E402
     decode_monokernel_refusal,
 )
@@ -81,16 +83,32 @@ def test_decode_steps_of_up_to_two_requests_take_the_kernels() -> None:
     """One or two requests of equal rows, at most 8 rows a request (a
     DSpark-6 verify is 7) and 16 in all, launch; anything else keeps the
     regular path."""
-    assert takes_monokernels(1, _ctx(ForwardMode.DECODE, 1, 1))
-    assert takes_monokernels(7, _ctx(ForwardMode.DECODE, 1, 7))
-    assert takes_monokernels(14, _ctx(ForwardMode.DECODE, 2, 14))
-    assert takes_monokernels(MAX_ROWS, _ctx(ForwardMode.DECODE, 2, MAX_ROWS))
-    assert not takes_monokernels(21, _ctx(ForwardMode.DECODE, 3, 21))
-    assert not takes_monokernels(18, _ctx(ForwardMode.DECODE, 2, 18))
+    assert takes_monokernels(1, _ctx(ForwardMode.DECODE, 1, 1), MAX_ROWS)
+    assert takes_monokernels(7, _ctx(ForwardMode.DECODE, 1, 7), MAX_ROWS)
+    assert takes_monokernels(14, _ctx(ForwardMode.DECODE, 2, 14), MAX_ROWS)
+    assert takes_monokernels(MAX_ROWS, _ctx(ForwardMode.DECODE, 2, MAX_ROWS), MAX_ROWS)
+    assert not takes_monokernels(21, _ctx(ForwardMode.DECODE, 3, 21), MAX_ROWS)
+    assert not takes_monokernels(18, _ctx(ForwardMode.DECODE, 2, 18), MAX_ROWS)
     # One request's 16 rows: a chain the kernels do not compile.
-    assert not takes_monokernels(MAX_ROWS, _ctx(ForwardMode.DECODE, 1, MAX_ROWS))
-    assert not takes_monokernels(7, _ctx(ForwardMode.EXTEND, 1, 7))
-    assert not takes_monokernels(1, _ctx(ForwardMode.IDLE, 1, 1))
+    assert not takes_monokernels(
+        MAX_ROWS, _ctx(ForwardMode.DECODE, 1, MAX_ROWS), MAX_ROWS
+    )
+    assert not takes_monokernels(7, _ctx(ForwardMode.EXTEND, 1, 7), MAX_ROWS)
+    assert not takes_monokernels(1, _ctx(ForwardMode.IDLE, 1, 1), MAX_ROWS)
+
+
+def test_the_row_gate_keeps_larger_steps_regular(monkeypatch) -> None:
+    """--decode-monokernel-max-rows 7 launches one request's verify, not two."""
+    monkeypatch.setitem(global_server_args_dict, "decode_monokernel_max_rows", 7)
+    gate = row_gate()
+    assert gate == 7
+    assert takes_monokernels(7, _ctx(ForwardMode.DECODE, 1, 7), gate)
+    assert not takes_monokernels(14, _ctx(ForwardMode.DECODE, 2, 14), gate)
+    monkeypatch.setitem(global_server_args_dict, "decode_monokernel_max_rows", None)
+    assert row_gate() == MAX_ROWS
+    monkeypatch.setitem(global_server_args_dict, "decode_monokernel_max_rows", 32)
+    with pytest.raises(ValueError, match="take 1-16 rows"):
+        row_gate()
 
 
 def test_the_last_launch_and_tapped_launches_return_whole_rows() -> None:
@@ -223,3 +241,11 @@ def test_a_model_the_kernels_cannot_pack_fails_startup() -> None:
         assert re.search(re.escape(reason) + r": layers 1, 2\b", message), message
     assert BOUNDARY_LAYER not in message
     assert all(layer.fused is None for layer in model.model.layers)
+
+
+def test_the_ffn_split_is_refused_until_the_kernels_have_it(monkeypatch) -> None:
+    """--decode-monokernel-ffn-split never silently runs the one-launch layer."""
+    monkeypatch.setitem(global_server_args_dict, "decode_monokernel_ffn_split", True)
+    model = _tiny_model()
+    with pytest.raises(ValueError, match="ffn-split"):
+        enable_decode_monokernels(model.model)
