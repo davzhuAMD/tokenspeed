@@ -59,8 +59,14 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd import _extern
-from tokenspeed_kernel_amd._triton import gl, gluon
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
+from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
+    bf16,
+    mailbox,
+    mx,
+    schedule,
+    trace,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import attn_boundary
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.dims import (
     EXPERT_INTER,
@@ -396,19 +402,20 @@ def ergo_experts_stage(
 # Stage form: the same computation as stages of the layer's monokernel launch.
 #
 # Every stage polls the rows' top-8 (``route``) and derives the slots itself:
-# slot ``i`` is the ``i``-th selected local expert by ID. Its tasks run in
-# rounds over the grid, slot major, so the CTAs share the union's work
-# evenly and a CTA skips the tasks past the union without polling them.
+# slot ``i`` is the ``i``-th selected local expert by ID.
 #
-# * eup, UP_BLOCKS tasks a slot (32 intermediate columns): polls every row's
-#   FFN input flags once (``xflag``), then for each route of the slot loads the
-#   row's ``xin`` words into LDS, runs the up GEMV for the even and the odd
-#   columns, and puts the BF16 squared ReLU as BF16 pairs into the row's
-#   ``eact`` at the route's pick.
-# * edown, DOWN_BLOCKS tasks a slot (32 hidden columns): for each route of the
-#   slot, polls the pick's ``eact`` into LDS, runs the down GEMV, and puts the
-#   BF16 outputs as pairs into ``ey`` and their FP32 sum of squares into
-#   ``ess`` (one per column block).
+# * eup and edown run a persistent slot schedule (:func:`_slot_share`): the
+#   grid splits into one run of CTAs per slot, and a CTA stages its slot's
+#   routes in LDS once, then streams blocks of 32 weight rows of the slot's
+#   expert through BF16 MFMA tiles (16x16x32; 4 waves split K, 2 split the
+#   columns). Each weight byte loads and upcasts once for all of the slot's
+#   routes, and the next block's weights load while a block multiplies.
+# * eup polls every row's FFN input flags once (``xflag``), loads the routes'
+#   ``xin`` words, and puts the BF16 squared ReLU of its blocks as BF16 pairs
+#   into the routes' ``eact`` (at their pick).
+# * edown polls its slot's routes' ``eact`` rows, and puts the BF16 outputs of
+#   its blocks as pairs into ``ey`` and their FP32 sums of squares into
+#   ``ess`` (one per block).
 # * ecomb, WORLD tasks a row (the owner's 1024 columns): for each local pick
 #   in pick order, the mean square from ``ess``, the per-expert RMSNorm with
 #   the gain, BF16, times the route weight, summed in FP32; then put into the
@@ -416,16 +423,20 @@ def ergo_experts_stage(
 #   local route puts zeros: the FFN boundary waits for every rank's partial.
 # ---------------------------------------------------------------------------
 
-UP_N = gl.constexpr(32)  # intermediate columns of an eup task
-DOWN_N = gl.constexpr(32)  # hidden columns of an edown task
-UP_BLOCKS = gl.constexpr(EXPERT_INTER // UP_N)  # eup tasks a slot
-DOWN_BLOCKS = gl.constexpr(HIDDEN // DOWN_N)  # edown tasks a slot
+UP_N = gl.constexpr(32)  # intermediate columns of an eup block
+DOWN_N = gl.constexpr(32)  # hidden columns of an edown block
+UP_BLOCKS = gl.constexpr(EXPERT_INTER // UP_N)  # eup blocks a slot
+DOWN_BLOCKS = gl.constexpr(HIDDEN // DOWN_N)  # edown blocks a slot
 UP_TASKS = gl.constexpr(LOCAL_EXPERTS * UP_BLOCKS)
 DOWN_TASKS = gl.constexpr(LOCAL_EXPERTS * DOWN_BLOCKS)
 RED2_KINDS = gl.constexpr(2)  # red2 kind 0: the shared expert; 1: the routed sum
 ROUTED_KIND = gl.constexpr(1)
 # Flags of a row's FFN input: one per attention-boundary task of every rank.
 XFLAGS = gl.constexpr(WORLD.value * attn_boundary.TASKS.value)
+# BF16 MFMA tasks (16x16x32): SPLIT waves split K and NW16 waves split the 32
+# columns.
+SPLIT = gl.constexpr(4)
+NW16 = gl.constexpr(2)
 
 PEERS = ("red2",)
 
@@ -524,69 +535,224 @@ def _slot(ids, mask, slot):
     return expert, gl.max(gl.where(ids == expert, pick, -1), 1)
 
 
-@gluon.jit
-def _pick_of(picks, r):
-    """Row ``r``'s pick of ``picks`` (``[ROWS]``)."""
-    row = gl.arange(0, ROWS, picks.type.layout)
-    return gl.max(gl.where(row == r, picks, -1), 0)
+@gluon.constexpr_function
+def _up_rows(rows):
+    """Routes of one eup pass: FFN input rows of 16 KiB in LDS, at most 8."""
+    return min(triton.next_power_of_2(rows), 8)
+
+
+@gluon.constexpr_function
+def _down_rows(rows):
+    """Routes of one edown pass: activation rows of 8 KiB in LDS, all of a
+    slot's (a row picks an expert once)."""
+    return min(triton.next_power_of_2(rows), ROWS.value)
+
+
+@gluon.constexpr_function
+def _group_rows(rp):
+    """Rows of one load or poll group of a pass: 2 (16 KiB of words, or
+    8 pairs a thread)."""
+    return min(rp, 2)
+
+
+@gluon.constexpr_function
+def _list_layout(num_warps):
+    """``[RP, ROWS]`` tiles of a slot's route list, within a wave."""
+    return gl.BlockedLayout([1, 1], [4, 16], [1, num_warps], [1, 0])
 
 
 @gluon.jit
-def _pair_gemv(
-    x_smem,
-    w_ptr,
-    s_ptr,
-    col0,
-    K: gl.constexpr,
-    BLOCK_N: gl.constexpr,
-    BLOCK_KB: gl.constexpr,
+def _route_list(picks, RP: gl.constexpr, first):
+    """``(rows, picks)`` of routes ``first .. first + RP - 1`` of a slot, in
+    row order, ``[RP]`` each (-1 past the slot's routes), from its pick of
+    every row (``[ROWS]``, -1 for none)."""
+    ll: gl.constexpr = _list_layout(gl.num_warps())
+    r = gl.arange(0, ROWS, gl.SliceLayout(0, ll))
+    m = first + gl.arange(0, RP, gl.SliceLayout(1, ll))
+    pk = gl.convert_layout(picks, gl.SliceLayout(0, ll))
+    has = pk >= 0
+    # Distinct bits, so the sum is their OR.
+    rowmask = gl.sum(gl.where(has, 1 << r, 0), 0).to(gl.int64)
+    one = gl.full(r.shape, 1, gl.int64, r.type.layout)
+    below = _popcount(rowmask & ((one << r.to(gl.int64)) - 1))
+    chosen = has[None, :] & (below[None, :] == m[:, None])
+    rows = gl.max(gl.where(chosen, r[None, :], -1), 1)
+    return rows, gl.max(gl.where(chosen, pk[None, :], -1), 1)
+
+
+@gluon.jit
+def _scalar(values, i):
+    """Element ``i`` of the 1-D int32 ``values``."""
+    return gl.max(
+        gl.where(
+            gl.arange(0, values.shape[0], values.type.layout) == i, values, -(1 << 30)
+        ),
+        0,
+    )
+
+
+@gluon.constexpr_function
+def _packed_layout(split, nw16):
+    """Packed weight bytes ``[SPLIT, 64, 16 NW16]`` of a chain step: lane
+    ``16 g + n`` of a wave holds bytes ``16 g ..`` of row ``n``, one MX block
+    of 32 E2M1 values (one 16-byte load)."""
+    return gl.BlockedLayout([1, 16, 1], [1, 4, 16], [split, 1, nw16], [2, 1, 0])
+
+
+@gluon.jit
+def _fp4_tiles(
+    w, s, expert, n0, K: gl.constexpr, FIRST: gl.constexpr, STEPS: gl.constexpr, live
 ):
-    """FP32 ``x @ W[c]^T`` of the even and of the odd columns ``c`` of
-    ``col0 .. col0 + BLOCK_N - 1`` (``[BLOCK_N / 2]`` each): ``x_smem`` is a
-    BF16 row of ``K`` values in LDS, ``w_ptr`` / ``s_ptr`` one expert's packed
-    ``[N, K / 2]`` bytes and ``[N, K / 32]`` E8M0 scales."""
-    layouts: gl.constexpr = _gemv_layouts(BLOCK_N // 2, BLOCK_KB, gl.num_warps())
-    packed_layout: gl.constexpr = layouts[0]
-    expanded_layout: gl.constexpr = layouts[1]
-    scale_layout: gl.constexpr = layouts[2]
-    even = col0 + 2 * gl.arange(0, BLOCK_N // 2, gl.SliceLayout(1, packed_layout))
-    even_s = col0 + 2 * gl.arange(0, BLOCK_N // 2, gl.SliceLayout(1, scale_layout))
-    acc_even = gl.zeros([BLOCK_N // 2], gl.float32, gl.SliceLayout(1, expanded_layout))
-    acc_odd = gl.zeros([BLOCK_N // 2], gl.float32, gl.SliceLayout(1, expanded_layout))
-    for kb0 in gl.static_range(0, K // 2, BLOCK_KB):
-        byte = kb0 + gl.arange(0, BLOCK_KB, gl.SliceLayout(0, packed_layout))
-        group = (2 * kb0) // MX_BLOCK + gl.arange(
-            0, (2 * BLOCK_KB) // MX_BLOCK, gl.SliceLayout(0, scale_layout)
+    """Issue the weight loads of chain steps ``FIRST .. FIRST + STEPS - 1`` of
+    one expert's MXFP4 rows ``n0 .. n0 + 16 NW16 - 1``. Step ``i`` of K-split
+    wave ``v`` takes the 128 values of group ``q = i SPLIT + v`` (4
+    k-iterations). Nothing waits here.
+
+    Args:
+        w, s: The rank's packed ``[32, N, K / 2]`` bytes and ``[32, N, K / 32]``
+            E8M0 scales. The expert's offset goes into the per-lane offsets,
+            not the base, so the buffer descriptor stays uniform (no
+            waterfall loop around every load); a bank holds fewer than 2^31
+            bytes.
+        expert: The local expert.
+        live: False to load nothing (a prefetch past the last block).
+
+    Returns:
+        ``(packed, scales)``: per step a ``[SPLIT, 64, 16 NW16]`` byte tile
+        and its ``[SPLIT, 4, 16 NW16]`` scales.
+    """
+    N: gl.constexpr = HIDDEN * EXPERT_INTER // K  # the other dimension
+    gl.static_assert(LOCAL_EXPERTS * N * (K // 2) < 2**31, "int32 bank offsets")
+    pl: gl.constexpr = _packed_layout(SPLIT, NW16)
+    v = gl.arange(0, SPLIT, gl.SliceLayout(1, gl.SliceLayout(2, pl)))
+    b = gl.arange(0, 64, gl.SliceLayout(0, gl.SliceLayout(2, pl)))
+    n = gl.arange(0, 16 * NW16, gl.SliceLayout(0, gl.SliceLayout(1, pl)))
+    row = expert * N + n0 + n
+    offset = row[None, None, :] * (K // 2) + ((FIRST * SPLIT + v) * 64)[:, None, None]
+    offset = offset + b[None, :, None]
+    packed = ()
+    for i in gl.static_range(STEPS):
+        # A launch reads each weight once: skip L1.
+        packed += (
+            gl.amd.cdna4.buffer_load(
+                w, offset + i * SPLIT * 64, mask=live & (offset >= 0), cache=".cg"
+            ),
         )
-        x = (
-            x_smem.slice(2 * kb0, 2 * BLOCK_KB)
-            .load(gl.SliceLayout(0, expanded_layout))
-            .to(gl.float32)
+    sl: gl.constexpr = gl.amd.cdna4.get_scaled_upcast_fp4_scale_layout(
+        packed[0], MX_BLOCK, gl.bfloat16, 1
+    )
+    sv = gl.arange(0, SPLIT, gl.SliceLayout(1, gl.SliceLayout(2, sl)))
+    sg = gl.arange(0, 4, gl.SliceLayout(0, gl.SliceLayout(2, sl)))
+    sn = gl.arange(0, 16 * NW16, gl.SliceLayout(0, gl.SliceLayout(1, sl)))
+    srow = expert * N + n0 + sn
+    soffset = (
+        srow[None, None, :] * (K // MX_BLOCK)
+        + ((FIRST * SPLIT + sv) * 4)[:, None, None]
+    )
+    soffset = soffset + sg[None, :, None]
+    scales = ()
+    for i in gl.static_range(STEPS):
+        scales += (
+            gl.amd.cdna4.buffer_load(
+                s, soffset + i * SPLIT * 4, mask=live & (soffset >= 0), cache=".cg"
+            ),
         )
-        packed = gl.amd.cdna4.buffer_load(
-            ptr=w_ptr, offsets=even[:, None] * (K // 2) + byte[None, :]
-        )
-        scales = gl.amd.cdna4.buffer_load(
-            ptr=s_ptr, offsets=even_s[:, None] * (K // MX_BLOCK) + group[None, :]
-        )
-        weight = gl.amd.cdna4.scaled_upcast(packed, scales, gl.bfloat16, axis=1)
-        acc_even += gl.sum(weight.to(gl.float32) * x[None, :], axis=1)
-        packed = gl.amd.cdna4.buffer_load(
-            ptr=w_ptr, offsets=(even + 1)[:, None] * (K // 2) + byte[None, :]
-        )
-        scales = gl.amd.cdna4.buffer_load(
-            ptr=s_ptr,
-            offsets=(even_s + 1)[:, None] * (K // MX_BLOCK) + group[None, :],
-        )
-        weight = gl.amd.cdna4.scaled_upcast(packed, scales, gl.bfloat16, axis=1)
-        acc_odd += gl.sum(weight.to(gl.float32) * x[None, :], axis=1)
-    return acc_even, acc_odd
+    return packed, scales
 
 
 @gluon.jit
-def _bf16_bits(x):
-    """The BF16 bits of FP32 ``x`` (rounded), in the low half of an int32."""
-    return x.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF
+def _a_group(smem, q0: gl.constexpr, RP: gl.constexpr):
+    """The A operand of groups ``q0 .. q0 + SPLIT - 1`` (one a K-split wave),
+    ``[SPLIT, 16, 128]``: MFMA row ``m`` holds row ``m % RP`` of ``smem``
+    (as :func:`bf16._a_tile`, 128 values a group)."""
+    al: gl.constexpr = gl.DotOperandLayout(0, bf16.mfma_layout(SPLIT, NW16), 8)
+    linear: gl.constexpr = gl.to_linear_layout(al, [SPLIT, 16, 128])
+    rows_layout: gl.constexpr = mx._split_mfma_rows(linear, [SPLIT, 16, 128], RP)
+    view = smem.permute([1, 0, 2]).slice(q0, SPLIT, 0)
+    x = view.load(gl.SliceLayout(1, rows_layout))
+    x, _ = gl.broadcast(
+        gl.expand_dims(x, 1), gl.zeros([SPLIT, 16 // RP, RP, 128], x.dtype, rows_layout)
+    )
+    return gl.convert_layout(gl.reshape(x, [SPLIT, 16, 128]), al)
+
+
+@gluon.jit
+def _fp4_acc(x_smem, tiles, FIRST: gl.constexpr, RP: gl.constexpr, acc):
+    """``acc`` (``[SPLIT, 16, 16 NW16]``, :func:`_mfma_zeros`) plus the rows
+    ``x_smem [RP, K / 128, 128]`` (in :func:`_group_word` order) times the
+    weight tiles of :func:`_fp4_tiles` from chain step ``FIRST``.
+
+    A lane's 32 upcast values of an MX block are, in memory order, values
+    ``32 g + 8 t + j`` of its group (``g`` its lane quarter, ``t`` and ``j``
+    its registers); the MFMA reads register ``8 t + j`` of lane quarter ``g``
+    as value ``32 t + 8 g + j``. The relabeling below is free, and the
+    activations are stored in the same order, so the products pair up."""
+    packed, scales = tiles
+    N: gl.constexpr = packed[0].shape[2]
+    bl: gl.constexpr = gl.DotOperandLayout(1, bf16.mfma_layout(SPLIT, NW16), 8)
+    for i in gl.static_range(len(packed)):
+        weight = gl.amd.cdna4.scaled_upcast(packed[i], scales[i], gl.bfloat16, axis=1)
+        weight = gl.permute(gl.reshape(weight, [SPLIT, 4, 4, 8, N]), [0, 2, 1, 3, 4])
+        weight = gl.convert_layout(gl.reshape(weight, [SPLIT, 128, N]), bl)
+        a = _a_group(x_smem, (FIRST + i) * SPLIT, RP)
+        acc = gl.amd.cdna4.mfma(a, weight, acc)
+    return acc
+
+
+@gluon.jit
+def _mfma_zeros():
+    return gl.zeros([SPLIT, 16, 16 * NW16], gl.float32, bf16.mfma_layout(SPLIT, NW16))
+
+
+@gluon.jit
+def _group_word(u):
+    """The source word of word ``u`` of a row in :func:`_fp4_acc`'s order:
+    within each group of 64 words (128 values), the 4-word runs of value
+    ``32 g + 8 t ..`` move to ``32 t + 8 g ..``."""
+    return (u // 64) * 64 + ((u % 16) // 4) * 16 + ((u % 64) // 16) * 4 + u % 4
+
+
+@gluon.jit
+def _rows_smem(RP: gl.constexpr, K: gl.constexpr):
+    """LDS for ``RP`` BF16 rows of ``K`` values: the int32 words
+    ``[RP, K / 128, 64]`` and their BF16 view ``[RP, K / 128, 128]`` (each row
+    padded, as :func:`bf16.load_rows`)."""
+    NQ: gl.constexpr = K // 128
+    words = gl.allocate_shared_memory(
+        gl.int32, [RP, NQ, 64], mx._padded_rows([RP, NQ, 64], NQ * 64, 8)
+    )
+    view = words.reinterpret(
+        gl.bfloat16, [RP, NQ, 128], mx._padded_rows([RP, NQ, 128], NQ * 128, 16)
+    )
+    return words, view
+
+
+@gluon.jit
+def _row_pairs(values, layout: gl.constexpr):
+    """BF16 pair words ``[RP, N / 2]`` of FP32 ``values [RP, N]`` (rounded),
+    element ``2 p`` in the low half, in ``layout``'s parent."""
+    RP: gl.constexpr = values.shape[0]
+    N: gl.constexpr = values.shape[1]
+    values = gl.convert_layout(values.to(gl.bfloat16), layout)
+    return mx.pack_bf16_pairs(gl.reshape(values, [RP, N // 2, 2]))
+
+
+@gluon.jit
+def _slot_share(mb, STAGE: gl.constexpr, count, BLOCKS: gl.constexpr):
+    """``(slot, block, step)``: the persistent slot schedule of stage
+    ``STAGE``. The grid splits into ``count`` runs of consecutive CTAs, one a
+    slot; a CTA runs blocks ``block, block + step, ...`` below ``BLOCKS`` of
+    its run's slot, so it stages the slot's rows in LDS once and streams its
+    weight blocks back to back. Every slot carries the same work (an MFMA
+    tile serves all of its routes), so the runs are as even as the grid
+    allows. ``block`` is ``BLOCKS`` (no work) when the rank has no route."""
+    c, _ = schedule.stage_rounds(mb.plan, STAGE)
+    G: gl.constexpr = schedule.grid(mb.plan)
+    slots = gl.maximum(count, 1)
+    slot = c * slots // G
+    lo = (slot * G + slots - 1) // slots
+    hi = ((slot + 1) * G + slots - 1) // slots
+    return slot, gl.where(count > 0, c - lo, BLOCKS), hi - lo
 
 
 @gluon.jit
@@ -597,25 +763,14 @@ def _relu2(acc):
 
 
 @gluon.jit
-def _rows_lds(K: gl.constexpr):
-    """An int32 LDS row of ``K`` BF16 values (two a word) and its BF16 view."""
-    lds: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
-    words = gl.allocate_shared_memory(gl.int32, [K // 2], lds)
-    return words, words.reinterpret(gl.bfloat16, [K], lds)
-
-
-@gluon.jit
-def _own_tasks(mb, STAGE: gl.constexpr, active):
-    """``(task, n)``: this CTA runs tasks ``task + i * grid`` of stage
-    ``STAGE`` for ``i < n``, the ones below ``active``."""
-    task, _ = schedule.stage_rounds(mb.plan, STAGE)
-    G: gl.constexpr = schedule.grid(mb.plan)
-    return task, gl.maximum(active - task + G - 1, 0) // G
-
-
-@gluon.jit
 def up_stage(mb, w, s, RANK: gl.constexpr):
-    """This CTA's eup tasks.
+    """This CTA's eup work: blocks of 32 intermediate columns of its slot
+    (:func:`_slot_share`).
+
+    The slot's routes (up to 8 a pass) multiply 32 rows of the expert's up
+    projection on BF16 MFMA tiles: SPLIT waves split K and NW16 waves split
+    the columns, so each weight byte is loaded and upcast once for all the
+    routes. The next block's weights load while a block multiplies.
 
     Args:
         mb: The launch's mailbox. ``xin`` / ``xflag`` hold every row's FFN
@@ -626,55 +781,91 @@ def up_stage(mb, w, s, RANK: gl.constexpr):
     """
     mb.stamp("eup", trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
-    G: gl.constexpr = schedule.grid(mb.plan)
     nw: gl.constexpr = gl.num_warps()
+    gl.static_assert(nw == SPLIT * NW16, "an MFMA task takes SPLIT * NW16 waves")
+    RP: gl.constexpr = _up_rows(R)
+    NQ: gl.constexpr = HIDDEN // 128
+    HALF: gl.constexpr = NQ // SPLIT // 2  # chain steps of half a block
+    WORDS: gl.constexpr = HIDDEN // 2  # xin words a row
+    stride: gl.constexpr = schedule.row_pairs(mb.plan)
     ids, mask, count = _local_routes(mb, RANK)
-    task, n = _own_tasks(mb, "eup", count * UP_BLOCKS)
+    slot, block, step = _slot_share(mb, "eup", count, UP_BLOCKS)
     mb.stamp("eup", trace.READY)
-    words, x_smem = _rows_lds(HIDDEN)
-    wl: gl.constexpr = gl.BlockedLayout([HIDDEN // (128 * nw)], [64], [nw], [0])
-    word = gl.arange(0, HIDDEN // 2, wl)
-    out_layout: gl.constexpr = _gemv_layouts(UP_N // 2, BLOCK_KB, nw)[1]
-    j = gl.arange(0, UP_N // 2, gl.SliceLayout(1, out_layout))
-    if n > 0:
+    if block < UP_BLOCKS:
         # Every row's input once: one wave waits for the last row's flags (the
         # boundary publishes the rows together), then the CTA checks them all.
-        lanes = gl.arange(0, 64 * nw, mailbox.lane_layout(nw))
-        mb.row(R - 1).pre_poll("xflag", lanes % XFLAGS)
+        lane = gl.arange(0, 64 * nw, mailbox.lane_layout(nw))
+        mb.row(R - 1).pre_poll("xflag", lane % XFLAGS)
         fl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [nw, 1], [1, 0])
         frow = gl.arange(0, ROWS, gl.SliceLayout(1, fl))[:, None]
         flag = gl.arange(0, XFLAGS, gl.SliceLayout(0, fl))[None, :]
         mb.poll_flags("xflag", mb.row_offset(frow) + flag)
         # No load may issue before every wave's poll returned.
         gl.barrier()
-    for i in range(n):
-        t = task + i * G
-        slot = t // UP_BLOCKS
-        col0 = (t % UP_BLOCKS) * UP_N
         expert, picks = _slot(ids, mask, slot)
-        we = w + expert.to(gl.int64) * (EXPERT_INTER * (HIDDEN // 2))
-        se = s + expert.to(gl.int64) * (EXPERT_INTER * (HIDDEN // MX_BLOCK))
-        for r in range(R):
-            pick = _pick_of(picks, r)
-            if pick >= 0:
-                rmb = mb.row(r)
-                words.store(rmb.load_words("xin", word))
-                gl.barrier()
-                acc_even, acc_odd = _pair_gemv(
-                    x_smem, we, se, col0, HIDDEN, UP_N, BLOCK_KB
+        routes = gl.sum((picks >= 0).to(gl.int32), 0)
+        words, x_smem = _rows_smem(RP, HIDDEN)
+        # Two rows a load group: 16 words a thread, 4 consecutive ones a load.
+        GR: gl.constexpr = _group_rows(RP)
+        q = gl.arange(0, GR * WORDS, gl.BlockedLayout([4], [64], [nw], [0]))
+        pl: gl.constexpr = gl.BlockedLayout([1, 2], [1, 64], [nw, 1], [1, 0])
+        for first in range(0, routes, RP):
+            # Each block's weights load in two halves, one ahead of the MFMAs.
+            low = _fp4_tiles(w, s, expert, block * UP_N, HIDDEN, 0, HALF, block >= 0)
+            high = _fp4_tiles(
+                w, s, expert, block * UP_N, HIDDEN, HALF, HALF, block >= 0
+            )
+            rows, pks = _route_list(picks, RP, first)
+            for g in gl.static_range(RP // GR):
+                # Groups past the pass's routes load nothing: their MFMA rows
+                # are never published.
+                if g * GR < routes - first:
+                    src = gl.full(q.shape, -1, gl.int32, q.type.layout)
+                    for j in gl.static_range(GR):
+                        src = gl.where(q // WORDS == j, _scalar(rows, g * GR + j), src)
+                    got = mb.load_words(
+                        "xin", 2 * gl.maximum(src, 0) * stride + _group_word(q % WORDS)
+                    )
+                    words.slice(g * GR, GR, 0).store(
+                        gl.reshape(gl.where(src >= 0, got, 0), [GR, NQ, 64])
+                    )
+            gl.barrier()
+            mb.stamp("eup", trace.COMPUTED)
+            ol: gl.constexpr = gl.SliceLayout(
+                2, gl.BlockedLayout([1, 1, 2], [1, 64, 1], [nw, 1, 1], [2, 1, 0])
+            )
+            p = gl.arange(0, UP_N // 2, gl.SliceLayout(0, ol))
+            rows = gl.convert_layout(rows, gl.SliceLayout(1, ol))
+            pks = gl.convert_layout(pks, gl.SliceLayout(1, ol))
+            base = gl.maximum(rows, 0) * stride + pks * (EXPERT_INTER // 2)
+            for b in range(block, UP_BLOCKS, step):
+                # Two halves load ahead of the half that multiplies.
+                nb = b + step
+                n0 = gl.minimum(nb, UP_BLOCKS - 1) * UP_N
+                low_ahead = _fp4_tiles(
+                    w, s, expert, n0, HIDDEN, 0, HALF, nb < UP_BLOCKS
                 )
-                # The next route overwrites the row.
-                gl.barrier()
-                pair = _bf16_bits(_relu2(acc_even)) | (
-                    _bf16_bits(_relu2(acc_odd)) << 16
+                acc = _fp4_acc(x_smem, low, 0, RP, _mfma_zeros())
+                high_ahead = _fp4_tiles(
+                    w, s, expert, n0, HIDDEN, HALF, HALF, nb < UP_BLOCKS
                 )
-                rmb.put("eact", pick * (EXPERT_INTER // 2) + col0 // 2 + j, pair)
+                acc = _fp4_acc(x_smem, high, HALF, RP, acc)
+                low = low_ahead
+                high = high_ahead
+                out = mx.gemv_result(acc, RP)
+                pair = gl.convert_layout(_row_pairs(_relu2(out), pl), ol)
+                at = (base + b * (UP_N // 2))[:, None] + p[None, :]
+                mb.put("eact", at, pair, mask=(rows >= 0)[:, None])
+            # The next pass overwrites the rows.
+            gl.barrier()
     mb.stamp("eup", trace.END)
 
 
 @gluon.jit
 def down_stage(mb, w, s, RANK: gl.constexpr):
-    """This CTA's edown tasks.
+    """This CTA's edown work: blocks of 32 hidden columns of its slot
+    (:func:`_slot_share`), all the slot's routes on BF16 MFMA tiles as in
+    :func:`up_stage`.
 
     Args:
         mb: The launch's mailbox.
@@ -684,52 +875,83 @@ def down_stage(mb, w, s, RANK: gl.constexpr):
     """
     mb.stamp("edown", trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
-    G: gl.constexpr = schedule.grid(mb.plan)
     nw: gl.constexpr = gl.num_warps()
+    RP: gl.constexpr = _down_rows(R)
+    NQ: gl.constexpr = EXPERT_INTER // 128
+    HALF: gl.constexpr = NQ // SPLIT // 2  # chain steps of half a block
     PAIRS: gl.constexpr = EXPERT_INTER // 2  # eact pairs a pick
+    stride: gl.constexpr = schedule.row_pairs(mb.plan)
     ids, mask, count = _local_routes(mb, RANK)
-    task, n = _own_tasks(mb, "edown", count * DOWN_BLOCKS)
+    slot, block, step = _slot_share(mb, "edown", count, DOWN_BLOCKS)
     mb.stamp("edown", trace.READY)
-    words, act = _rows_lds(EXPERT_INTER)
-    al: gl.constexpr = gl.BlockedLayout([PAIRS // (64 * nw)], [64], [nw], [0])
-    at = gl.arange(0, PAIRS, al)
-    lanes = gl.arange(0, 64 * nw, mailbox.lane_layout(nw))
-    # A hint pair of every other eup task of the pick (one per 32 pairs).
-    hints = gl.minimum(lanes * (PAIRS // 64), PAIRS - 1)
-    out_layout: gl.constexpr = _gemv_layouts(DOWN_N // 2, BLOCK_KB, nw)[1]
-    j = gl.arange(0, DOWN_N // 2, gl.SliceLayout(1, out_layout))
-    sl: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
-    first = gl.arange(0, 1, sl)
-    for i in range(n):
-        t = task + i * G
-        slot = t // DOWN_BLOCKS
-        block = t % DOWN_BLOCKS
-        col0 = block * DOWN_N
+    if block < DOWN_BLOCKS:
         expert, picks = _slot(ids, mask, slot)
-        we = w + expert.to(gl.int64) * (HIDDEN * (EXPERT_INTER // 2))
-        se = s + expert.to(gl.int64) * (HIDDEN * (EXPERT_INTER // MX_BLOCK))
-        for r in range(R):
-            pick = _pick_of(picks, r)
-            if pick >= 0:
-                rmb = mb.row(r)
-                rmb.pre_poll("eact", pick * PAIRS + hints)
-                (got,) = rmb.poll_many(("eact",), (pick * PAIRS + at,))
-                words.store(got)
-                gl.barrier()
-                acc_even, acc_odd = _pair_gemv(
-                    act, we, se, col0, EXPERT_INTER, DOWN_N, BLOCK_KB
+        # Each block's weights load in two halves, one ahead of the MFMAs.
+        low = _fp4_tiles(
+            w, s, expert, block * DOWN_N, EXPERT_INTER, 0, HALF, block >= 0
+        )
+        high = _fp4_tiles(
+            w, s, expert, block * DOWN_N, EXPERT_INTER, HALF, HALF, block >= 0
+        )
+        routes = gl.sum((picks >= 0).to(gl.int32), 0)
+        rows, pks = _route_list(picks, RP, 0)
+        lane = gl.arange(0, 64 * nw, mailbox.lane_layout(nw))
+        # One wave waits for a hint pair of every other eup block of the first
+        # route (one per 32 pairs) before the CTA polls the routes' rows.
+        hints = gl.minimum(lane * (PAIRS // 64), PAIRS - 1)
+        mb.row(_scalar(rows, 0)).pre_poll("eact", _scalar(pks, 0) * PAIRS + hints)
+        words, act = _rows_smem(RP, EXPERT_INTER)
+        # Two rows a poll: 8 pairs a thread, 4 consecutive ones a load.
+        GR: gl.constexpr = _group_rows(RP)
+        q = gl.arange(0, GR * PAIRS, gl.BlockedLayout([4], [64], [nw], [0]))
+        for g in gl.static_range(RP // GR):
+            if g * GR < routes:
+                # A row past the slot's routes polls the group's first route,
+                # which has a producer, and stores zeros.
+                src = gl.full(q.shape, _scalar(rows, g * GR), gl.int32, q.type.layout)
+                pick = gl.full(q.shape, _scalar(pks, g * GR), gl.int32, q.type.layout)
+                valid = q < 0
+                for j in gl.static_range(GR):
+                    r_j = _scalar(rows, g * GR + j)
+                    mine = (q // PAIRS == j) & (r_j >= 0)
+                    src = gl.where(mine, r_j, src)
+                    pick = gl.where(mine, _scalar(pks, g * GR + j), pick)
+                    valid = valid | mine
+                at = src * stride + pick * PAIRS + _group_word(q % PAIRS)
+                (got,) = mb.poll_many(("eact",), (at,))
+                words.slice(g * GR, GR, 0).store(
+                    gl.reshape(gl.where(valid, got, 0), [GR, NQ, 64])
                 )
-                gl.barrier()
-                y_even = acc_even.to(gl.bfloat16).to(gl.float32)
-                y_odd = acc_odd.to(gl.bfloat16).to(gl.float32)
-                pair = _bf16_bits(y_even) | (_bf16_bits(y_odd) << 16)
-                rmb.put("ey", pick * (HIDDEN // 2) + col0 // 2 + j, pair)
-                squares = gl.sum(y_even * y_even + y_odd * y_odd, axis=0)
-                rmb.put(
-                    "ess",
-                    pick * DOWN_BLOCKS + block + first,
-                    gl.full([1], 0.0, gl.float32, sl) + squares,
-                )
+        gl.barrier()
+        mb.stamp("edown", trace.COMPUTED)
+        pl: gl.constexpr = gl.BlockedLayout([1, 2], [1, 64], [nw, 1], [1, 0])
+        ol: gl.constexpr = gl.SliceLayout(
+            2, gl.BlockedLayout([1, 1, 2], [1, 64, 1], [nw, 1, 1], [2, 1, 0])
+        )
+        p = gl.arange(0, DOWN_N // 2, gl.SliceLayout(0, ol))
+        rows = gl.convert_layout(rows, gl.SliceLayout(1, ol))
+        pks = gl.convert_layout(pks, gl.SliceLayout(1, ol))
+        base = gl.maximum(rows, 0) * stride
+        for b in range(block, DOWN_BLOCKS, step):
+            # Two halves load ahead of the half that multiplies.
+            nb = b + step
+            n0 = gl.minimum(nb, DOWN_BLOCKS - 1) * DOWN_N
+            low_ahead = _fp4_tiles(
+                w, s, expert, n0, EXPERT_INTER, 0, HALF, nb < DOWN_BLOCKS
+            )
+            acc = _fp4_acc(act, low, 0, RP, _mfma_zeros())
+            high_ahead = _fp4_tiles(
+                w, s, expert, n0, EXPERT_INTER, HALF, HALF, nb < DOWN_BLOCKS
+            )
+            acc = _fp4_acc(act, high, HALF, RP, acc)
+            low = low_ahead
+            high = high_ahead
+            y = mx.gemv_result(acc, RP).to(gl.bfloat16).to(gl.float32)
+            pair = gl.convert_layout(_row_pairs(y, pl), ol)
+            at = (base + pks * (HIDDEN // 2) + b * (DOWN_N // 2))[:, None] + p[None, :]
+            mb.put("ey", at, pair, mask=(rows >= 0)[:, None])
+            squares = gl.convert_layout(gl.sum(y * y, axis=1), gl.SliceLayout(1, ol))
+            mb.put("ess", base + pks * DOWN_BLOCKS + b, squares, mask=rows >= 0)
     mb.stamp("edown", trace.END)
 
 
