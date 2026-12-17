@@ -96,8 +96,17 @@ def _route_projection(
                     other=0,
                 )
                 # gfx950 lowers the E2M1 operand to hardware scaled upcasts.
+                # fast_math skips the per-element NaN select for E8M0 scale
+                # 0xFF, which no finite checkpoint weight uses.
                 acc = tl.dot_scaled(
-                    packed, scales, "e2m1", tl.trans(x), None, "bf16", acc
+                    packed,
+                    scales,
+                    "e2m1",
+                    tl.trans(x),
+                    None,
+                    "bf16",
+                    acc,
+                    fast_math=True,
                 )
             else:
                 weight = tl.load(
@@ -179,7 +188,7 @@ def triton_relu2_moe_routes(
     activated = torch.empty((routes, intermediate), device=x.device, dtype=x.dtype)
     mxfp4 = up_scale is not None
     # Wide MXFP4 K tiles keep more weight bytes in flight per program.
-    block_k = 256 if mxfp4 else 64
+    block_k = 512 if mxfp4 else 64
     for inp, w, scale, out, routes_per_input, relu2 in (
         (x, up, up_scale, activated, topk_ids.size(1), True),
         (activated, down, down_scale, outputs, 1, False),
