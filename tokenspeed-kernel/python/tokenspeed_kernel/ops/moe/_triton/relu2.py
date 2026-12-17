@@ -138,85 +138,110 @@ def _route_plan(
     SortedRoutes,
     ExpertStarts,
     TileEnds,
+    Out,
     routes,
     expert_start,
+    H: tl.constexpr,
     EXPERTS: tl.constexpr,
     BLOCK_E: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_R: tl.constexpr,
     COUNT_BLOCK: tl.constexpr,
+    BLOCK_H: tl.constexpr,
 ):
-    """Group the local routes by expert for _route_projection.
+    """Group the local routes by expert and zero the other routes' output rows.
 
-    Ids holds the flattened global expert ID of each of the routes. Program b
-    places routes [b * BLOCK_R, (b + 1) * BLOCK_R) into SortedRoutes, ordered by
-    local expert and then by route index. It counts all routes, COUNT_BLOCK at a
-    time, to find the expert boundaries, so the order needs no communication
-    between programs. Program zero also writes ExpertStarts (EXPERTS + 1
-    entries) and TileEnds, each expert's exclusive end in the grid of
-    BLOCK_M-row tiles.
+    Ids holds the flattened global expert ID of each of the routes. Program
+    (b, c) zeroes columns [c * BLOCK_H, (c + 1) * BLOCK_H) of the H-wide Out
+    rows of the nonlocal routes among [b * BLOCK_R, (b + 1) * BLOCK_R).
+    Program (b, 0) also places the block's local routes into SortedRoutes,
+    ordered by local expert and then by route index. It counts all routes,
+    COUNT_BLOCK at a time, to find the expert boundaries, so the order needs no
+    communication between programs. Program (0, 0) also writes ExpertStarts
+    (EXPERTS + 1 entries) and TileEnds, each expert's exclusive end in the grid
+    of BLOCK_M-row tiles.
     """
     block = tl.program_id(0)
-    experts = tl.arange(0, BLOCK_E)
-    local = (experts < EXPERTS)[None, :]
     first_route = block * BLOCK_R
-    counts = tl.zeros((BLOCK_E,), tl.int32)
-    earlier = tl.zeros((BLOCK_E,), tl.int32)
-    for first in range(0, routes, COUNT_BLOCK):
-        route = first + tl.arange(0, COUNT_BLOCK)
-        expert = tl.load(Ids + route, mask=route < routes, other=-1) - expert_start
-        hits = ((expert[:, None] == experts[None, :]) & local).to(tl.int32)
-        counts += tl.sum(hits, 0)
-        earlier += tl.sum(hits * (route < first_route).to(tl.int32)[:, None], 0)
-    starts = tl.cumsum(counts, 0) - counts
-    if block == 0:
-        tl.store(ExpertStarts + experts, starts, mask=experts < EXPERTS)
-        tl.store(ExpertStarts + EXPERTS, tl.sum(counts, 0))
-        tiles = (counts + BLOCK_M - 1) // BLOCK_M
-        tl.store(TileEnds + experts, tl.cumsum(tiles, 0), mask=experts < EXPERTS)
     route = first_route + tl.arange(0, BLOCK_R)
     expert = tl.load(Ids + route, mask=route < routes, other=-1) - expert_start
-    hits = ((expert[:, None] == experts[None, :]) & local).to(tl.int32)
-    # A route's slot is its expert's start, the expert's routes in earlier
-    # blocks, and those before it in this block.
-    rank = tl.cumsum(hits, 0) - hits + (starts + earlier)[None, :]
+    nonlocal_route = (route < routes) & ((expert < 0) | (expert >= EXPERTS))
+    col = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     tl.store(
-        SortedRoutes + tl.sum(rank * hits, 1),
-        route,
-        mask=tl.sum(hits, 1) > 0,
+        Out + route[:, None].to(tl.int64) * H + col[None, :],
+        tl.zeros((BLOCK_R, BLOCK_H), Out.dtype.element_ty),
+        mask=nonlocal_route[:, None] & (col < H)[None, :],
     )
+    if tl.program_id(1) == 0:
+        experts = tl.arange(0, BLOCK_E)
+        local = (experts < EXPERTS)[None, :]
+        counts = tl.zeros((BLOCK_E,), tl.int32)
+        earlier = tl.zeros((BLOCK_E,), tl.int32)
+        for first in range(0, routes, COUNT_BLOCK):
+            counted = first + tl.arange(0, COUNT_BLOCK)
+            counted_expert = (
+                tl.load(Ids + counted, mask=counted < routes, other=-1) - expert_start
+            )
+            hits = ((counted_expert[:, None] == experts[None, :]) & local).to(tl.int32)
+            counts += tl.sum(hits, 0)
+            earlier += tl.sum(hits * (counted < first_route).to(tl.int32)[:, None], 0)
+        starts = tl.cumsum(counts, 0) - counts
+        if block == 0:
+            tl.store(ExpertStarts + experts, starts, mask=experts < EXPERTS)
+            tl.store(ExpertStarts + EXPERTS, tl.sum(counts, 0))
+            tiles = (counts + BLOCK_M - 1) // BLOCK_M
+            tl.store(TileEnds + experts, tl.cumsum(tiles, 0), mask=experts < EXPERTS)
+        hits = ((expert[:, None] == experts[None, :]) & local).to(tl.int32)
+        # A route's slot is its expert's start, the expert's routes in earlier
+        # blocks, and those before it in this block.
+        rank = tl.cumsum(hits, 0) - hits + (starts + earlier)[None, :]
+        tl.store(
+            SortedRoutes + tl.sum(rank * hits, 1),
+            route,
+            mask=tl.sum(hits, 1) > 0,
+        )
 
 
 def _plan_routes(
-    topk_ids: torch.Tensor, expert_start: int, local_experts: int, block_rows: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    topk_ids: torch.Tensor,
+    expert_start: int,
+    local_experts: int,
+    block_rows: int,
+    hidden: int,
+    output_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Group local routes by expert with _route_plan.
 
-    Returns int32 sorted routes [routes] (local routes first), expert starts
-    [local_experts + 1], and the exclusive tile end [local_experts] of each
-    expert in the grid of block_rows-row tiles.
+    Returns the [routes, hidden] output with zeroed nonlocal rows (local rows
+    are left for the down projection), int32 sorted routes [routes] (local
+    routes first), expert starts [local_experts + 1], and the exclusive tile
+    end [local_experts] of each expert in the grid of block_rows-row tiles.
     """
     routes = topk_ids.numel()
     device = topk_ids.device
+    outputs = torch.empty((routes, hidden), dtype=output_dtype, device=device)
     sorted_routes = torch.empty(routes, dtype=torch.int32, device=device)
     starts = torch.empty(local_experts + 1, dtype=torch.int32, device=device)
     tile_ends = torch.empty(local_experts, dtype=torch.int32, device=device)
-    block_routes = 32
-    _route_plan[(triton.cdiv(routes, block_routes),)](
+    block_routes, block_hidden = 32, 1024
+    _route_plan[(triton.cdiv(routes, block_routes), triton.cdiv(hidden, block_hidden))](
         topk_ids.reshape(-1).contiguous(),
         sorted_routes,
         starts,
         tile_ends,
+        outputs,
         routes,
         expert_start,
+        H=hidden,
         EXPERTS=local_experts,
         BLOCK_E=triton.next_power_of_2(local_experts),
         BLOCK_M=block_rows,
         BLOCK_R=block_routes,
         COUNT_BLOCK=512,
+        BLOCK_H=block_hidden,
         num_warps=4,
     )
-    return sorted_routes, starts, tile_ends
+    return outputs, sorted_routes, starts, tile_ends
 
 
 @register_kernel(
@@ -260,13 +285,12 @@ def triton_relu2_moe_routes(
     hidden = x.size(1)
     local_experts = up.size(0)
     intermediate = up.size(1) if up_scale is not None else up.size(2)
-    # Nonlocal routes have zero contribution on this EP rank.
-    outputs = torch.zeros((routes, hidden), dtype=output_dtype, device=x.device)
     if routes == 0:
-        return outputs
+        return torch.empty((0, hidden), dtype=output_dtype, device=x.device)
     block_rows = 16
-    sorted_routes, starts, tile_ends = _plan_routes(
-        topk_ids, expert_start, local_experts, block_rows
+    # Nonlocal routes have zero contribution on this EP rank.
+    outputs, sorted_routes, starts, tile_ends = _plan_routes(
+        topk_ids, expert_start, local_experts, block_rows, hidden, output_dtype
     )
     # Each nonempty expert has at most one partial tile. A static upper bound
     # keeps the launch graph-capturable even when routes change every step.

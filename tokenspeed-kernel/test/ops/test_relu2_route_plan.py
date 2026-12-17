@@ -28,12 +28,15 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU requi
 BLOCK_ROWS = 16
 
 
-def _check(ids, expert_start, experts):
-    sorted_routes, starts, tile_ends = _plan_routes(
-        ids, expert_start, experts, BLOCK_ROWS
+def _check(ids, expert_start, experts, hidden=1100):
+    outputs, sorted_routes, starts, tile_ends = _plan_routes(
+        ids, expert_start, experts, BLOCK_ROWS, hidden, torch.float32
     )
     local = ids.reshape(-1).long() - expert_start
-    routes = torch.nonzero((local >= 0) & (local < experts)).flatten()
+    is_local = (local >= 0) & (local < experts)
+    # Nonlocal rows are zero; local rows are left for the down projection.
+    assert (outputs[~is_local] == 0).all()
+    routes = torch.nonzero(is_local).flatten()
     # Local routes grouped by expert, in route order within each expert.
     expected = routes[torch.argsort(local[routes], stable=True)]
     counts = torch.bincount(local[routes], minlength=experts)
