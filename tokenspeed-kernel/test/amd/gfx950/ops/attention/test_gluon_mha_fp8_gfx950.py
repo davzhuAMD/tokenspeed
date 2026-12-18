@@ -157,6 +157,7 @@ def test_decode_keeps_small_fp8_probabilities(
         window_left=window_left,
         sinks=sinks,
         softmax_scale=SOFTMAX_SCALE,
+        long_window_split_grid=False,
     )
     expected, _ = torch_dense_attention(
         q,
@@ -442,6 +443,7 @@ def test_decode_and_extend_reject_block_scales():
             cache_seqlens=lengths,
             max_seqlen_k=PAGE_SIZE,
             **block_scales,
+            long_window_split_grid=False,
         )
     with pytest.raises(ValueError, match=f"unit scale, got {scale}"):
         launch_gluon_mha_extend_gfx950(
