@@ -317,10 +317,11 @@ never overrides an explicit registration method or thread count. Without one,
 NVIDIA keeps the original serial allocation policy, and ROCm defaults to
 parallel registration because it page-locks a large Host L2 faster than serial
 `hipHostMalloc`, most of all on hosts behind a virtualizing IOMMU. With kernel
-NUMA balancing enabled, ROCm keeps `hipHostMalloc`: NUMA balancing migrates
-registered pages, and every migration suspends the process's GPU queues (see
-the server configuration's "Scheduler and memory" section). The opt-in
-`--host-memory-policy interleave` takes the engine's memory out of NUMA
+NUMA balancing enabled, ROCm keeps `hipHostMalloc`, although with the ROCm 7.2
+runtime PyTorch 2.14 bundles its pages are registered private anonymous pages
+too: NUMA balancing migrates them, and every migration suspends the process's
+GPU queues (see the server configuration's "Scheduler and memory" section). The
+opt-in `--host-memory-policy interleave` takes the engine's memory out of NUMA
 balancing as a whole instead of per allocation: the launcher sets the policy
 before the ranks start, so every private mapping a rank makes, registered or
 not, carries an explicit policy that balancing does not scan. Bound pools keep
