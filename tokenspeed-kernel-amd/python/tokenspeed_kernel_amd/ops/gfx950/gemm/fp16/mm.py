@@ -133,6 +133,78 @@ def _tile_to_pid(
     return pid_m, pid_n
 
 
+# 256-deep K-major operand tiles in LDS (the tiles of at most 64 rows that
+# the tiled MFMA GEMMs copy straight from global memory with BLOCK_K = 256).
+#
+# A direct-to-LDS copy (buffer_load ... lds) writes each wave instruction's
+# 64 x 16 bytes to 1 KB of contiguous LDS in lane order, so padding can only
+# sit between 512-element intervals, and two 256-element K rows share one.
+# The MFMA operand read (ds_read_b128, 16x16x32 with eight K values a lane)
+# has lane l read row l % 16 at 16-byte chunk c + l // 16. The rocprofv3 bank
+# conflict counts on gfx950 fit this rule for these reads: the LDS serves a
+# half wave at a time over 512 bytes of banks, and two of the 32 lanes whose
+# 16 bytes fall in one 16-byte slot of those 512 bytes, at different
+# addresses, cost a cycle more. Rows in order with 16 elements of padding an
+# interval put rows 2i and 2i + 1 in one slot: a two-way conflict on every
+# read (SQ_LDS_BANK_CONFLICT at half of SQ_LDS_IDX_ACTIVE).
+#
+# This layout pads each interval by 32 elements, which moves it by four
+# slots, and XORs the second chunk bit of the odd rows, so the 16 rows and
+# two chunks of a half wave read 32 distinct slots (0 conflict cycles in
+# rocprofv3 on gfx950). That bit varies only between the half waves of a
+# read, so each lane keeps one base address plus a constant offset per K
+# step; each 8-element K run stays contiguous, so copies and reads keep their
+# 16-byte vectors. The layout moves data only: every result keeps its bits.
+# Other depths keep the padded row order: 512-deep rows land 32 bytes apart
+# and already read conflict-free, and no layout tried removed the two-way
+# conflicts that 64-deep tiles show.
+
+
+@gluon.constexpr_function
+def _mfma_lds_k256_offsets(rows: int):
+    """[row, k] bases of each LDS element offset bit of a 256-deep tile."""
+    bases = [[0, 1 << bit] for bit in range(8)] + [[1, 16]]
+    row = 2
+    while row < rows:
+        bases.append([row, 0])
+        row *= 2
+    return bases
+
+
+@gluon.constexpr_function
+def _mfma_lds_k256_shared_layout(rows: int, k_major_to_kn: bool):
+    bases = _mfma_lds_k256_offsets(rows)
+    shape = [rows, 256]
+    if k_major_to_kn:
+        bases = [[k, row] for row, k in bases]
+        shape = [256, rows]
+    return gl.PaddedSharedLayout([[512, 32]], bases, [], shape)
+
+
+@gluon.constexpr_function
+def _mfma_lds_copy_layout(offset_bases, vector_bits: int, num_warps: int, shape):
+    """Global-load layout whose direct-to-LDS copies follow ``offset_bases``.
+
+    Lane l of a wave copies 2**vector_bits elements to LDS offset
+    l * 2**vector_bits of its interval, as the copy instruction requires; the
+    offset bits above a wave instruction go to the warps, then to registers.
+    Warps past the tile repeat the copies of the first ones.
+    """
+    lanes = 6
+    warp_bits = num_warps.bit_length() - 1
+    rest = offset_bases[vector_bits + lanes :]
+    warp_bases = rest[:warp_bits]
+    while len(warp_bases) < warp_bits:
+        warp_bases.append([0, 0])
+    return gl.DistributedLinearLayout(
+        reg_bases=offset_bases[:vector_bits] + rest[warp_bits:],
+        lane_bases=offset_bases[vector_bits : vector_bits + lanes],
+        warp_bases=warp_bases,
+        block_bases=[],
+        shape=shape,
+    )
+
+
 @gluon.constexpr_function
 def _mfma_lds_gload_layout_a(block_m: int, block_k: int, _num_warps: int):
     if _num_warps == 8 and block_m == 128 and block_k == 64:
@@ -148,8 +220,10 @@ def _mfma_lds_gload_layout_a(block_m: int, block_k: int, _num_warps: int):
     if block_m <= 64 or block_k >= 128:
         if block_k >= 512:
             return gl.BlockedLayout([1, 8], [1, 64], [_num_warps, 1], [1, 0])
-        if block_k >= 256:
-            return gl.BlockedLayout([1, 8], [2, 32], [_num_warps, 1], [1, 0])
+        if block_k == 256:
+            return _mfma_lds_copy_layout(
+                _mfma_lds_k256_offsets(block_m), 3, _num_warps, [block_m, 256]
+            )
         if block_k >= 128:
             return gl.BlockedLayout([1, 8], [4, 16], [_num_warps, 1], [1, 0])
         return gl.BlockedLayout([1, 8], [8, 8], [_num_warps, 1], [1, 0])
@@ -176,8 +250,9 @@ def _mfma_lds_gload_layout_b(block_n: int, block_k: int, _num_warps: int):
     if block_n <= 64 or block_k >= 128:
         if block_k >= 512:
             return gl.BlockedLayout([8, 1], [64, 1], [1, _num_warps], [0, 1])
-        if block_k >= 256:
-            return gl.BlockedLayout([8, 1], [32, 2], [1, _num_warps], [0, 1])
+        if block_k == 256:
+            offsets = [[k, n] for n, k in _mfma_lds_k256_offsets(block_n)]
+            return _mfma_lds_copy_layout(offsets, 3, _num_warps, [256, block_n])
         if block_k >= 128:
             return gl.BlockedLayout([8, 1], [16, 4], [1, _num_warps], [0, 1])
         return gl.BlockedLayout([8, 1], [8, 8], [1, _num_warps], [0, 1])
@@ -197,6 +272,10 @@ def _mfma_lds_gload_layout_tail(tail_m: int, block_k: int, num_warps: int):
     # would write LDS twice; dword copies keep one owner per element.
     if block_k <= 512 and tail_m >= num_warps * (512 // block_k):
         return _mfma_lds_gload_layout_a(tail_m, block_k, num_warps)
+    if block_k == 256:
+        return _mfma_lds_copy_layout(
+            _mfma_lds_k256_offsets(tail_m), 1, num_warps, [tail_m, 256]
+        )
     lanes_k = min(block_k // 2, 64)
     return gl.BlockedLayout([1, 2], [64 // lanes_k, lanes_k], [num_warps, 1], [1, 0])
 
@@ -282,6 +361,8 @@ def _mfma_lds_manual_shared_layout_b(block_n: int, block_k: int):
 @gluon.constexpr_function
 def _mfma_lds_shared_layout_a(dot_layout_a, block_m: int, block_k: int, dtype):
     if block_m <= 64 or block_k >= 128:
+        if block_k == 256:
+            return _mfma_lds_k256_shared_layout(block_m, False)
         return _mfma_lds_manual_shared_layout_a(block_m, block_k)
     layout = gl.amd.cdna4.compute_efficient_padded_shared_layout(
         dot_layout_a,
@@ -297,6 +378,8 @@ def _mfma_lds_shared_layout_a(dot_layout_a, block_m: int, block_k: int, dtype):
 @gluon.constexpr_function
 def _mfma_lds_shared_layout_b(dot_layout_b, block_n: int, block_k: int, dtype):
     if block_n <= 64 or block_k >= 128:
+        if block_k == 256:
+            return _mfma_lds_k256_shared_layout(block_n, True)
         return _mfma_lds_manual_shared_layout_b(block_n, block_k)
     layout = gl.amd.cdna4.compute_efficient_padded_shared_layout(
         dot_layout_b,
@@ -723,7 +806,13 @@ def gluon_mm_a16w16_medium_gfx950(
         tile = pid % num_tiles
         split = pid // num_tiles
         k_base = split * (K // SPLIT_K)
-    pid_m, pid_n = _tile_to_pid(tile, num_pid_m, num_pid_n, GROUP_SIZE_M)
+    if num_pid_m == 1:
+        # One row tile: the tile is the column tile. This skips the grouped
+        # order's two runtime divisions, which sit before the first copy.
+        pid_m = tile * 0
+        pid_n = tile
+    else:
+        pid_m, pid_n = _tile_to_pid(tile, num_pid_m, num_pid_n, GROUP_SIZE_M)
 
     gl.static_assert(
         BLOCK_M % 16 == 0, "tiled MFMA GEMM requires BLOCK_M multiple of 16"

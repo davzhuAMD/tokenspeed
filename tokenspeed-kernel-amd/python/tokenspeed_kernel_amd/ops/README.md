@@ -238,6 +238,19 @@ eight outputs per lane store C through a row-contiguous layout, 16 bytes per
 lane. An optional XCD remap keeps the M tiles that share a weight tile on one
 XCD's L2.
 
+Operand tiles of at most 64 rows and 256 deep use their own LDS layout
+(`_mfma_lds_k256_offsets`): 32 elements of padding after each 512-element
+interval, and the second row of each interval reads its 16-byte K chunks 0-3
+as 2, 3, 0, 1. In rows-in-order padded layouts the two rows of an interval
+share a bank slot, and every MFMA operand read (`ds_read_b128`) conflicts two
+ways; with this layout the 32 lanes of a half wave hit 32 distinct 16-byte
+slots of 512 bytes (rocprofv3 `SQ_LDS_BANK_CONFLICT` 655,360 to 0 on Ergo's
+TP8 QKV at 7 rows). The copies stay 16-byte direct-to-LDS loads, whose global
+layout is derived from the shared one, and results keep their bits. 512-deep
+tiles already read conflict-free; 64-deep tiles still conflict two ways. A
+launch of one row tile takes each program's tile as its column tile, skipping
+the grouped tile order's runtime divisions before the first copy.
+
 ### gfx950 skinny BF16 GEMM
 
 `gluon_mm_a16w16_skinny_gfx950` (`gemm/fp16/skinny.py`) computes `A @ B.T` for
