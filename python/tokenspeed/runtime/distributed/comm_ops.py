@@ -672,6 +672,38 @@ def prepare_broadcast(
     return backend.prepare_broadcast(group, cap_bytes, timeout_ns)
 
 
+def reserve_all_reduce_buffers(
+    group: Group,
+    *,
+    staged_max_numel: int,
+    producer_direct_max_numel: int,
+    dtype: torch.dtype,
+    backend: CommBackend | None,
+) -> None:
+    """Reserve what ``prepare_all_reduce_buffers`` takes with the same
+    arguments, before the backend's shared buffers (the Iris heap) exist.
+
+    Call it first where the preparation may be the one that creates them:
+    the creator sizes the shared buffers for its own state within a floor that
+    later preparations share.
+
+    Args:
+        group: Global ranks participating in the reductions.
+        staged_max_numel: Maximum ordinary all-reduce payload in elements.
+        producer_direct_max_numel: Maximum producer-direct payload in elements.
+        dtype: Element type shared by the prepared paths.
+        backend: Backend to reserve on, or ``None`` for the global backend.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    backend.reserve_all_reduce_buffers(
+        group,
+        staged_max_numel=staged_max_numel,
+        producer_direct_max_numel=producer_direct_max_numel,
+        dtype=dtype,
+    )
+
+
 def prepare_all_reduce_buffers(
     group: Group,
     *,

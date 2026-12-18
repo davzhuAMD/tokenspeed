@@ -218,10 +218,18 @@ def _use_two_stage_producer_direct(
     total_numel: int,
     dtype: torch.dtype,
 ) -> bool:
+    """Whether a producer-direct pull runs the two-shot instead of the one-shot.
+
+    16-bit payloads below the group's measured floor take the one-shot, which
+    sums in rank order. FP32 payloads take the two-shot at every size, as the
+    staged FP32 reduction does (FP32 has no Lamport or tuned staged path), so
+    an FP32 sum has the same bits whether its producer wrote Iris memory or an
+    ordinary tensor.
+    """
     min_bytes = _PRODUCER_TWO_SHOT_MIN_BYTES.get(world_size)
     return (
         min_bytes is not None
-        and total_numel * dtype.itemsize >= min_bytes
+        and (dtype == torch.float32 or total_numel * dtype.itemsize >= min_bytes)
         and _use_two_stage_plain(world_size, total_numel, dtype)
     )
 

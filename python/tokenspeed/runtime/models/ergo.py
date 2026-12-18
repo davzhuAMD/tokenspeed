@@ -25,7 +25,6 @@ from collections.abc import Iterable
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from tokenspeed_kernel.ops.activation import relu2
 from tokenspeed_kernel.ops.attention.prologue import HeadNorm
 from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.residual import rms_norm_gated_residual
@@ -37,6 +36,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_reduce,
     can_acquire_all_reduce_outputs,
     prepare_all_reduce_buffers,
+    reserve_all_reduce_buffers,
 )
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.distributed.process_group_manager import process_group_manager
@@ -338,12 +338,16 @@ class ErgoMLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        projected, _ = self.up(x)
-        # One launch squares the positive part in FP32 and rounds it to BF16
-        # once, as relu().square() does.
-        activated = relu2(projected, projected, fp8_scale=None)
+        activated = self.up_relu2(x)
         out = _reduction_output(self.down, x.shape[0], activated)
         return self.down(activated, out=out)[0]
+
+    def up_relu2(self, x: torch.Tensor) -> torch.Tensor:
+        """``relu(up(x)) ** 2`` in BF16: the projection rounded to BF16, its
+        positive part squared in FP32 and rounded once, as relu().square()
+        does. Where the selected GEMM has the epilogue (gfx950 decode rows)
+        this is one launch; otherwise ``relu2`` follows the GEMM."""
+        return mm(x, self.up.weight, activation="relu2")
 
 
 class ErgoMoE(nn.Module):
@@ -398,14 +402,19 @@ class ErgoMoE(nn.Module):
         writes its unreduced FP32 GEMM output, so the boundary's one BF16
         rounding of the FP32 sum replaces the BF16 rounding of each rank's
         partial and of their BF16 sum. The routed local sum is unchanged.
+
+        The buffer is the all-reduce's own producer-direct memory where the
+        backend lends it (Iris on gfx950, prepared by
+        ``prepare_communication_runtime``), so the reduction reads the
+        partials in place instead of copying them to its staging buffer; the
+        sum is the same. Elsewhere it is an ordinary allocation.
         """
-        partials = torch.empty(
-            (2, x.size(0), self.shared.down.output_size),
-            dtype=torch.float32,
-            device=x.device,
+        (partials,) = acquire_all_reduce_outputs(
+            ((2, x.size(0), self.shared.down.output_size),),
+            x.new_empty(0, dtype=torch.float32),
+            self.joint_group,
         )
-        projected, _ = self.shared.up(x)
-        activated = relu2(projected, projected, fp8_scale=None)
+        activated = self.shared.up_relu2(x)
         # The shared expert is BF16, so its down projection is a plain GEMM.
         mm(activated, self.shared.down.weight, out_dtype=torch.float32, out=partials[0])
         self.routed.local_sum(x, partials[1])
@@ -738,8 +747,11 @@ class ErgoForCausalLM(BaseCausalLM):
         ``ErgoRoutedExperts`` sums FP32 outputs over the MoE TP/EP group. With
         capacity prepared there, sums up to ``_MOE_FP32_ALL_REDUCE_MAX_BYTES``
         take the backend's FP32 path (Iris on gfx950) instead of RCCL; larger
-        ones keep RCCL. Collective over that group: every rank calls it before
-        cache planning and graph capture.
+        ones keep RCCL. The same capacity of producer-direct memory holds
+        ``ErgoMoE``'s joint partials, which the reduction then reads in place;
+        it is reserved first, as this preparation creates the Iris heap.
+        Collective over that group: every rank calls it before cache planning
+        and graph capture.
         """
         moe = self.mapping.moe
         if moe.tp_ep_size == 1:
@@ -749,13 +761,14 @@ class ErgoForCausalLM(BaseCausalLM):
             2 * max_num_tokens * self.config.hidden_size,
             _MOE_FP32_ALL_REDUCE_MAX_BYTES // torch.float32.itemsize,
         )
-        prepared = prepare_all_reduce_buffers(
-            moe.tp_ep_group,
+        capacities = dict(
             staged_max_numel=capacity,
-            producer_direct_max_numel=0,
+            producer_direct_max_numel=capacity,
             dtype=torch.float32,
             backend=None,
         )
+        reserve_all_reduce_buffers(moe.tp_ep_group, **capacities)
+        prepared = prepare_all_reduce_buffers(moe.tp_ep_group, **capacities)
         if self.model.config.decode_monokernel:
             # The launches' mailbox scratch lives on the same Iris heap.
             group = moe.tp_ep_group

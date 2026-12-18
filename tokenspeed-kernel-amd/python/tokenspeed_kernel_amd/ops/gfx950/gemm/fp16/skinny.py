@@ -401,12 +401,16 @@ def gluon_mm_a16w16_skinny_reduce_gfx950(
     SPLIT_K: gl.constexpr,
     REDUCE_M: gl.constexpr,
     REDUCE_N: gl.constexpr,
+    RELU2: gl.constexpr,
 ):
     """Sum the skinny GEMM's split-K partials, round once and store C.
 
     The ``[SPLIT_K, PARTIAL_M, N]`` partials add in split order
     (``((p0 + p1) + p2) + ...`` in FP32) into the contiguous ``[M, N]`` C;
-    each program reduces ``REDUCE_M`` rows of ``REDUCE_N`` columns."""
+    each program reduces ``REDUCE_M`` rows of ``REDUCE_N`` columns. ``RELU2``
+    stores ``relu(C) ** 2`` instead: the sum rounded to C's dtype, its
+    positive part squared in FP32 and rounded once, as the GEMM followed by
+    ``activation.relu2``."""
     gl.static_assert(N % REDUCE_N == 0, "skinny reduce needs N divisible by REDUCE_N")
     # Every offset below is int32 except the bases: a program's own tile
     # offsets, and a split's distance from the first split's partial. The
@@ -438,6 +442,9 @@ def gluon_mm_a16w16_skinny_reduce_gfx950(
         total += cdna4.buffer_load(
             ptr=base + s * (PARTIAL_M * N), offsets=offsets, mask=mask, other=0.0
         )
+    if RELU2:
+        positive = gl.maximum(total.to(c_ptr.dtype.element_ty).to(gl.float32), 0.0)
+        total = positive * positive
     cdna4.buffer_store(
         ptr=gl.multiple_of(c_ptr + tile, _POINTER_ALIGN_BYTES),
         offsets=offsets,
@@ -519,12 +526,13 @@ def _main_options(N: int, K: int, row_tile: int) -> dict[str, int]:
     )
 
 
-def _reduce_options(N: int, K: int) -> dict[str, int]:
+def _reduce_options(N: int, K: int, relu2: bool) -> dict[str, int]:
     return dict(
         PARTIAL_M=SKINNY_PARTIAL_M,
         SPLIT_K=_SKINNY_CONFIGS[(N, K)].split_k,
         REDUCE_M=SKINNY_REDUCE_M,
         REDUCE_N=SKINNY_BLOCK_N,
+        RELU2=relu2,
         num_warps=_NUM_WARPS,
     )
 
@@ -553,7 +561,8 @@ def _check_aligned(**tensors: torch.Tensor) -> None:
 def compile_gluon_mm_a16w16_skinny_gfx950(B: torch.Tensor) -> None:
     """Compile, without launching, every skinny GEMM binary for a weight.
 
-    That is one binary per row tile, and the reduce.
+    That is one binary per row tile, and the reduce with and without its
+    ``relu2`` epilogue.
 
     The binaries depend on the weight's shape and on nothing a launch varies:
     not the row count, and not where the activation, the weight or the output
@@ -589,20 +598,23 @@ def compile_gluon_mm_a16w16_skinny_gfx950(B: torch.Tensor) -> None:
             K,
             **_main_options(N, K, row_tile),
         )
-    compile_ahead(
-        gluon_mm_a16w16_skinny_reduce_gfx950,
-        partials,
-        out,
-        rows,
-        N,
-        **_reduce_options(N, K),
-    )
+    # Both reduce epilogues: the plain GEMM's and mm's relu2 activation.
+    for relu2 in (False, True):
+        compile_ahead(
+            gluon_mm_a16w16_skinny_reduce_gfx950,
+            partials,
+            out,
+            rows,
+            N,
+            **_reduce_options(N, K, relu2),
+        )
 
 
 def launch_gluon_mm_a16w16_skinny_gfx950(
     A: torch.Tensor,
     B: torch.Tensor,
     *,
+    relu2: bool,
     out: torch.Tensor | None,
 ) -> torch.Tensor:
     """Compute a few rows of dense ``A @ B.T`` by streaming the weight.
@@ -616,11 +628,13 @@ def launch_gluon_mm_a16w16_skinny_gfx950(
         B: Contiguous ``[N, K]`` BF16 weight on ``A``'s device, 16-byte
             aligned; ``(M, N, K)`` must pass
             ``supports_gluon_mm_a16w16_skinny_gfx950``.
+        relu2: Store ``relu(A @ B.T) ** 2`` instead, bitwise the GEMM followed
+            by ``activation.relu2`` (the reduce's ``RELU2`` epilogue).
         out: Contiguous ``[M, N]`` BF16 destination on ``A``'s device, 16-byte
             aligned, or None to allocate one.
 
     Returns:
-        ``[M, N]`` BF16 product.
+        ``[M, N]`` BF16 product, or its squared ReLU with ``relu2``.
     """
     if A.ndim != 2 or B.ndim != 2 or A.shape[1] != B.shape[1]:
         raise ValueError(
@@ -664,6 +678,6 @@ def launch_gluon_mm_a16w16_skinny_gfx950(
         A, B, partials, M, N, K, **_main_options(N, K, row_tile)
     )
     gluon_mm_a16w16_skinny_reduce_gfx950[(-(-M // SKINNY_REDUCE_M) * num_tiles,)](
-        partials, out, M, N, **_reduce_options(N, K)
+        partials, out, M, N, **_reduce_options(N, K, relu2)
     )
     return out

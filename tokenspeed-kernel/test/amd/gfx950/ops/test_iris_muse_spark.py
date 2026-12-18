@@ -2353,7 +2353,7 @@ def _muse_moetail_reference(x, weight, stream, post, alpha, beta, pre):
     if x.shape[0] > 8:
         counters = torch.zeros(1, dtype=torch.int32, device=x.device)
         launch_gluon_mm_a16w16_decode_gfx950(
-            x, weight, torch.bfloat16, counters=counters, out=branch
+            x, weight, torch.bfloat16, counters=counters, relu2=False, out=branch
         )
     else:
         for row in range(x.shape[0]):

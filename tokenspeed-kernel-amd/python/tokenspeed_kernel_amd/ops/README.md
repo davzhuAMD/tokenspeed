@@ -159,6 +159,14 @@ Qwen3.8-Flash-Next decode batches.
   graphs captured inside `capture_session`, as serving captures them: outside
   one, `zeroed_state` zeroes each launch's arrival counters with an extra
   launch in the graph, about 1.5-2 us per GEMM.
+- `relu2=True` stores `relu(A @ B.T) ** 2` (the kernel's `RELU2` epilogue,
+  after the split-K sum): C rounded to its dtype, its positive part squared in
+  FP32 and rounded once, bitwise the GEMM followed by `activation.relu2`. The
+  tiles and summation order are the plain GEMM's, and `warm_variants`
+  compiles every bucket's relu2 binary. `mm(activation="relu2")` takes it for
+  Ergo's shared up (1024 x 8192 a TP8 rank), one launch instead of two: 6.5
+  against 8.4 us at 7 rows, 21.8 against 23.4 us at 448 (graph replay, cold
+  weights, MI350X).
 - `launch_gluon_mm_a16w16_decode_add3_gfx950` computes `A @ B.T + X + Y` in
   one launch, adding both BF16 addends to the FP32 accumulator before the
   single rounding. It reuses the decode tile for `M` and accepts only buckets
@@ -270,10 +278,11 @@ a few BF16 rows against a cold `[N, K]` weight whose read dominates.
   smaller of two row tiles, 64 or 128 rows, that covers M; past 128 rows it
   runs ceil(M / 128) tiles of 128 rows, each reading the weight again (the
   128-row binary has the row-tile arithmetic, `ROW_TILED`; the 64-row one
-  does not). The binaries (one per row tile, and the reduce)
-  depend only on the weight's shape: the kernels specialize no pointer, so
-  neither a tensor's alignment class nor whether its storage fits in 2 GB
-  keys a binary, and they state the 16-byte alignment instead.
+  does not). The binaries (one per row tile, and the reduce with and without
+  its relu2 epilogue) depend only on the weight's shape: the kernels
+  specialize no pointer, so neither a tensor's alignment class nor whether
+  its storage fits in 2 GB keys a binary, and they state the 16-byte
+  alignment instead.
   `compile_gluon_mm_a16w16_skinny_gfx950(B)` compiles them without a launch,
   whatever row count startup runs and wherever the served activation and
   output live.
@@ -282,6 +291,11 @@ a few BF16 rows against a cold `[N, K]` weight whose read dominates.
   row tile at its first launch.
 - A row's bits depend only on that row and the weight: not on M, on the row
   tile, or on the other rows of the launch.
+- `relu2=True` makes the reduce store `relu(C) ** 2` of the BF16-rounded sum,
+  squared in FP32 and rounded once (bitwise the GEMM followed by
+  `activation.relu2`); `compile_gluon_mm_a16w16_skinny_gfx950` compiles the
+  reduce with and without it. Ergo's shared up at 56 rows: 10.3 against
+  12.2 us for the GEMM and the separate relu2 (graph replay, cold weights).
 - The first launch writes FP32 partials to scratch laid out
   `[SPLIT_K, 256, N]` row-major (256 = `SKINNY_MAX_M`): split `s`, row `m`,
   column `n` is element `(s * 256 + m) * N + n`. Split `s` covers
