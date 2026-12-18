@@ -62,7 +62,11 @@ _MX_BLOCK_GL = gl.constexpr(_MX_BLOCK)
 # LDS reads: it pays where one block is in flight and every step waits on
 # memory (the 16-row up projection: 0.962 against 0.995 of the Triton time
 # at 56 rows, and 0.982 against 1.045 on recorded 7-row routing); elsewhere
-# reading first measured as fast or faster.
+# reading first measured as fast or faster. Deeper rings (3-6 stages of
+# 128- to 512-wide K tiles) measured slower on average at 7-56 rows, and so
+# did a persistent grid of two programs a CU running these tiles (1.01-1.48x
+# up to 448 rows): the hardware dispatcher balances the programs across CUs
+# better than a fixed assignment of tiles to programs.
 _TILES = {
     16: ((64, 512, 2, True), (128, 256, 3, False)),
     32: ((128, 256, 2, False), (128, 256, 2, False)),
