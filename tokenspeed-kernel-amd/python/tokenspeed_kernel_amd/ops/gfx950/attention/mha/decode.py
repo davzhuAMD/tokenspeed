@@ -126,7 +126,9 @@ _SLIDING_SPLIT_COUNTERS: dict[tuple[int, int, int, int], torch.Tensor] = {}
 # are not its limit (Ergo's 512-token window ran 2% slower), and full
 # attention's verify ran 14-19% faster at one request but 4-12% slower at two
 # or more requests with 32 MB or more of KV from memory, so both keep row
-# order.
+# order. The swizzled copies' lanes fetch 64-byte runs out of address order,
+# which costs the texture addresser more cycles (TA_TA_BUSY 16-70% higher)
+# once a kernel streams near the memory rate.
 
 
 @gluon.constexpr_function
