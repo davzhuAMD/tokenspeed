@@ -84,6 +84,89 @@ _SLIDING_SPLIT_COUNTERS: dict[tuple[int, int, int, int], torch.Tensor] = {}
 
 
 # ===-----------------------------------------------------------------------===#
+# K/V page tiles in LDS
+# ===-----------------------------------------------------------------------===#
+#
+# gfx950 LDS has 64 banks of 4 bytes and serves 256 bytes a cycle. A
+# ds_read_b128 (the QK MFMA's K operand: lane l reads token l % 16 of a
+# 16-token tile and dims 8 * (l // 16) up of a 32-dim step) runs in four
+# phases of 16 lanes: lanes 0-3, 12-15, 20-23 and 24-27, then lanes 4-11,
+# 16-19 and 28-31, then the same two 32 lanes on. A ds_read_b64_tr_b16 (the PV
+# MFMA's V operand: lane l reads dims 4 * (l % 4) up of a 16-dim tile, of token
+# 4 * (l // 16) + (l % 16) // 4 of a 16-token tile) runs in two phases of 32
+# lanes. A phase takes one more cycle for each access that another lane's
+# different address puts in the same bank.
+#
+# Tokens in row order put 4 tokens of a phase in the same banks at head dim 128
+# (256-byte rows, 16 elements of padding every 512): every K and V read is a
+# 4-way conflict, 68% of a one-wave work-group's LDS cycles and 75% of a
+# four-wave one's (rocprofv3 SQ_LDS_BANK_CONFLICT / SQ_LDS_IDX_ACTIVE).
+# XORing the dims of token t with 32 * (t % 4) gives each phase all 64 banks
+# (0 conflict cycles). The XOR moves whole 16-byte runs within a row, so the
+# copies stay 16-byte direct-to-LDS loads and the reads keep their
+# instructions; only where data sits changes, so every result keeps its bits.
+# Head dims 64 and 256 take the masks the same phase model finds
+# conflict-free; FP8 caches read other instructions and keep row order.
+#
+# Where it is used follows measurements (MI350X): the four-wave sliding-window
+# work-groups share one LDS and gain the most (the DSpark drafter's 32K
+# window: 25% faster at 64K, 1 to 8 requests). A one-wave work-group's reads
+# are not its limit (Ergo's 512-token window ran 2% slower), and full
+# attention's verify ran 14-19% faster at one request but 4-12% slower at two
+# or more requests with 32 MB or more of KV from memory, so both keep row
+# order.
+
+
+@gluon.constexpr_function
+def _kv_page_swizzle(head_dim, element_bits, num_warps, is_sliding):
+    """(padding, ((token bit, dim XOR), ...)) of the K and V page tiles in
+    LDS, or None for the padded row order of attention_layouts."""
+    if element_bits != 16 or num_warps == 1 or not is_sliding:
+        return None
+    return {
+        64: (16, ((1, 16), (2, 40))),
+        128: (16, ((0, 32), (1, 64))),
+        256: (16, ((0, 64),)),
+    }[head_dim]
+
+
+@gluon.constexpr_function
+def _kv_page_lds_layouts(block_n, head_dim, element_bits, num_warps, swizzle):
+    """The shared layout of a [block_n, head_dim] K or V page tile under
+    ``swizzle`` (see _kv_page_swizzle), and the global-load layout whose
+    direct-to-LDS copies fill it.
+
+    A copy (buffer_load ... lds) writes each wave instruction's 64 x 16 bytes
+    to 1 KB of contiguous LDS in lane order, so padding sits between 1 KB
+    intervals and the swizzle only permutes the 16-byte runs within one: lane
+    l copies the run the layout places at 16 * l bytes of its interval.
+    """
+    padding, xors = swizzle
+    dim_xor = dict(xors)
+    bases = [[0, 1 << bit] for bit in range(head_dim.bit_length() - 1)]
+    bases += [
+        [1 << bit, dim_xor.get(bit, 0)] for bit in range(block_n.bit_length() - 1)
+    ]
+    shape = [block_n, head_dim]
+    shared = gl.PaddedSharedLayout([[8192 // element_bits, padding]], bases, [], shape)
+    vector_bits = (128 // element_bits).bit_length() - 1
+    lanes = 6
+    warp_bits = num_warps.bit_length() - 1
+    rest = bases[vector_bits + lanes :]
+    warp_bases = rest[:warp_bits]
+    while len(warp_bases) < warp_bits:
+        warp_bases.append([0, 0])
+    load = gl.DistributedLinearLayout(
+        reg_bases=bases[:vector_bits] + rest[warp_bits:],
+        lane_bases=bases[vector_bits : vector_bits + lanes],
+        warp_bases=warp_bases,
+        block_bases=[],
+        shape=shape,
+    )
+    return shared, load
+
+
+# ===-----------------------------------------------------------------------===#
 # Kernel Config
 # ===-----------------------------------------------------------------------===#
 
@@ -186,6 +269,13 @@ class AttentionConfig:
             fp8_pv_k_width=8,
         )
         reduce_layout = gl.BlockedLayout([1, HEAD_DIM // 64], [1, 64], [1, 1], [1, 0])
+        element_bits = KV_DTYPE.primitive_bitwidth
+        swizzle = _kv_page_swizzle(HEAD_DIM, element_bits, NUM_WARPS, IS_SLIDING)
+        if swizzle is not None:
+            k_smem_layout, load_layout = _kv_page_lds_layouts(
+                BLOCK_N, HEAD_DIM, element_bits, NUM_WARPS, swizzle
+            )
+            v_smem_layout = k_smem_layout
 
         self.SM_SCALE = gl.constexpr(SM_SCALE)
         self.PAGE_TABLE_STRIDE = gl.constexpr(PAGE_TABLE_STRIDE)
