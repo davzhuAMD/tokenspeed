@@ -103,23 +103,13 @@ def down_stages(base: int) -> tuple[Stage, ...]:
 
 
 @gluon.jit
-def shu_stage(mb, task, w, STAGE: gl.constexpr):
-    """Shu task ``task``: FP32 partials of 32 intermediate columns over one K slice.
-
-    Args:
-        mb: The launch's mailbox, with the attention boundary's ``xin`` and
-            ``xflag`` peer regions.
-        task: The task index, ``0 .. UP_TASKS - 1``.
-        w: The rank's shared up projection, BF16 ``[1024, 8192]`` in
-            ``weights.bf16_tiles`` order.
-        STAGE: The stage name in the plan.
-    """
-    R: gl.constexpr = schedule.rows(mb.plan)
-    mb.stamp(STAGE, trace.START)
+def shu_weights(w, task):
+    """Issue the weight loads of shu task ``task`` (64 KiB); nothing waits.
+    The tiles go to :func:`shu_compute`."""
     s = task // UP_BLOCKS
     b = task % UP_BLOCKS
     NW: gl.constexpr = UP_COLS // 16
-    tiles = bf16.load_weight_tiles(
+    return bf16.load_weight_tiles(
         w,
         nb0=b * NW,
         K=HIDDEN,
@@ -130,6 +120,15 @@ def shu_stage(mb, task, w, STAGE: gl.constexpr):
         GROUP=NW,
         GROUP_STRIDE=0,
     )
+
+
+@gluon.jit
+def shu_compute(mb, task, tiles, STAGE: gl.constexpr):
+    """Shu task ``task`` on its issued weight tiles (:func:`shu_weights`):
+    poll the K slice of ``xin``, the GEMV, the puts."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    s = task // UP_BLOCKS
+    b = task % UP_BLOCKS
     gl.static_assert(UP_SLICE_K == route.SLICE_K)
     x_smem = route.load_xin_slice(mb, s, R)
     mb.stamp(STAGE, trace.READY)
@@ -148,6 +147,22 @@ def shu_stage(mb, task, w, STAGE: gl.constexpr):
         mask=(r < R) & (c >= 0),
     )
     mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def shu_stage(mb, task, w, STAGE: gl.constexpr):
+    """Shu task ``task``: FP32 partials of 32 intermediate columns over one K slice.
+
+    Args:
+        mb: The launch's mailbox, with the attention boundary's ``xin`` and
+            ``xflag`` peer regions.
+        task: The task index, ``0 .. UP_TASKS - 1``.
+        w: The rank's shared up projection, BF16 ``[1024, 8192]`` in
+            ``weights.bf16_tiles`` order.
+        STAGE: The stage name in the plan.
+    """
+    mb.stamp(STAGE, trace.START)
+    shu_compute(mb, task, shu_weights(w, task), STAGE)
 
 
 @gluon.jit
@@ -249,6 +264,8 @@ __all__ = [
     "regions",
     "sha_stage",
     "shd_stage",
+    "shu_compute",
     "shu_stage",
+    "shu_weights",
     "stages",
 ]

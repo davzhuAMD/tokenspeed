@@ -89,6 +89,9 @@ each thread's registers, so it runs once per level, not once per register.
   polls do not wait behind o_proj's weight streams.
 - The router and the shared expert's up projection issue their weight loads
   on o_proj's CTAs while the boundary runs.
+- A top-8 CTA issues its shu task's weight loads before the top-8: they land
+  while it waits for the logits, so its shu task, the shared expert's last,
+  waits only for `xin`.
 - The experts run in rounds over the whole grid.
 
 A trace of a steady-state launch (a graph of back-to-back launches with cold
