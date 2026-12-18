@@ -61,7 +61,7 @@ if _ergo_layer is not None:
     )
     def gluon_ergo_layer_prepare_gfx950(
         *, tensors: dict[str, Any], max_rows: int, rank: int
-    ) -> tuple[Any, int]:
+    ) -> tuple[Any, int, frozenset[int]]:
         t = tensors
         local = int(_ergo_layer.LOCAL_EXPERTS)
         if t["expert_start"] != rank * local:
@@ -90,6 +90,7 @@ if _ergo_layer is not None:
             post_ffn_gain=t["post_ffn_gain"],
             ffn_branch=t["ffn_branch"],
             ffn_stream=t["ffn_stream"],
+            front=_front(t["next_front"]),
         )
         # One scratch serves the split's launches of every row count up to
         # max_rows. Its size depends on the rows, not on how they chain.
@@ -97,7 +98,26 @@ if _ergo_layer is not None:
             _ergo_layer.front_plan(rows=rows, chain=1, check_parity=False).scratch_pairs
             for rows in range(1, max_rows + 1)
         )
-        return weights, scratch_pairs
+        # The back launch folds the next layer's attention front at the row
+        # counts where that is the regular path's bits.
+        front_rows = (
+            frozenset()
+            if weights.front is None
+            else frozenset(r for r in _ergo_layer.FRONT_FOLD_ROWS if r <= max_rows)
+        )
+        return weights, scratch_pairs, front_rows
+
+    def _front(next_front: dict[str, Any] | None):
+        """The next layer's packed attention front, or None."""
+        if next_front is None:
+            return None
+        return _ergo_layer.pack_front(
+            qkv=next_front["qkv"],
+            q_norm=next_front["q_norm"],
+            k_norm=next_front["k_norm"],
+            cos_sin=next_front["cos_sin"],
+            neox=next_front["neox"],
+        )
 
     @register_kernel(
         "monokernel",
@@ -136,6 +156,7 @@ if _ergo_layer is not None:
         layer_index: int,
         chain: int,
         buffers: Any,
+        front: Any,
         compile_only: bool,
     ) -> None:
         # Serving runs the half as two launches around the regular path's
@@ -175,5 +196,12 @@ if _ergo_layer is not None:
             h_out=h_out,
             a_out=a_out,
             next_gain=next_gain,
+            front_outputs=(
+                None
+                if front is None
+                else _ergo_layer.FrontOutputs(
+                    positions=front.positions, q=front.q, k=front.k, v=front.v
+                )
+            ),
             **common,
         )

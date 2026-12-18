@@ -143,7 +143,9 @@ def _routed(w: Weights, ids: torch.Tensor, rank: int) -> Weights:
     f.attn_branch = torch.zeros_like(w.attn_branch)
     f.attn_stream = torch.ones_like(w.attn_stream)
     f.ffn_gain = torch.ones_like(w.ffn_gain)
-    f.packed = prepare_ergo_layer(layer.MAX_ROWS, layer_tensors(f), WORLD, rank).weights
+    f.packed = prepare_ergo_layer(
+        layer.MAX_ROWS, layer_tensors(f, None), WORLD, rank
+    ).weights
     return f
 
 
@@ -311,6 +313,7 @@ def _worker(me: int, port: int, rows_list, routing, sample, from_rows, results) 
                         h_out=h_outs[i],
                         a_out=a_out[i],
                         next_gain=sets[(i + 1) % LAYERS].input_gain[own].contiguous(),
+                        front_outputs=None,
                         **shared_args,
                     )
                     if compile_only:

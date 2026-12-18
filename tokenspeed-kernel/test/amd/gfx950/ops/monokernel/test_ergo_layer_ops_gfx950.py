@@ -40,13 +40,20 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import layer  # noqa: E402
 WORLD, OWNED, MAX_ROWS = 8, 1024, 56
 
 
+def _back_plan(*, rows: int, chain: int, check_parity: bool):
+    """The back launch's plan without the next layer's front."""
+    return layer.back_plan(
+        rows=rows, chain=chain, check_parity=check_parity, fold_front=False
+    )
+
+
 @pytest.mark.parametrize("max_rows", [16, MAX_ROWS])
 def test_prepare_packs_a_rank_and_sizes_the_scratch(max_rows: int):
     w = Weights(0, 3, None, torch.device("cuda"))
-    fused = prepare_ergo_layer(max_rows, layer_tensors(w), WORLD, 3)
+    fused = prepare_ergo_layer(max_rows, layer_tensors(w, None), WORLD, 3)
     assert fused is not None
     # The served split's launches, which lay the scratch out alike.
-    for plan_of in (layer.front_plan, layer.back_plan):
+    for plan_of in (layer.front_plan, _back_plan):
         assert fused.scratch_pairs == max(
             plan_of(rows=r, chain=1, check_parity=False).scratch_pairs
             for r in range(1, max_rows + 1)
@@ -54,13 +61,15 @@ def test_prepare_packs_a_rank_and_sizes_the_scratch(max_rows: int):
     # The owned columns of rank 3.
     assert torch.equal(fused.weights.ffn_gain, w.ffn_gain[3 * OWNED : 4 * OWNED])
     # Only TP8 groups and up to 56 rows have a kernel.
-    assert prepare_ergo_layer(max_rows, layer_tensors(w), 4, 3) is None
-    assert prepare_ergo_layer(MAX_ROWS + 1, layer_tensors(w), WORLD, 3) is None
+    assert prepare_ergo_layer(max_rows, layer_tensors(w, None), 4, 3) is None
+    assert prepare_ergo_layer(MAX_ROWS + 1, layer_tensors(w, None), WORLD, 3) is None
     with pytest.raises(ValueError, match="experts"):
-        prepare_ergo_layer(MAX_ROWS, {**layer_tensors(w), "expert_start": 0}, WORLD, 3)
+        prepare_ergo_layer(
+            MAX_ROWS, {**layer_tensors(w, None), "expert_start": 0}, WORLD, 3
+        )
     with pytest.raises(ValueError, match="o_proj"):
         prepare_ergo_layer(
-            MAX_ROWS, {**layer_tensors(w), "o_proj": w.o_proj.float()}, WORLD, 3
+            MAX_ROWS, {**layer_tensors(w, None), "o_proj": w.o_proj.float()}, WORLD, 3
         )
 
 
@@ -73,7 +82,7 @@ def test_the_single_launch_keeps_16_rows_and_the_split_takes_56():
     with pytest.raises(ValueError, match="1 to 16 rows"):
         layer.layer_plan(rows=17, chain=1, check_parity=False)
     for rows in (1, 7, 28, 32, 33, 56):
-        for plan_of in (layer.front_plan, layer.back_plan):
+        for plan_of in (layer.front_plan, _back_plan):
             plan = plan_of(rows=rows, chain=1, check_parity=True)
             split = 8 if rows <= 32 else 4
             for name in ("bnd1", "bnd2", "xcopy", "fb1", "fb3", "xout"):
@@ -82,7 +91,7 @@ def test_the_single_launch_keeps_16_rows_and_the_split_takes_56():
             # rsum runs one owner a task, in two rounds past 32 rows.
             if plan.has_stage("rsum"):
                 assert plan.stage("rsum").tasks == 8 * rows
-    for plan_of in (layer.front_plan, layer.back_plan):
+    for plan_of in (layer.front_plan, _back_plan):
         with pytest.raises(ValueError, match="1 to 56 rows"):
             plan_of(rows=MAX_ROWS + 1, chain=1, check_parity=True)
     # The split's plans hold no in-launch expert regions.
@@ -91,3 +100,36 @@ def test_the_single_launch_keeps_16_rows_and_the_split_takes_56():
     names = {name for name, _ in front.regions}
     assert not names & {"eact", "ey", "ess"}
     assert front.row_pairs < single.row_pairs
+
+
+def test_the_back_launch_folds_the_next_front_at_5_to_16_rows():
+    """With the fold the back launch ends with qkv and heads instead of
+    xout, lays the scratch out as the front launch does, and takes only
+    the fold rows."""
+    for rows in (5, 7, 14, 16):
+        plan = layer.back_plan(rows=rows, chain=1, check_parity=False, fold_front=True)
+        names = [stage.name for stage in plan.stages]
+        assert names[-2:] == ["qkv", "heads"] and "xout" not in names
+        front = layer.front_plan(rows=rows, chain=1, check_parity=False)
+        assert plan.row_pairs == front.row_pairs
+    for rows in (4, 17, 56):
+        with pytest.raises(ValueError, match="folds the next layer's front"):
+            layer.back_plan(rows=rows, chain=1, check_parity=False, fold_front=True)
+
+
+def test_prepare_with_the_next_front_reports_the_fold_rows():
+    """A layer packed with the next layer's front folds it at the fold rows up
+    to its max_rows; without it, at no rows."""
+    from test_ergo_layer_gfx950 import front_tensors, rope_table
+
+    device = torch.device("cuda")
+    w, next_w = Weights(0, 3, None, device), Weights(1, 3, None, device)
+    nf = front_tensors(next_w, rope_table(device))
+    assert prepare_ergo_layer(14, layer_tensors(w, None), WORLD, 3).front_rows == (
+        frozenset()
+    )
+    fused = prepare_ergo_layer(14, layer_tensors(w, nf), WORLD, 3)
+    assert fused.front_rows == frozenset(range(5, 15))
+    assert fused.weights.front is not None and fused.weights.front.cos_sin is not None
+    fused = prepare_ergo_layer(MAX_ROWS, layer_tensors(w, nf), WORLD, 3)
+    assert fused.front_rows == layer.FRONT_FOLD_ROWS

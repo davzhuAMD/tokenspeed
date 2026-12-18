@@ -116,7 +116,7 @@ def _worker(me: int, port: int, rows: int, routing, sample, from_rows, results) 
         ctx = get_or_create_context(heap_size=1 << 30)
         group = IrisGroup(ctx, dist.group.WORLD, me, device)
         front = layer.front_plan(rows=rows, chain=1, check_parity=False)
-        back = layer.back_plan(rows=rows, chain=1, check_parity=False)
+        back = layer.back_plan(rows=rows, chain=1, check_parity=False, fold_front=False)
         scratch = ctx.zeros(
             (max(front.scratch_pairs, back.scratch_pairs),), dtype=torch.int64
         )
@@ -188,6 +188,7 @@ def _worker(me: int, port: int, rows: int, routing, sample, from_rows, results) 
                     h_out=h_outs[i],
                     a_out=a_out[i],
                     next_gain=sets[(i + 1) % LAYERS].input_gain[own].contiguous(),
+                    front_outputs=None,
                     trace_buf=traces[i][1],
                     **common,
                 )
