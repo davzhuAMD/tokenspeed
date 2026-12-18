@@ -96,7 +96,9 @@ def test_k256_operand_reads_hit_distinct_bank_slots(rows, operand):
 def _decode_config(a, b, out_dtype, config):
     out = torch.empty((a.shape[0], b.shape[0]), device=a.device, dtype=out_dtype)
     counters = torch.zeros(1 << 16, device=a.device, dtype=torch.int32)
-    dense._launch_decode_config(a, b, out, counters, config, True, warm=False)
+    dense._launch_decode_config(
+        a, b, out, counters, config, True, relu2=False, warm=False
+    )
     assert int(counters.abs().sum()) == 0
     return out
 
@@ -148,7 +150,8 @@ def test_qkv_verify_rows_take_the_skinny_gemm_with_the_former_bits(qkv):
         assert not dense.supports_gluon_mm_a16w16_decode_gfx950(rows, 1280, 8192)
         x = a[:rows]
         out = mm(x, b)
-        assert torch.equal(out, launch_gluon_mm_a16w16_skinny_gfx950(x, b, out=None))
+        skinny = launch_gluon_mm_a16w16_skinny_gfx950(x, b, relu2=False, out=None)
+        assert torch.equal(out, skinny)
         assert torch.equal(out, _decode_config(x, b, torch.bfloat16, _QKV_FORMER_TILE))
         torch.testing.assert_close(
             out.float(), x.float() @ b.float().T, atol=1e-4, rtol=_RTOL
