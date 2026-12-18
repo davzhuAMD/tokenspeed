@@ -93,7 +93,14 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
 # The launch's grid (CTAs, one per compute unit) and waves a CTA.
 GRID = 256
 WAVES = 8
-MAX_ROWS = 16
+# The most rows of the split's launches (the served op): eight requests of a
+# DSpark-6 verify (7 tokens each). Past 32 rows a task of the stages of 8
+# column blocks or owners a row runs two of them (:func:`_blocks`), and past
+# 16 the GEMV stages' MFMA rows are the rows themselves.
+MAX_ROWS = 56
+# The most rows of the single launch: its in-launch expert stages serve at
+# most 16 (experts.MAX_ROWS).
+LAYER_MAX_ROWS = experts.MAX_ROWS
 # Rows of a launch's stuck-poll record buffer: a record per wave, then the
 # header.
 STUCK_ROWS = stuck.buffer_rows(GRID, WAVES)
@@ -130,18 +137,22 @@ BASES = {
 }
 
 
-# Every plan of this module lays the scratch out alike: the split's back
-# launch reads what its front launch wrote (red2 kind 0, hp) at the same
-# offsets, and a peer copy holds the values of one layer for both.
-def _regions(check_parity: bool) -> tuple[tuple[str, int], ...]:
+# The split's two plans lay the scratch out alike: the back launch reads
+# what its front launch wrote (red2 kind 0, hp) at the same offsets, and a
+# peer copy holds the values of one layer for both. The single launch's plan
+# also holds the in-launch experts' regions, which the split never touches.
+def _regions(check_parity: bool, experts_stages: bool) -> tuple[tuple[str, int], ...]:
     # red and red2 are declared once: o_proj and the attention boundary
     # share red, the shared expert, the experts and the FFN boundary red2.
+    expert_regions = (
+        tuple(r for r in experts.regions() if r[0] != "red2") if experts_stages else ()
+    )
     return (
         oproj.regions()
         + tuple(r for r in attn_boundary.regions() if r[0] != "red")
         + route.regions()
         + tuple(r for r in shared.regions() if r[0] != "red2")
-        + tuple(r for r in experts.regions() if r[0] != "red2")
+        + expert_regions
         + ffn_boundary.regions()
         + ((("parity", 1),) if check_parity else ())
     )
@@ -152,13 +163,15 @@ def _plan(
     rows: int,
     chain: int,
     check_parity: bool,
+    experts_stages: bool,
     external: tuple[str, ...],
     poll_check: int,
     poll_timeout_shift: int,
 ) -> Plan:
-    if not 1 <= rows <= MAX_ROWS or rows % chain:
+    max_rows = LAYER_MAX_ROWS if experts_stages else MAX_ROWS
+    if not 1 <= rows <= max_rows or rows % chain:
         raise ValueError(
-            f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
+            f"a launch serves 1 to {max_rows} rows of requests of {chain}, got {rows}"
         )
     peers = tuple(
         dict.fromkeys(
@@ -168,7 +181,7 @@ def _plan(
     return Plan(
         grid=GRID,
         stages=((Stage("code", CODE_TASKS, 0),) + stages),
-        regions=_regions(check_parity),
+        regions=_regions(check_parity, experts_stages),
         rows=rows,
         chain=chain,
         external=external,
@@ -180,18 +193,26 @@ def _plan(
     )
 
 
+def _blocks(rows: int) -> int:
+    """Column blocks (or owner ranks) a task of the boundaries and the
+    copies, which split a row in 8: one, or two past 32 rows, so they run in
+    one round of tasks and a row's blocks share one exchange. A block's
+    arithmetic is the same either way."""
+    return 1 if int(WORLD) * rows <= GRID else 2
+
+
 def _attn_stages(rows: int) -> tuple[Stage, ...]:
     return (
         oproj.stages(BASES["oproj"])
-        + attn_boundary.stages({"bnd": BASES["bnd"]}, rows)
+        + attn_boundary.stages({"bnd": BASES["bnd"]}, rows, _blocks(rows))
         + route.stages(BASES["router"], BASES["topk"], rows)
     )
 
 
 def _back_stages(rows: int) -> tuple[Stage, ...]:
-    return ffn_boundary.stages({"fb": BASES["fb"]}, rows) + ffn_boundary.xout_stages(
-        BASES["xout"], rows
-    )
+    return ffn_boundary.stages(
+        {"fb": BASES["fb"]}, rows, _blocks(rows)
+    ) + ffn_boundary.xout_stages(BASES["xout"], rows, _blocks(rows))
 
 
 # A plan is immutable; the launcher asks for it on every launch.
@@ -218,7 +239,9 @@ def layer_plan(
         + experts.stages({"experts": BASES["experts"]}, rows)
         + _back_stages(rows)
     )
-    return _plan(stages, rows, chain, check_parity, (), poll_check, poll_timeout_shift)
+    return _plan(
+        stages, rows, chain, check_parity, True, (), poll_check, poll_timeout_shift
+    )
 
 
 @functools.cache
@@ -242,9 +265,11 @@ def front_plan(
     stages = (
         _attn_stages(rows)
         + up_stages
-        + handoff.front_stages(BASES["copy"], BASES["rplan"], rows)
+        + handoff.front_stages(BASES["copy"], BASES["rplan"], rows, _blocks(rows))
     )
-    return _plan(stages, rows, chain, check_parity, (), poll_check, poll_timeout_shift)
+    return _plan(
+        stages, rows, chain, check_parity, False, (), poll_check, poll_timeout_shift
+    )
 
 
 @functools.cache
@@ -272,6 +297,7 @@ def back_plan(
         rows,
         chain,
         check_parity,
+        False,
         ("hp", "sh"),
         poll_check,
         poll_timeout_shift,
@@ -318,7 +344,14 @@ def gluon_ergo_layer_gfx950(
     ``topk_weights``, ``routes``, ``sorted_routes``, ``expert_starts``,
     ``tile_ends``; :mod:`handoff`).
     ``code_offset``, ``code_quads``: this binary's ``code_warm.text_range``.
+
+    A stage of more tasks than CTAs (rsum past 32 rows) runs in rounds: a CTA
+    runs its tasks ``task + i * GRID`` one after another. rsum polls nothing,
+    so its rounds keep the plan's deadlock freedom. (rsum keeps one owner a
+    task: two owners a task, each route's norm computed once, measured
+    slower at 56 rows.)
     """
+    G: gl.constexpr = schedule.grid(PLAN)
     table = trace.allocate(trace_buf)
     peers = mailbox.load_peers(bases, RANK, layer & 1, WORLD)
     mb = mailbox.Mailbox(
@@ -394,10 +427,17 @@ def gluon_ergo_layer_gfx950(
                 "rplan",
             )
     if schedule.has_stage(PLAN, "rsum"):
-        task, active = schedule.stage_task(PLAN, "rsum")
-        if active:
+        task, rounds = schedule.stage_rounds(PLAN, "rsum")
+        for i in range(rounds):
             handoff.rsum_stage(
-                mb, task, routes, topk_ids, topk_weights, expert_gain, RANK, "rsum"
+                mb,
+                task + i * G,
+                routes,
+                topk_ids,
+                topk_weights,
+                expert_gain,
+                RANK,
+                "rsum",
             )
     if schedule.has_stage(PLAN, "fb1"):
         h_out, shared_gain, post_gain2, branch_coef2, stream_coef2, next_gain, a_out = (

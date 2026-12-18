@@ -39,8 +39,10 @@ partials (``IrisAllReduce`` picks the algorithm), and the FFN boundary's
 path's does.
 
 With ``--routing FILE`` (a recorded production routing,
-``ergo_topk_c{1,2}.pt``: per step, every MoE layer's top-8 ids), each launch
-routes its rows exactly as a recorded step and layer did. That routing sets
+``ergo_topk_c{1,2,8}.pt``: per step, every MoE layer's top-8 ids), each launch
+routes its rows exactly as a recorded step and layer did. ``--from-rows N``
+takes the first rows of recorded steps of ``N`` rows (the first 4 requests of
+a c8 step of 8 requests give a 28-row step). That routing sets
 the experts' cost and the EP8 skew. To force it, the FFN input of row ``r`` is
 one-hot at column ``r``: the attention gate passes the stream through
 (branch coefficient 0, stream 1), the stream is one-hot, and the router
@@ -48,11 +50,15 @@ weight holds 1 at column ``r`` for row ``r``'s 8 experts. Their scores then
 saturate to 1 against 0.5 for every other expert, under a zero bias. Both
 paths route the same. Values do not change a GEMV's time.
 
+The single launch serves at most 16 rows (``layer.LAYER_MAX_ROWS``); past
+that only the split and the regular chain run.
+
 The GPUs must be otherwise idle: a launch's grid waits on its peers, so
 another workload's CTAs on any GPU stretch every wait.
 
 Run from ``tokenspeed-kernel/`` on 8 GPUs:
-``python3 benchmarks/amd/gfx950/ergo/monokernel/layer_bench.py [--routing FILE] [rows ...]``.
+``python3 benchmarks/amd/gfx950/ergo/monokernel/layer_bench.py [--routing FILE
+[--from-rows N]] [rows ...]``.
 """
 
 from __future__ import annotations
@@ -141,25 +147,30 @@ def _routed(w: Weights, ids: torch.Tensor, rank: int) -> Weights:
     return f
 
 
-def _recorded(path: str, rows: int, sample: int) -> list[torch.Tensor]:
-    """``LAYERS`` recorded top-8s of ``rows`` rows: steps of that many rows,
-    each at another MoE layer. Samples ``0 .. SAMPLES - 1`` take disjoint
-    steps."""
+def _recorded(
+    path: str, rows: int, sample: int, from_rows: int | None = None
+) -> list[torch.Tensor]:
+    """``LAYERS`` recorded top-8s of ``rows`` rows: steps of that many rows
+    (or the first ``rows`` rows of steps of ``from_rows`` rows), each at
+    another MoE layer. Samples ``0 .. SAMPLES - 1`` take disjoint steps."""
+    recorded_rows = rows if from_rows is None else from_rows
+    if recorded_rows < rows:
+        raise ValueError(f"{rows} rows from steps of {recorded_rows}")
     steps = [s for s in torch.load(path, map_location="cpu")["steps"]]
-    steps = [s for s in steps if s["rows"] == rows]
+    steps = [s for s in steps if s["rows"] == recorded_rows]
     stride = len(steps) // (LAYERS * SAMPLES)
     if stride < 1:
-        raise ValueError(f"{path}: {len(steps)} steps of {rows} rows")
+        raise ValueError(f"{path}: {len(steps)} steps of {recorded_rows} rows")
     layers = steps[0]["ids"].shape[0]
     return [
         steps[(i * SAMPLES + sample) * stride]["ids"][
             (5 + 7 * i + 13 * sample) % layers
-        ].long()
+        ][:rows].long()
         for i in range(LAYERS)
     ]
 
 
-def _worker(me: int, port: int, rows_list, routing, sample, results) -> None:
+def _worker(me: int, port: int, rows_list, routing, sample, from_rows, results) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -172,12 +183,13 @@ def _worker(me: int, port: int, rows_list, routing, sample, results) -> None:
         device = torch.device(f"cuda:{me}")
         ctx = get_or_create_context(heap_size=1 << 30)
         group = IrisGroup(ctx, dist.group.WORLD, me, device)
-        plans = {
-            r: layer.layer_plan(rows=r, chain=1, check_parity=False) for r in rows_list
-        }
-        scratch = ctx.zeros(
-            (max(p.scratch_pairs for p in plans.values()),), dtype=torch.int64
-        )
+        plans = [
+            plan_of(rows=r, chain=1, check_parity=False)
+            for r in rows_list
+            for plan_of in (layer.layer_plan, layer.front_plan)
+            if plan_of is layer.front_plan or r <= layer.LAYER_MAX_ROWS
+        ]
+        scratch = ctx.zeros((max(p.scratch_pairs for p in plans),), dtype=torch.int64)
         group.finish_prepare()
         # The regular chain's all-reduces, on the same heap.
         bf16_ar, fp32_ar = (
@@ -215,7 +227,9 @@ def _worker(me: int, port: int, rows_list, routing, sample, results) -> None:
             else:
                 sets = [
                     _routed(w, ids, me)
-                    for w, ids in zip(weights, _recorded(routing, rows, sample))
+                    for w, ids in zip(
+                        weights, _recorded(routing, rows, sample, from_rows)
+                    )
                 ]
                 stream = torch.zeros(rows, HIDDEN, device=device)
                 stream[torch.arange(rows), torch.arange(rows)] = 4.0
@@ -251,15 +265,18 @@ def _worker(me: int, port: int, rows_list, routing, sample, results) -> None:
                         return
                 step.add_(1)
 
-            forward(True)
-            dist.barrier()
-            forward(False)
-            torch.cuda.synchronize()
-            dist.barrier()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            if rows <= layer.LAYER_MAX_ROWS:
+                forward(True)
+                dist.barrier()
                 forward(False)
-            times.append(_median_us(graph))
+                torch.cuda.synchronize()
+                dist.barrier()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    forward(False)
+                times.append(_median_us(graph))
+            else:
+                times.append(float("nan"))
 
             # The split: front launch (its route table included), the regular
             # EP8 expert projections, back launch (their norm and sum
@@ -402,18 +419,32 @@ def main() -> None:
         default=0,
         help=f"which of {SAMPLES} disjoint samples of the recorded steps",
     )
+    parser.add_argument(
+        "--from-rows",
+        type=int,
+        default=None,
+        help="take the first rows of recorded steps of this many rows",
+    )
     parser.add_argument("rows", type=int, nargs="*", default=[1, 7, 14, 16])
     args = parser.parse_args()
     routing = (
         "random"
         if args.routing is None
         else f"{os.path.basename(args.routing)} sample {args.sample}"
+        + ("" if args.from_rows is None else f" first rows of {args.from_rows}")
     )
     with mp.Manager() as manager:
         results = manager.dict()
         mp.spawn(
             _worker,
-            args=(_port(), args.rows, args.routing, args.sample, results),
+            args=(
+                _port(),
+                args.rows,
+                args.routing,
+                args.sample,
+                args.from_rows,
+                results,
+            ),
             nprocs=WORLD,
             join=True,
         )

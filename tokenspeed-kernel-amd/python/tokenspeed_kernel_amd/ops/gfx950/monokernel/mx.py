@@ -359,10 +359,13 @@ def gemv_chain(x_smem, xs_smem, tiles, scales):
 def gemv_result(acc, RP: gl.constexpr):
     """``[RP, 16 * NW]`` FP32 rows of a GEMV accumulator (as :func:`gemv`)."""
     NW: gl.constexpr = acc.shape[2] // 16
-    # Sum the K-split waves in a fixed order. MFMA row m holds the result of
-    # activation row m % RP, so rows m and m + RP agree.
+    # Sum the K-split waves in a fixed order. Up to 16 rows, MFMA row m holds
+    # the result of activation row m % RP, so rows m and m + RP agree; past
+    # 16 rows (bf16.gemv), MFMA row m is activation row m.
     out = gl.sum(acc, axis=0)
-    return gl.max(gl.reshape(out, [16 // RP, RP, 16 * NW]), axis=0)
+    if RP <= 16:
+        out = gl.max(gl.reshape(out, [16 // RP, RP, 16 * NW]), axis=0)
+    return out
 
 
 @gluon.jit

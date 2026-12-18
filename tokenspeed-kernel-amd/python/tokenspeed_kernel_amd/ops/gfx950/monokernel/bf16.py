@@ -55,7 +55,8 @@ chunk of a pass holds ``C`` steps of every slot: kit ``c * SLOTS + s`` of
 the chunk is step ``i0 + c`` of slot ``s`` (:func:`load_split_rows`). Past 16
 activation rows, a chain's MFMA rows are the rows themselves: each 16-row
 block of them is one more MFMA a step on the same weight tile, in the same K
-order, so a row's result does not depend on the launch's rows.
+order, so a row's result does not depend on the launch's rows. :func:`gemv`
+does the same past 16 rows.
 """
 
 from __future__ import annotations
@@ -219,16 +220,22 @@ def gemv(x_smem, tiles, FIRST: gl.constexpr, ROWS: gl.constexpr):
             one row, or all ``R`` rows from 0.
 
     Returns:
-        FP32 ``[RP, 16 * NW]`` as :func:`mx.gemv`.
+        FP32 ``[RP, 16 * NW]`` as :func:`mx.gemv`. Past 16 rows, MFMA row
+        ``m`` is activation row ``m``: each 16-row block is one more MFMA a
+        step on the same weight tile, in the same K order, so a row's result
+        is the same at any row count.
     """
     SPLIT: gl.constexpr = tiles[0].shape[0]
     NW: gl.constexpr = tiles[0].shape[2] // 16
     al: gl.constexpr = a_layout(SPLIT, NW)
     RP: gl.constexpr = x_smem.shape[0] if ROWS > 1 else 1
-    gl.static_assert(ROWS == 1 or (FIRST == 0 and ROWS <= RP and RP <= 16))
-    acc = gl.zeros([SPLIT, 16, 16 * NW], gl.float32, mfma_layout(SPLIT, NW))
+    gl.static_assert(ROWS == 1 or (FIRST == 0 and ROWS <= RP))
+    acc = gl.zeros([SPLIT, _mfma_rows(RP), 16 * NW], gl.float32, mfma_layout(SPLIT, NW))
     for i in gl.static_range(len(tiles)):
-        a = _a_tile(x_smem, i * SPLIT, FIRST, RP, SPLIT, al)
+        if RP > 16:
+            a = x_smem.permute([1, 0, 2]).slice(i * SPLIT, SPLIT, 0).load(al)
+        else:
+            a = _a_tile(x_smem, i * SPLIT, FIRST, RP, SPLIT, al)
         # FP8 E4M3 weight tiles (a weight-only FP8 projection) widen to BF16
         # exactly: every E4M3 value is a BF16 value.
         acc = cdna4.mfma(a, tiles[i].to(gl.bfloat16), acc)
@@ -469,6 +476,15 @@ POLL_PAIRS = 16
 
 
 @gluon.constexpr_function
+def _word_group_rows(RP, KP, num_warps):
+    """Rows of one load of :func:`load_local_word_rows` and
+    :func:`load_global_rows`: every row up to 16 rows, then groups of at most
+    ``POLL_PAIRS`` words a thread (a load of many rows' words at once would
+    hold too many registers)."""
+    return RP if RP <= 16 else min(16, _poll_group_rows(RP, KP, num_warps))
+
+
+@gluon.constexpr_function
 def _poll_group_rows(RP, KP, num_warps):
     """Rows of one poll of :func:`load_rows`: a power of two, at most
     ``POLL_PAIRS`` pairs per thread unless one row is wider."""
@@ -609,18 +625,22 @@ def load_local_word_rows(
     KI: gl.constexpr = KS // 32
     KP: gl.constexpr = triton.next_power_of_2(KI)
     RP: gl.constexpr = triton.next_power_of_2(R)
+    G: gl.constexpr = _word_group_rows(RP, KP, gl.num_warps())
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
-    p = gl.arange(0, RP * KP * 16, lanes)
-    row = gl.minimum(p // (KP * 16), R - 1)
+    p = gl.arange(0, G * KP * 16, lanes)
     at = p % (KP * 16)
-    # Row r's words start at word 2 row_offset(r) (Mailbox.store_words).
-    got = mb.load_words(
-        region, 2 * mb.row_offset(row) + k0 // 2 + gl.minimum(at, KS // 2 - 1)
-    )
     words = gl.allocate_shared_memory(
         gl.int32, [RP, KP, 16], mx._padded_rows([RP, KP, 16], KP * 16, 8)
     )
-    words.store(gl.reshape(gl.where(at < KS // 2, got, 0), [RP, KP, 16]))
+    for g in gl.static_range(RP // G):
+        row = gl.minimum(g * G + p // (KP * 16), R - 1)
+        # Row r's words start at word 2 row_offset(r) (Mailbox.store_words).
+        got = mb.load_words(
+            region, 2 * mb.row_offset(row) + k0 // 2 + gl.minimum(at, KS // 2 - 1)
+        )
+        words.slice(g * G, G, 0).store(
+            gl.reshape(gl.where(at < KS // 2, got, 0), [G, KP, 16])
+        )
     gl.barrier()
     return words.reinterpret(
         gl.bfloat16, [RP, KP, 32], mx._padded_rows([RP, KP, 32], KP * 32, 16)
@@ -645,20 +665,22 @@ def load_global_rows(x, row_stride, k0, KS: gl.constexpr, R: gl.constexpr):
     KI: gl.constexpr = KS // 32
     KP: gl.constexpr = triton.next_power_of_2(KI)
     RP: gl.constexpr = triton.next_power_of_2(R)
+    G: gl.constexpr = _word_group_rows(RP, KP, gl.num_warps())
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
-    p = gl.arange(0, RP * KP * 16, lanes)
-    row = gl.minimum(p // (KP * 16), R - 1)
+    p = gl.arange(0, G * KP * 16, lanes)
     at = p % (KP * 16)
     words_ptr = x.to(gl.pointer_type(gl.int32), bitcast=True)
-    got = gl.load(
-        words_ptr + (row * row_stride + k0) // 2 + gl.minimum(at, KS // 2 - 1),
-        mask=at < KS // 2,
-        other=0,
-    )
     words = gl.allocate_shared_memory(
         gl.int32, [RP, KP, 16], mx._padded_rows([RP, KP, 16], KP * 16, 8)
     )
-    words.store(gl.reshape(got, [RP, KP, 16]))
+    for g in gl.static_range(RP // G):
+        row = gl.minimum(g * G + p // (KP * 16), R - 1)
+        got = gl.load(
+            words_ptr + (row * row_stride + k0) // 2 + gl.minimum(at, KS // 2 - 1),
+            mask=at < KS // 2,
+            other=0,
+        )
+        words.slice(g * G, G, 0).store(gl.reshape(got, [G, KP, 16]))
     gl.barrier()
     return words.reinterpret(
         gl.bfloat16, [RP, KP, 32], mx._padded_rows([RP, KP, 32], KP * 32, 16)

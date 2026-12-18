@@ -37,21 +37,24 @@ from tokenspeed_kernel.ops.model.ergo.monokernel import (  # noqa: E402
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import layer  # noqa: E402
 
-WORLD, OWNED, MAX_ROWS = 8, 1024, 16
+WORLD, OWNED, MAX_ROWS = 8, 1024, 56
 
 
-def test_prepare_packs_a_rank_and_sizes_the_scratch():
+@pytest.mark.parametrize("max_rows", [16, MAX_ROWS])
+def test_prepare_packs_a_rank_and_sizes_the_scratch(max_rows: int):
     w = Weights(0, 3, None, torch.device("cuda"))
-    fused = prepare_ergo_layer(MAX_ROWS, layer_tensors(w), WORLD, 3)
+    fused = prepare_ergo_layer(max_rows, layer_tensors(w), WORLD, 3)
     assert fused is not None
-    assert fused.scratch_pairs == max(
-        layer.layer_plan(rows=r, chain=1, check_parity=False).scratch_pairs
-        for r in range(1, MAX_ROWS + 1)
-    )
+    # The served split's launches, which lay the scratch out alike.
+    for plan_of in (layer.front_plan, layer.back_plan):
+        assert fused.scratch_pairs == max(
+            plan_of(rows=r, chain=1, check_parity=False).scratch_pairs
+            for r in range(1, max_rows + 1)
+        )
     # The owned columns of rank 3.
     assert torch.equal(fused.weights.ffn_gain, w.ffn_gain[3 * OWNED : 4 * OWNED])
-    # Only TP8 groups and up to 16 rows have a kernel.
-    assert prepare_ergo_layer(MAX_ROWS, layer_tensors(w), 4, 3) is None
+    # Only TP8 groups and up to 56 rows have a kernel.
+    assert prepare_ergo_layer(max_rows, layer_tensors(w), 4, 3) is None
     assert prepare_ergo_layer(MAX_ROWS + 1, layer_tensors(w), WORLD, 3) is None
     with pytest.raises(ValueError, match="experts"):
         prepare_ergo_layer(MAX_ROWS, {**layer_tensors(w), "expert_start": 0}, WORLD, 3)
@@ -59,3 +62,32 @@ def test_prepare_packs_a_rank_and_sizes_the_scratch():
         prepare_ergo_layer(
             MAX_ROWS, {**layer_tensors(w), "o_proj": w.o_proj.float()}, WORLD, 3
         )
+
+
+def test_the_single_launch_keeps_16_rows_and_the_split_takes_56():
+    """The single launch's in-launch experts serve 16 rows; the split's
+    launches 56, the boundaries and copies in one round of tasks (two
+    column blocks or owners a task past 32 rows)."""
+    assert layer.MAX_ROWS == MAX_ROWS and layer.LAYER_MAX_ROWS == 16
+    layer.layer_plan(rows=16, chain=1, check_parity=False)
+    with pytest.raises(ValueError, match="1 to 16 rows"):
+        layer.layer_plan(rows=17, chain=1, check_parity=False)
+    for rows in (1, 7, 28, 32, 33, 56):
+        for plan_of in (layer.front_plan, layer.back_plan):
+            plan = plan_of(rows=rows, chain=1, check_parity=True)
+            split = 8 if rows <= 32 else 4
+            for name in ("bnd1", "bnd2", "xcopy", "fb1", "fb3", "xout"):
+                if plan.has_stage(name):
+                    assert plan.stage(name).tasks == split * rows, (rows, name)
+            # rsum runs one owner a task, in two rounds past 32 rows.
+            if plan.has_stage("rsum"):
+                assert plan.stage("rsum").tasks == 8 * rows
+    for plan_of in (layer.front_plan, layer.back_plan):
+        with pytest.raises(ValueError, match="1 to 56 rows"):
+            plan_of(rows=MAX_ROWS + 1, chain=1, check_parity=True)
+    # The split's plans hold no in-launch expert regions.
+    front = layer.front_plan(rows=1, chain=1, check_parity=False)
+    single = layer.layer_plan(rows=1, chain=1, check_parity=False)
+    names = {name for name, _ in front.regions}
+    assert not names & {"eact", "ey", "ess"}
+    assert front.row_pairs < single.row_pairs

@@ -246,7 +246,9 @@ flight.
   MXFP4 A tile by a 128x16 MXFP4 B tile of 16 weight rows. MFMA row `m` holds
   activation row `m % RP`. Thus a launch of several rows reads each weight
   once. Each row's result depends only on its own A row, so it is bit for bit
-  the one-row result.
+  the one-row result. Past 16 rows (`bf16.gemv`, the split chains), MFMA row
+  `m` is activation row `m`: each 16-row block is one more MFMA a step on the
+  same weight tile, in the same K order.
 - **The K split.** The waves own the batch dimension of a rank-3 MFMA layout.
   Wave `s` runs k-iterations `s, s + S, s + 2 S, ...`, so the waves stream
   adjacent 1 KiB blocks at each moment. A fixed-order sum over the batch

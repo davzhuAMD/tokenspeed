@@ -79,10 +79,10 @@ def boundary_kernel(
         )
 
 
-def _plan(rows: int) -> Plan:
+def _plan(rows: int, blocks: int) -> Plan:
     return Plan(
         grid=256,
-        stages=attn_boundary.stages({"bnd": 0}, rows),
+        stages=attn_boundary.stages({"bnd": 0}, rows, blocks),
         regions=attn_boundary.regions(),
         rows=rows,
         chain=rows,
@@ -140,7 +140,7 @@ def _whole_rows(own_columns: torch.Tensor, present) -> torch.Tensor:
     return whole
 
 
-def _worker(me: int, port: int, rows: int, present) -> None:
+def _worker(me: int, port: int, rows: int, present, blocks: int) -> None:
     """``present``: None for the whole TP8 group, one process a rank; or the
     rank programs that run (process ``me`` runs ``present[me]``) in a
     zero-shard model whose other ranks' puts the host writes."""
@@ -156,7 +156,7 @@ def _worker(me: int, port: int, rows: int, present) -> None:
         device = torch.device(f"cuda:{me}")
         ctx = get_or_create_context(heap_size=256 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, me, device)
-        plan = _plan(rows)
+        plan = _plan(rows, blocks)
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         if present is None:
             rank, model, bases = me, ALL, group.bases
@@ -305,11 +305,12 @@ def _port() -> int:
         return sock.getsockname()[1]
 
 
-@pytest.mark.parametrize("rows", [7, 14])
-def test_attention_boundary_across_ranks(rows: int):
+# Two column blocks a task: the tiling of launches past 32 rows.
+@pytest.mark.parametrize("rows,blocks", [(7, 1), (14, 1), (14, 2)])
+def test_attention_boundary_across_ranks(rows: int, blocks: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    mp.spawn(_worker, args=(_port(), rows, None), nprocs=WORLD, join=True)
+    mp.spawn(_worker, args=(_port(), rows, None, blocks), nprocs=WORLD, join=True)
 
 
 @pytest.mark.parametrize("rank", [0, 5])
@@ -321,4 +322,4 @@ def test_attention_boundary_on_one_gpu(rows: int, rank: int):
     the owned columns is checked in full."""
     if torch.cuda.device_count() < 1:
         pytest.skip("requires a GPU")
-    mp.spawn(_worker, args=(_port(), rows, (rank,)), nprocs=1, join=True)
+    mp.spawn(_worker, args=(_port(), rows, (rank,), 1), nprocs=1, join=True)

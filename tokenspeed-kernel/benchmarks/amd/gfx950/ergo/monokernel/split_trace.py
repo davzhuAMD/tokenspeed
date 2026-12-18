@@ -36,7 +36,8 @@ expert projections plus two launch gaps) and the back launch's span. Then
 the same spans as the max over the ranks.
 
 Run from ``tokenspeed-kernel/`` on 8 idle GPUs:
-``python3 benchmarks/amd/gfx950/ergo/monokernel/split_trace.py [--routing FILE] rows``.
+``python3 benchmarks/amd/gfx950/ergo/monokernel/split_trace.py [--routing FILE
+[--from-rows N]] rows``.
 """
 
 from __future__ import annotations
@@ -101,7 +102,7 @@ def _spans(buf: torch.Tensor, plan) -> dict[str, tuple[float, ...]]:
     return out
 
 
-def _worker(me: int, port: int, rows: int, routing, sample, results) -> None:
+def _worker(me: int, port: int, rows: int, routing, sample, from_rows, results) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -139,7 +140,7 @@ def _worker(me: int, port: int, rows: int, routing, sample, results) -> None:
         else:
             sets = [
                 _routed(w, ids, me)
-                for w, ids in zip(weights, _recorded(routing, rows, sample))
+                for w, ids in zip(weights, _recorded(routing, rows, sample, from_rows))
             ]
             stream = torch.zeros(rows, HIDDEN, device=device)
             stream[torch.arange(rows), torch.arange(rows)] = 4.0
@@ -244,13 +245,26 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--routing", default=None, help="a recorded routing .pt")
     parser.add_argument("--sample", type=int, default=0)
+    parser.add_argument(
+        "--from-rows",
+        type=int,
+        default=None,
+        help="take the first rows of recorded steps of this many rows",
+    )
     parser.add_argument("rows", type=int)
     args = parser.parse_args()
     with mp.Manager() as manager:
         results = manager.dict()
         mp.spawn(
             _worker,
-            args=(_port(), args.rows, args.routing, args.sample, results),
+            args=(
+                _port(),
+                args.rows,
+                args.routing,
+                args.sample,
+                args.from_rows,
+                results,
+            ),
             nprocs=WORLD,
             join=True,
         )
