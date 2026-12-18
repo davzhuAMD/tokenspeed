@@ -65,6 +65,9 @@ output; every other forward runs the separate op after. Both give the same
 bits, so the choice is a parameter of the one path.
 When a projection or collective has already applied the same head-step numerics,
 `PagedAttention.store_prepared` uses `gqa_prologue` with no norm or rotary step.
+Ergo's decode monokernel is one such producer: a launch that folds the next
+layer's QKV projection, norm and RoPE hands that layer's rows to
+`store_prepared` ([`monokernel.md`](monokernel.md)).
 Relative attention (Inkling 2) takes per-call head steps, so its layer states
 no norm or RoPE and calls `PagedAttention.relative_prologue(q, k, v, ctx,
 RelativeHeadNorm(...))`: the query and key heads L2-clipped (the query and
