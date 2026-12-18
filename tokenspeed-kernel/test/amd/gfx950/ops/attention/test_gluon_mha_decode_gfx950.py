@@ -452,18 +452,22 @@ _VERIFY_SHAPES = {
 }
 _VERIFY_WINDOWS = {
     "full": -1,
+    "window-8191": 8191,
     "window-2047": 2047,
     "window-511": 511,
     "window-255": 255,
     "window-40": 40,
 }
-# Every shape runs full attention and the long (row-tiled) window. The short
+# Every shape runs full attention and the long (row-tiled) window. A window
+# of more than 64 pages (8191) takes the split grid and the reduce kernel on
+# the 64-row, head dim 128 and 256 shapes. The short
 # windows (one-wave blocks of 16 rows) run on the shapes where they split
 # (511 and 255 over few row blocks), straddle query positions (96 rows) or
 # change the head dim. Sinks alternate so every window runs with and without.
 _VERIFY_CASES = [
     ("64-rows", "full", False),
     ("64-rows", "window-2047", True),
+    ("64-rows", "window-8191", False),
     ("64-rows", "window-511", False),
     ("64-rows", "window-40", True),
     ("16-rows", "full", True),
@@ -477,6 +481,7 @@ _VERIFY_CASES = [
     ("128-rows", "window-2047", False),
     ("head-dim-128", "full", False),
     ("head-dim-128", "window-2047", True),
+    ("head-dim-128", "window-8191", True),
     ("head-dim-128", "window-255", True),
     ("96-rows", "full", True),
     ("96-rows", "window-2047", False),
@@ -484,6 +489,7 @@ _VERIFY_CASES = [
     ("96-rows", "window-40", False),
     ("head-dim-256-decode", "full", False),
     ("head-dim-256-decode", "window-2047", True),
+    ("head-dim-256-decode", "window-8191", False),
     ("head-dim-256-decode", "window-511", True),
     ("head-dim-256-decode", "window-40", False),
     ("head-dim-256", "full", True),
@@ -632,6 +638,72 @@ def test_short_window_verify_compiles_once_per_request_bucket() -> None:
     ):
         for batch in [*range(6, 17), 2, 3, 4]:
             run(batch)
+
+
+# The DSpark drafter's attention on one TP8 rank of Ergo: 8 query heads over
+# one KV head of 128 and a 32K-token window. Ergo's drafter declares a causal
+# block, so a request's 7 block positions decode as causal query rows, as a
+# verify does, under the served 1M-token max_seqlen_k.
+DRAFT_POSITIONS = 7
+DRAFT_Q_HEADS = 8
+DRAFT_WINDOW_LEFT = 32767
+
+
+def _draft_inputs(lengths: list[int], seed: int) -> dict:
+    return _verify_inputs(lengths, DRAFT_POSITIONS, DRAFT_Q_HEADS, 1, 128, seed)
+
+
+def test_long_window_splits_follow_the_window_not_the_batch() -> None:
+    """A window of more than 64 pages takes the split grid with a split count
+    set by its page count alone (512 pages: 64 splits of 8), so the drafter's
+    attention compiles one split-grid and one reduce variant for every batch
+    size, and none while serving."""
+    for requests in (1, 9):
+        config = decode.get_config(
+            q=torch.empty(requests * DRAFT_POSITIONS, DRAFT_Q_HEADS, 128),
+            k_cache=torch.empty(1, PAGE_SIZE, 1, 128, dtype=torch.bfloat16),
+            max_seqlen_k=FULL_MAX_SEQLEN_K,
+            max_seqlen_q=DRAFT_POSITIONS,
+            window_left=DRAFT_WINDOW_LEFT,
+            softmax_scale=None,
+        )
+        assert (config.num_kv_splits, config.last_split_merges) == (64, False)
+
+    def run(requests: int) -> None:
+        # Distinct lengths of 10 pages each keep the page-table stride fixed.
+        inputs = _draft_inputs([600 + r for r in range(requests)], requests)
+        gluon_mha_decode_gfx950(**inputs, window_left=DRAFT_WINDOW_LEFT)
+
+    run(1)
+    with assert_no_triton_compile(
+        decode.gluon_mha_decode_gfx950, decode.gluon_mha_decode_reduce_gfx950
+    ):
+        for requests in (2, 3, 5, 8, 13):
+            run(requests)
+
+
+def test_long_window_draft_matches_reference_and_replays() -> None:
+    """Block positions over a 32K window: a request of the block alone, ones
+    ending around a page boundary, one whose last position's window starts a
+    key past the first page, and one sliding past many pages. The captured
+    graph replays new lengths and queries."""
+    inputs = _draft_inputs(
+        [DRAFT_POSITIONS, 4096, 4097, 32768 + DRAFT_POSITIONS, 40000 + 13], 23
+    )
+
+    def invoke() -> torch.Tensor:
+        return gluon_mha_decode_gfx950(**inputs, window_left=DRAFT_WINDOW_LEFT)
+
+    _check_verify(invoke(), _verify_reference(inputs, DRAFT_WINDOW_LEFT, None))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = invoke()
+    inputs["cache_seqlens"][1:].sub_(1)
+    inputs["q"].mul_(-0.75)
+    expected = _verify_reference(inputs, DRAFT_WINDOW_LEFT, None)
+    graph.replay()
+    torch.cuda.synchronize()
+    _check_verify(replayed, expected)
 
 
 def test_verify_long_splits_pipeline_page_loads() -> None:

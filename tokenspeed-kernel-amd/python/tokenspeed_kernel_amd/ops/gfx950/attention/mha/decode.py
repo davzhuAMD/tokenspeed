@@ -80,6 +80,16 @@ _DECODE_MAX_BLOCK_M = 64
 # Sliding windows, or contexts, of at most this many pages are short: their
 # rows take one-wave work-groups, and their split counts follow the pages.
 _SHORT_WINDOW_PAGES = 16
+# Sliding windows of more than this many pages are long (the DSpark drafter's
+# 32K-token window has 512). The last arriving split's merge reads every
+# split's partial rows on one CU, which holds it to a few splits that each
+# stream a long run of pages. Long windows take the split grid instead, as
+# full attention does: up to _FULL_DECODE_MAX_SPLITS splits of at least
+# _LONG_WINDOW_SPLIT_PAGES window pages, merged by the reduce kernel, one wave
+# per query row and head. The count follows the window's page count, not the
+# batch, so every batch size runs one compiled variant.
+_LONG_WINDOW_PAGES = 64
+_LONG_WINDOW_SPLIT_PAGES = 8
 _SLIDING_SPLIT_COUNTERS: dict[tuple[int, int, int, int], torch.Tensor] = {}
 
 
@@ -1780,6 +1790,9 @@ class LaunchConfig(NamedTuple):
     page_size: int
     num_kv_splits: int
     num_stages: int
+    # A sliding window's last arriving split merges the partials (the
+    # atomic-counter kernel); otherwise the reduce kernel does.
+    last_split_merges: bool
     block_m: int
     block_n: int
     num_warps: int
@@ -1894,6 +1907,7 @@ def get_config(
     effective_seqlen_k = min(max_seqlen_k, window_left) if is_sliding else max_seqlen_k
     num_pages = (effective_seqlen_k + page_size - 1) // page_size
     short_window = is_sliding and num_pages <= _SHORT_WINDOW_PAGES
+    long_window = is_sliding and num_pages > _LONG_WINDOW_PAGES
     if short_window:
         # A short window (or a shorter context) gives a four-wave work-group
         # too few pages to share, so the rows take one-wave work-groups of 16
@@ -1913,6 +1927,10 @@ def get_config(
         if num_requests > 4:
             num_kv_splits //= num_row_blocks
         num_kv_splits = builtins.max(1, min(8, num_kv_splits))
+    elif long_window:
+        num_kv_splits = min(
+            _FULL_DECODE_MAX_SPLITS, num_pages // _LONG_WINDOW_SPLIT_PAGES
+        )
     elif is_sliding:
         target_splits = 8 if num_requests <= 4 else 4
         num_kv_splits = builtins.max(1, min(target_splits, num_pages))
@@ -1938,7 +1956,7 @@ def get_config(
             if short_window
             else (
                 _SLIDING_DECODE_STAGES
-                if is_sliding
+                if is_sliding and not long_window
                 else _full_decode_stages(
                     num_kv_splits,
                     page_size,
@@ -1948,6 +1966,7 @@ def get_config(
                 )
             )
         ),
+        last_split_merges=is_sliding and not long_window,
         block_m=block_m,
         block_n=block_n,
         num_warps=num_warps,
@@ -2066,7 +2085,7 @@ def launch_gluon_mha_decode_gfx950(
             num_kv_splits=num_kv_splits,
             num_stages=(
                 config.num_stages
-                if config.is_sliding
+                if config.last_split_merges
                 else _full_decode_stages(
                     num_kv_splits,
                     config.page_size,
@@ -2125,7 +2144,7 @@ def launch_gluon_mha_decode_gfx950(
             has_gate,
             num_warps=config.num_warps,
         )
-    elif config.is_sliding:
+    elif config.last_split_merges:
         mid_o = torch.empty(
             (total_q, config.num_q_heads, config.num_kv_splits, config.head_dim),
             device=q.device,
@@ -2176,7 +2195,8 @@ def launch_gluon_mha_decode_gfx950(
             **extern_compile_options(),
         )
     else:
-        # Always use split-k for full attention
+        # Full attention and long windows: the splits store their partials
+        # and the reduce kernel merges them.
         mid_o = torch.empty(
             (total_q, config.num_q_heads, config.num_kv_splits, config.head_dim),
             device=q.device,
