@@ -50,10 +50,12 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes_plan import (
 
 __all__ = [
     "Relu2ScaleLayout",
+    "Relu2WeightCopies",
     "launch_gluon_relu2_moe_routes_gfx950",
     "project_relu2_moe_routes_gfx950",
     "relu2_routes_block_rows",
     "relu2_routes_scale_tiles",
+    "relu2_routes_weight_copies",
 ]
 
 _NUM_WARPS = 4
@@ -112,6 +114,39 @@ def relu2_routes_scale_tiles() -> tuple[tuple[int, int], tuple[int, int]]:
     16-row decode tiles, so each K step of such a tile reads one block."""
     up, down = _TILES[16]
     return up[:2], down[:2]
+
+
+class Relu2WeightCopies(enum.IntEnum):
+    """How a row tile's weight copies use the L2 cache.
+
+    CACHED copies allocate in L2 (the default load policy), so the row tiles
+    of one expert that run at the same time can share its weights there.
+    NONTEMPORAL copies set the non-temporal bit (``.cg``): the weights stream
+    past L2 without displacing what other loads keep there. LONE_NONTEMPORAL
+    streams the weights of an expert with one row tile non-temporally and
+    keeps an expert with several row tiles cached, as vLLM's Ergo expert
+    kernel does. Scales and inputs stay cached in every mode: later K steps
+    and other column blocks read them again.
+    """
+
+    CACHED = 0
+    NONTEMPORAL = 1
+    LONE_NONTEMPORAL = 2
+
+
+# The weight copies' cache policy for each row-tile height, both projections.
+_WEIGHT_COPIES = {
+    16: Relu2WeightCopies.CACHED,
+    32: Relu2WeightCopies.CACHED,
+    64: Relu2WeightCopies.CACHED,
+}
+
+
+def relu2_routes_weight_copies(block_rows: int) -> Relu2WeightCopies:
+    """Return the cache policy of the weight copies for ``block_rows``-row
+    tiles: the ``weight_copies`` of :func:`project_relu2_moe_routes_gfx950`
+    that serving passes."""
+    return _WEIGHT_COPIES[block_rows]
 
 
 def _launch_metadata(grid, kernel, args):
@@ -277,9 +312,11 @@ def _copy_block(
     TILED_SCALES: gl.constexpr,
     S_TILE_N: gl.constexpr,
     S_TILE_K: gl.constexpr,
+    W_CACHE: gl.constexpr,
 ):
     """Start the direct-to-LDS copies of K block ``block``'s weight, scale
-    and input tiles into one stage.
+    and input tiles into one stage. ``W_CACHE`` is the weight copies' cache
+    modifier ("" or ".cg", see :class:`Relu2WeightCopies`).
 
     Masked lanes read out of bounds, which the buffer loads turn into zeros
     in LDS, so a K tail stays zero in every operand; only a partial last
@@ -297,14 +334,20 @@ def _copy_block(
     else:
         s_step = group0
     if K % BLOCK_K == 0:
-        gl.amd.cdna4.async_copy.buffer_load_to_shared(w_slot, w_ptr, w_offsets + byte0)
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            w_slot, w_ptr, w_offsets + byte0, cache_modifier=W_CACHE
+        )
         gl.amd.cdna4.async_copy.buffer_load_to_shared(s_slot, s_ptr, s_offsets + s_step)
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
             x_slot, x_ptr, x_offsets + k0, mask=x_cols_ok[None, :]
         )
     else:
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
-            w_slot, w_ptr, w_offsets + byte0, mask=(w_bytes < K // 2 - byte0)[None, :]
+            w_slot,
+            w_ptr,
+            w_offsets + byte0,
+            mask=(w_bytes < K // 2 - byte0)[None, :],
+            cache_modifier=W_CACHE,
         )
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
             s_slot,
@@ -340,6 +383,143 @@ def _accumulate(acc, packed, scales, x):
     return gl.amd.cdna4.mfma(weight, x, acc)
 
 
+@gluon.jit
+def _stream_tile(
+    acc,
+    w_ptr,
+    w_offsets,
+    w_bytes,
+    s_ptr,
+    s_offsets,
+    s_groups,
+    X,
+    x_offsets,
+    x_cols_ok,
+    x_k,
+    w_smem,
+    s_smem,
+    x_smem,
+    dot_packed: gl.constexpr,
+    scale_layout: gl.constexpr,
+    dot_x: gl.constexpr,
+    K: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    K_BLOCKS: gl.constexpr,
+    STAGES: gl.constexpr,
+    COPY_FIRST: gl.constexpr,
+    TILED_SCALES: gl.constexpr,
+    S_TILE_N: gl.constexpr,
+    S_TILE_K: gl.constexpr,
+    W_CACHE: gl.constexpr,
+):
+    """Stream one row tile's K blocks through the LDS ring and accumulate
+    them into ``acc``; the weight copies use cache modifier ``W_CACHE``."""
+    for stage in gl.static_range(STAGES - 1):
+        if stage < K_BLOCKS:
+            _copy_block(
+                w_ptr,
+                w_offsets,
+                w_bytes,
+                s_ptr,
+                s_offsets,
+                s_groups,
+                X,
+                x_offsets,
+                x_cols_ok,
+                x_k,
+                w_smem.index(stage),
+                s_smem.index(stage),
+                x_smem.index(stage),
+                stage,
+                K,
+                BLOCK_K,
+                TILED_SCALES,
+                S_TILE_N,
+                S_TILE_K,
+                W_CACHE,
+            )
+        gl.amd.cdna4.async_copy.commit_group()
+    # Every iteration starts one block's copies and the last STAGES - 1
+    # blocks run after the loop, so each wait counts a fixed number of
+    # copies in flight (a conditional copy would make it count none).
+    for block in range(K_BLOCKS - (STAGES - 1)):
+        # This block's copies are done; the compiler's barrier after the
+        # wait covers every wave's share and the stage the next copies
+        # overwrite.
+        gl.amd.cdna4.async_copy.wait_group(STAGES - 2)
+        ahead = block + STAGES - 1
+        if COPY_FIRST:
+            _copy_block(
+                w_ptr,
+                w_offsets,
+                w_bytes,
+                s_ptr,
+                s_offsets,
+                s_groups,
+                X,
+                x_offsets,
+                x_cols_ok,
+                x_k,
+                w_smem.index(ahead % STAGES),
+                s_smem.index(ahead % STAGES),
+                x_smem.index(ahead % STAGES),
+                ahead,
+                K,
+                BLOCK_K,
+                TILED_SCALES,
+                S_TILE_N,
+                S_TILE_K,
+                W_CACHE,
+            )
+            gl.amd.cdna4.async_copy.commit_group()
+        packed, scales, x = _read_stage(
+            w_smem.index(block % STAGES),
+            s_smem.index(block % STAGES),
+            x_smem.index(block % STAGES),
+            dot_packed,
+            scale_layout,
+            dot_x,
+        )
+        if not COPY_FIRST:
+            _copy_block(
+                w_ptr,
+                w_offsets,
+                w_bytes,
+                s_ptr,
+                s_offsets,
+                s_groups,
+                X,
+                x_offsets,
+                x_cols_ok,
+                x_k,
+                w_smem.index(ahead % STAGES),
+                s_smem.index(ahead % STAGES),
+                x_smem.index(ahead % STAGES),
+                ahead,
+                K,
+                BLOCK_K,
+                TILED_SCALES,
+                S_TILE_N,
+                S_TILE_K,
+                W_CACHE,
+            )
+            gl.amd.cdna4.async_copy.commit_group()
+        acc = _accumulate(acc, packed, scales, x)
+    for tail in gl.static_range(STAGES - 1):
+        if K_BLOCKS - (STAGES - 1) + tail >= 0:
+            gl.amd.cdna4.async_copy.wait_group(STAGES - 2 - tail)
+            packed, scales, x = _read_stage(
+                w_smem.index((K_BLOCKS - (STAGES - 1) + tail) % STAGES),
+                s_smem.index((K_BLOCKS - (STAGES - 1) + tail) % STAGES),
+                x_smem.index((K_BLOCKS - (STAGES - 1) + tail) % STAGES),
+                dot_packed,
+                scale_layout,
+                dot_x,
+            )
+            acc = _accumulate(acc, packed, scales, x)
+    return acc
+
+
 @gluon.jit(launch_metadata=_launch_metadata)
 def gluon_relu2_moe_routes_gfx950(
     X,
@@ -364,6 +544,7 @@ def gluon_relu2_moe_routes_gfx950(
     TILED_SCALES: gl.constexpr,
     S_TILE_N: gl.constexpr,
     S_TILE_K: gl.constexpr,
+    WEIGHT_COPIES: gl.constexpr,
 ):
     """Project local expert routes into their original output rows.
 
@@ -377,7 +558,8 @@ def gluon_relu2_moe_routes_gfx950(
     S_TILE_K inputs.
     With APPLY_RELU2 the BF16-rounded projection's positive part is squared.
     Out rows are written in Out's dtype. COPY_FIRST starts each step's copies
-    before reading its stage from LDS, instead of after.
+    before reading its stage from LDS, instead of after. WEIGHT_COPIES is a
+    :class:`Relu2WeightCopies` value.
     """
     NUM_WARPS: gl.constexpr = gl.num_warps()
     N_BLOCKS: gl.constexpr = (N + BLOCK_N - 1) // BLOCK_N
@@ -460,73 +642,71 @@ def gluon_relu2_moe_routes_gfx950(
         x_smem = gl.allocate_shared_memory(
             X.dtype.element_ty, [STAGES, BLOCK_K, BLOCK_M], input_layouts[1]
         )
-        for stage in gl.static_range(STAGES - 1):
-            if stage < K_BLOCKS:
-                _copy_block(
-                    w_ptr,
-                    w_offsets,
-                    w_bytes,
-                    s_ptr,
-                    s_offsets,
-                    s_groups,
-                    X,
-                    x_offsets,
-                    x_cols_ok,
-                    x_k,
-                    w_smem.index(stage),
-                    s_smem.index(stage),
-                    x_smem.index(stage),
-                    stage,
-                    K,
-                    BLOCK_K,
-                    TILED_SCALES,
-                    S_TILE_N,
-                    S_TILE_K,
-                )
-            gl.amd.cdna4.async_copy.commit_group()
         acc = gl.zeros([BLOCK_N, BLOCK_M], gl.float32, mfma)
-        # Every iteration starts one block's copies and the last STAGES - 1
-        # blocks run after the loop, so each wait counts a fixed number of
-        # copies in flight (a conditional copy would make it count none).
-        for block in range(K_BLOCKS - (STAGES - 1)):
-            # This block's copies are done; the compiler's barrier after the
-            # wait covers every wave's share and the stage the next copies
-            # overwrite.
-            gl.amd.cdna4.async_copy.wait_group(STAGES - 2)
-            ahead = block + STAGES - 1
-            if COPY_FIRST:
-                _copy_block(
-                    w_ptr,
-                    w_offsets,
-                    w_bytes,
-                    s_ptr,
-                    s_offsets,
-                    s_groups,
-                    X,
-                    x_offsets,
-                    x_cols_ok,
-                    x_k,
-                    w_smem.index(ahead % STAGES),
-                    s_smem.index(ahead % STAGES),
-                    x_smem.index(ahead % STAGES),
-                    ahead,
-                    K,
-                    BLOCK_K,
-                    TILED_SCALES,
-                    S_TILE_N,
-                    S_TILE_K,
-                )
-                gl.amd.cdna4.async_copy.commit_group()
-            packed, scales, x = _read_stage(
-                w_smem.index(block % STAGES),
-                s_smem.index(block % STAGES),
-                x_smem.index(block % STAGES),
+        if WEIGHT_COPIES == 0:
+            acc = _stream_tile(
+                acc,
+                w_ptr,
+                w_offsets,
+                w_bytes,
+                s_ptr,
+                s_offsets,
+                s_groups,
+                X,
+                x_offsets,
+                x_cols_ok,
+                x_k,
+                w_smem,
+                s_smem,
+                x_smem,
                 dot_packed,
                 scale_layout,
                 dot_x,
+                K,
+                BLOCK_K,
+                K_BLOCKS,
+                STAGES,
+                COPY_FIRST,
+                TILED_SCALES,
+                S_TILE_N,
+                S_TILE_K,
+                "",
             )
-            if not COPY_FIRST:
-                _copy_block(
+        elif WEIGHT_COPIES == 1:
+            acc = _stream_tile(
+                acc,
+                w_ptr,
+                w_offsets,
+                w_bytes,
+                s_ptr,
+                s_offsets,
+                s_groups,
+                X,
+                x_offsets,
+                x_cols_ok,
+                x_k,
+                w_smem,
+                s_smem,
+                x_smem,
+                dot_packed,
+                scale_layout,
+                dot_x,
+                K,
+                BLOCK_K,
+                K_BLOCKS,
+                STAGES,
+                COPY_FIRST,
+                TILED_SCALES,
+                S_TILE_N,
+                S_TILE_K,
+                ".cg",
+            )
+        else:
+            # Tiles of an expert with several run side by side and share its
+            # weights in L2; a lone tile streams them past L2.
+            if gl.load(TileEnds + expert) - first_tile > 1:
+                acc = _stream_tile(
+                    acc,
                     w_ptr,
                     w_offsets,
                     w_bytes,
@@ -537,30 +717,51 @@ def gluon_relu2_moe_routes_gfx950(
                     x_offsets,
                     x_cols_ok,
                     x_k,
-                    w_smem.index(ahead % STAGES),
-                    s_smem.index(ahead % STAGES),
-                    x_smem.index(ahead % STAGES),
-                    ahead,
-                    K,
-                    BLOCK_K,
-                    TILED_SCALES,
-                    S_TILE_N,
-                    S_TILE_K,
-                )
-                gl.amd.cdna4.async_copy.commit_group()
-            acc = _accumulate(acc, packed, scales, x)
-        for tail in gl.static_range(STAGES - 1):
-            if K_BLOCKS - (STAGES - 1) + tail >= 0:
-                gl.amd.cdna4.async_copy.wait_group(STAGES - 2 - tail)
-                packed, scales, x = _read_stage(
-                    w_smem.index((K_BLOCKS - (STAGES - 1) + tail) % STAGES),
-                    s_smem.index((K_BLOCKS - (STAGES - 1) + tail) % STAGES),
-                    x_smem.index((K_BLOCKS - (STAGES - 1) + tail) % STAGES),
+                    w_smem,
+                    s_smem,
+                    x_smem,
                     dot_packed,
                     scale_layout,
                     dot_x,
+                    K,
+                    BLOCK_K,
+                    K_BLOCKS,
+                    STAGES,
+                    COPY_FIRST,
+                    TILED_SCALES,
+                    S_TILE_N,
+                    S_TILE_K,
+                    "",
                 )
-                acc = _accumulate(acc, packed, scales, x)
+            else:
+                acc = _stream_tile(
+                    acc,
+                    w_ptr,
+                    w_offsets,
+                    w_bytes,
+                    s_ptr,
+                    s_offsets,
+                    s_groups,
+                    X,
+                    x_offsets,
+                    x_cols_ok,
+                    x_k,
+                    w_smem,
+                    s_smem,
+                    x_smem,
+                    dot_packed,
+                    scale_layout,
+                    dot_x,
+                    K,
+                    BLOCK_K,
+                    K_BLOCKS,
+                    STAGES,
+                    COPY_FIRST,
+                    TILED_SCALES,
+                    S_TILE_N,
+                    S_TILE_K,
+                    ".cg",
+                )
 
         if APPLY_RELU2:
             positive = gl.maximum(acc.to(gl.bfloat16).to(gl.float32), 0.0)
@@ -655,6 +856,7 @@ def launch_gluon_relu2_moe_routes_gfx950(
         top_k=topk_ids.size(1),
         block_rows=block_rows,
         scale_layout=scale_layout,
+        weight_copies=relu2_routes_weight_copies(block_rows),
     )
     return outputs
 
@@ -674,6 +876,7 @@ def project_relu2_moe_routes_gfx950(
     top_k: int,
     block_rows: int,
     scale_layout: Relu2ScaleLayout,
+    weight_copies: Relu2WeightCopies,
 ) -> None:
     """The up and down projections of planned MXFP4 expert routes, into
     caller-owned buffers: the two launches of
@@ -704,6 +907,9 @@ def project_relu2_moe_routes_gfx950(
         scale_layout: The byte order of ``up_scale`` and ``down_scale``;
             TILES needs each projection's (TN, TK) block to divide its
             [N, K].
+        weight_copies: How the weight copies use the L2 cache
+            (:class:`Relu2WeightCopies`); every mode gives the same bits.
+            Serving passes :func:`relu2_routes_weight_copies`.
     """
     routes, hidden = out.shape
     local_experts, intermediate = up.size(0), up.size(1)
@@ -782,6 +988,7 @@ def project_relu2_moe_routes_gfx950(
             TILED_SCALES=scale_layout is Relu2ScaleLayout.TILES,
             S_TILE_N=s_tile_n,
             S_TILE_K=s_tile_k,
+            WEIGHT_COPIES=int(weight_copies),
             num_warps=_NUM_WARPS,
             **extern_compile_options(),
         )

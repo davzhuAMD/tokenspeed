@@ -57,6 +57,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (
     Relu2ScaleLayout,
     project_relu2_moe_routes_gfx950,
     relu2_routes_block_rows,
+    relu2_routes_weight_copies,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
     code_warm,
@@ -947,6 +948,7 @@ def launch_split_experts_gfx950(weights: LayerWeights, buffers: SplitBuffers) ->
         top_k=int(TOP_K),
         block_rows=int(ROUTE_BLOCK_ROWS),
         scale_layout=weights.expert_scale_layout,
+        weight_copies=relu2_routes_weight_copies(int(ROUTE_BLOCK_ROWS)),
     )
 
 

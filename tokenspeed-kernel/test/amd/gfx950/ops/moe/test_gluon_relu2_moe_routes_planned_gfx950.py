@@ -30,6 +30,7 @@ if not is_cdna4():
 
 from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (  # noqa: E402
     Relu2ScaleLayout,
+    Relu2WeightCopies,
     launch_gluon_relu2_moe_routes_gfx950,
     project_relu2_moe_routes_gfx950,
     relu2_routes_block_rows,
@@ -74,7 +75,7 @@ def ergo_weights():
     return up, down, up_scale, down_scale
 
 
-def _planned(x, ids, weights, out, activated):
+def _planned(x, ids, weights, out, activated, weight_copies):
     """The planned projections into ``out`` on the regular plan of ``ids``."""
     up, down, up_scale, down_scale = weights
     routes = ids.numel()
@@ -96,6 +97,7 @@ def _planned(x, ids, weights, out, activated):
         top_k=TOP_K,
         block_rows=block_rows,
         scale_layout=Relu2ScaleLayout.ROWS,
+        weight_copies=weight_copies,
     )
 
 
@@ -123,7 +125,7 @@ def test_planned_projections_match_the_launcher(ergo_weights, tokens, routing):
         (ids.numel(), HIDDEN), SENTINEL, dtype=torch.bfloat16, device="cuda"
     )
     activated = torch.empty(ids.numel(), INTER, dtype=torch.bfloat16, device="cuda")
-    _planned(x, ids, ergo_weights, out, activated)
+    _planned(x, ids, ergo_weights, out, activated, Relu2WeightCopies.CACHED)
     local = ((ids >= START) & (ids < START + LOCAL_EXPERTS)).reshape(-1)
     assert torch.equal(out[local], want[local])
     assert torch.all(out[~local] == SENTINEL)
@@ -141,7 +143,7 @@ def test_reused_buffers_follow_each_plan(ergo_weights):
         ids = _ids(tokens, 50 + tokens, routing)
         routes = ids.numel()
         out, activated = out_all[:routes], act_all[:routes]
-        _planned(x, ids, ergo_weights, out, activated)
+        _planned(x, ids, ergo_weights, out, activated, Relu2WeightCopies.CACHED)
         want = launch_gluon_relu2_moe_routes_gfx950(
             x,
             ids,
@@ -174,6 +176,7 @@ def test_planned_projections_reject_mismatched_buffers(ergo_weights):
         top_k=TOP_K,
         block_rows=16,
         scale_layout=Relu2ScaleLayout.ROWS,
+        weight_copies=Relu2WeightCopies.CACHED,
     )
     for change in (
         {"block_rows": 24},
@@ -190,3 +193,26 @@ def test_planned_projections_reject_mismatched_buffers(ergo_weights):
             project_relu2_moe_routes_gfx950(
                 x, up, down, up_scale, down_scale, **{**good, **change}
             )
+
+
+@pytest.mark.parametrize(
+    "mode", [Relu2WeightCopies.NONTEMPORAL, Relu2WeightCopies.LONE_NONTEMPORAL]
+)
+@pytest.mark.parametrize("routing", ["uniform", "clustered"])
+@pytest.mark.parametrize("tokens", [7, 56, 448])
+def test_weight_copy_modes_match_cached_bitwise(ergo_weights, tokens, routing, mode):
+    """The cache policy of the weight copies moves no bits: every mode equals
+    CACHED. Clustered routing gives experts several row tiles (16-row tiles at
+    56 tokens, 32-row tiles at 448), so LONE_NONTEMPORAL takes both its paths."""
+    gen = torch.Generator(device="cuda").manual_seed(tokens)
+    x = torch.randn(tokens, HIDDEN, generator=gen, device="cuda").bfloat16()
+    ids = _ids(tokens, tokens + 5, routing)
+    outs = []
+    for weight_copies in (Relu2WeightCopies.CACHED, mode):
+        out = torch.full(
+            (ids.numel(), HIDDEN), SENTINEL, dtype=torch.bfloat16, device="cuda"
+        )
+        activated = torch.empty(ids.numel(), INTER, dtype=torch.bfloat16, device="cuda")
+        _planned(x, ids, ergo_weights, out, activated, weight_copies)
+        outs.append(out)
+    assert torch.equal(outs[0], outs[1])
