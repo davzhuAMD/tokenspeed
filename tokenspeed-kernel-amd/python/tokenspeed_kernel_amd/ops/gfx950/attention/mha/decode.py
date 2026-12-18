@@ -1004,7 +1004,10 @@ class AttentionProgram:
         # waves share, and the L2's non-coherently cached lines (CDNA4
         # ISA 9.1.10.2, Table 52), and the barrier that
         # broadcasts the old count orders their loads after it.
-        for split in range(0, cfg.NUM_KV_SPLITS):
+        # Unrolled, so every split's partial loads issue before the merge
+        # waits on the first: a loop waits out one load round trip per
+        # split. The merge order, and so every bit, stays the same.
+        for split in gl.static_range(cfg.NUM_KV_SPLITS):
             base = (
                 (tokens[:, None] * cfg.NUM_Q_HEADS + q_heads[:, None])
                 * cfg.NUM_KV_SPLITS
