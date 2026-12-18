@@ -30,7 +30,11 @@ Serving runs the split: `tokenspeed_kernel/ops/model/ergo/monokernel/`
 registers `prepare_ergo_layer`, `ergo_layer_compile` and `ergo_layer_decode`.
 The decode op runs the front launch, the regular path's EP8 expert
 projections (`relu2_moe_routes`), then the back launch. Those projections
-outpace the in-launch expert stages. The back launch's `rsum` normalizes and
+outpace the in-launch expert stages. The packing records the order of the
+experts' E8M0 scales (`expert_scale_layout`): checkpoint rows, or the
+regular path's tiled blocks (`Relu2ScaleLayout.TILES`, served with
+`--ergo-expert-scale-tiles`), which both the split's projections and the
+in-launch expert stages read. The back launch's `rsum` normalizes and
 sums the routes as `expert_norm_combine` does, bit for bit, on 8 tasks a row
 rather than that kernel's one program a row. The two launches share the
 layer's tag and peer copy. Every plan lays the scratch out alike, so the back

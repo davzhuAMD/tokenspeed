@@ -28,10 +28,17 @@ scaled conversion and multiplied with the BF16 input tile by a BF16 MFMA, in
 the same instruction shape, operand layouts and K order, so the projections
 match the Triton kernel's bit for bit. Weight, scale and input tiles stream
 into LDS with direct-to-LDS loads, ``STAGES`` K blocks in flight.
+
+The E8M0 scales come in one of two byte orders (:class:`Relu2ScaleLayout`):
+the checkpoint's rows, or tile-contiguous blocks (made once at weight load)
+in which each K step of a decode tile copies one contiguous 1 KiB block
+instead of 8-16 bytes from each of 64-128 rows. The copies land in LDS the
+same way in both, so the sums are the same.
 """
 
 from __future__ import annotations
 
+import enum
 import math
 
 import torch
@@ -42,9 +49,11 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes_plan import (
 )
 
 __all__ = [
+    "Relu2ScaleLayout",
     "launch_gluon_relu2_moe_routes_gfx950",
     "project_relu2_moe_routes_gfx950",
     "relu2_routes_block_rows",
+    "relu2_routes_scale_tiles",
 ]
 
 _NUM_WARPS = 4
@@ -81,6 +90,28 @@ def relu2_routes_block_rows(routes: int) -> int:
     if routes <= 3072:
         return 16
     return 32 if routes <= 4096 else 64
+
+
+class Relu2ScaleLayout(enum.Enum):
+    """Byte order of the E8M0 scales of the packed MXFP4 expert weights.
+
+    ROWS is the checkpoint's: ``[E, N, K / 32]``, row-major. TILES keeps that
+    shape but stores each expert's ``[N, K / 32]`` scales as
+    ``[N / TN, K / TK, TN, TK / 32]`` blocks, with ``(TN, TK)`` the
+    projection's :func:`relu2_routes_scale_tiles` entry. The packed weights
+    stay in checkpoint order in both.
+    """
+
+    ROWS = "rows"
+    TILES = "tiles"
+
+
+def relu2_routes_scale_tiles() -> tuple[tuple[int, int], tuple[int, int]]:
+    """Return the ``(TN, TK)`` scale blocks of :attr:`Relu2ScaleLayout.TILES`
+    for the up and the down projection: the (BLOCK_N, BLOCK_K) of their
+    16-row decode tiles, so each K step of such a tile reads one block."""
+    up, down = _TILES[16]
+    return up[:2], down[:2]
 
 
 def _launch_metadata(grid, kernel, args):
@@ -207,6 +238,25 @@ def _scale_copy_layout(block_n, groups, num_warps):
 
 
 @gluon.jit
+def _tiled_offset(
+    row, col, TILE_ROWS: gl.constexpr, TILE_COLS: gl.constexpr, COLS: gl.constexpr
+):
+    """Offset of element (row, col) of a [N, COLS] matrix stored as
+    [N / TILE_ROWS, COLS / TILE_COLS, TILE_ROWS, TILE_COLS] blocks.
+
+    Additive over a tile: offset(r0 + r, c0 + c) = offset(r0, c0) +
+    offset(r, c) when r0 and c0 are multiples of the tile's rows and
+    columns, and the tile's dims and the block's divide each other.
+    """
+    return (
+        row // TILE_ROWS * (TILE_ROWS * COLS)
+        + row % TILE_ROWS * TILE_COLS
+        + col // TILE_COLS * (TILE_ROWS * TILE_COLS)
+        + col % TILE_COLS
+    )
+
+
+@gluon.jit
 def _copy_block(
     w_ptr,
     w_offsets,
@@ -224,6 +274,9 @@ def _copy_block(
     block,
     K: gl.constexpr,
     BLOCK_K: gl.constexpr,
+    TILED_SCALES: gl.constexpr,
+    S_TILE_N: gl.constexpr,
+    S_TILE_K: gl.constexpr,
 ):
     """Start the direct-to-LDS copies of K block ``block``'s weight, scale
     and input tiles into one stage.
@@ -236,9 +289,16 @@ def _copy_block(
     byte0 = block * (BLOCK_K // 2)
     group0 = block * (BLOCK_K // _MX_BLOCK_GL)
     k0 = block * BLOCK_K
+    if TILED_SCALES:
+        # The block's first scale column in the tile-contiguous storage.
+        s_step = _tiled_offset(
+            0, group0, S_TILE_N, S_TILE_K // _MX_BLOCK_GL, K // _MX_BLOCK_GL
+        )
+    else:
+        s_step = group0
     if K % BLOCK_K == 0:
         gl.amd.cdna4.async_copy.buffer_load_to_shared(w_slot, w_ptr, w_offsets + byte0)
-        gl.amd.cdna4.async_copy.buffer_load_to_shared(s_slot, s_ptr, s_offsets + group0)
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(s_slot, s_ptr, s_offsets + s_step)
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
             x_slot, x_ptr, x_offsets + k0, mask=x_cols_ok[None, :]
         )
@@ -249,7 +309,7 @@ def _copy_block(
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
             s_slot,
             s_ptr,
-            s_offsets + group0,
+            s_offsets + s_step,
             mask=(s_groups < K // _MX_BLOCK_GL - group0)[None, :],
         )
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
@@ -301,6 +361,9 @@ def gluon_relu2_moe_routes_gfx950(
     STAGES: gl.constexpr,
     INSTR_M: gl.constexpr,
     COPY_FIRST: gl.constexpr,
+    TILED_SCALES: gl.constexpr,
+    S_TILE_N: gl.constexpr,
+    S_TILE_K: gl.constexpr,
 ):
     """Project local expert routes into their original output rows.
 
@@ -309,7 +372,9 @@ def gluon_relu2_moe_routes_gfx950(
     and TileEnds[e] is its exclusive end in the grid of BLOCK_M-row tiles.
     Route r reads input row X[r // ROUTES_PER_INPUT]. W holds packed MXFP4
     weights [EXPERTS, N, K / 2] and S their E8M0 scales [EXPERTS, N, K / 32];
-    N is a multiple of BLOCK_N and K of 128.
+    N is a multiple of BLOCK_N and K of 128. With TILED_SCALES, S holds each
+    expert's scales in Relu2ScaleLayout.TILES blocks of S_TILE_N rows by
+    S_TILE_K inputs.
     With APPLY_RELU2 the BF16-rounded projection's positive part is squared.
     Out rows are written in Out's dtype. COPY_FIRST starts each step's copies
     before reading its stage from LDS, instead of after.
@@ -358,9 +423,24 @@ def gluon_relu2_moe_routes_gfx950(
         w_cols = col0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, w_load))
         w_bytes = gl.arange(0, BLOCK_BYTES, layout=gl.SliceLayout(0, w_load))
         w_offsets = w_cols[:, None] * (K // 2) + w_bytes[None, :]
-        s_cols = col0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, s_load))
         s_groups = gl.arange(0, GROUPS, layout=gl.SliceLayout(0, s_load))
-        s_offsets = s_cols[:, None] * (K // _MX_BLOCK_GL) + s_groups[None, :]
+        if TILED_SCALES:
+            # The tile's first row moves the base; the lanes' offsets within
+            # the tile and each K block's step (_copy_block) add up.
+            s_ptr += _tiled_offset(
+                col0, 0, S_TILE_N, S_TILE_K // _MX_BLOCK_GL, K // _MX_BLOCK_GL
+            )
+            s_rows = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, s_load))
+            s_offsets = _tiled_offset(
+                s_rows[:, None],
+                s_groups[None, :],
+                S_TILE_N,
+                S_TILE_K // _MX_BLOCK_GL,
+                K // _MX_BLOCK_GL,
+            )
+        else:
+            s_cols = col0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, s_load))
+            s_offsets = s_cols[:, None] * (K // _MX_BLOCK_GL) + s_groups[None, :]
 
         x_rows = first_row + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(0, x_load))
         x_cols_ok = x_rows < end_row
@@ -399,6 +479,9 @@ def gluon_relu2_moe_routes_gfx950(
                     stage,
                     K,
                     BLOCK_K,
+                    TILED_SCALES,
+                    S_TILE_N,
+                    S_TILE_K,
                 )
             gl.amd.cdna4.async_copy.commit_group()
         acc = gl.zeros([BLOCK_N, BLOCK_M], gl.float32, mfma)
@@ -429,6 +512,9 @@ def gluon_relu2_moe_routes_gfx950(
                     ahead,
                     K,
                     BLOCK_K,
+                    TILED_SCALES,
+                    S_TILE_N,
+                    S_TILE_K,
                 )
                 gl.amd.cdna4.async_copy.commit_group()
             packed, scales, x = _read_stage(
@@ -457,6 +543,9 @@ def gluon_relu2_moe_routes_gfx950(
                     ahead,
                     K,
                     BLOCK_K,
+                    TILED_SCALES,
+                    S_TILE_N,
+                    S_TILE_K,
                 )
                 gl.amd.cdna4.async_copy.commit_group()
             acc = _accumulate(acc, packed, scales, x)
@@ -512,6 +601,8 @@ def launch_gluon_relu2_moe_routes_gfx950(
     up_scale: torch.Tensor,
     down_scale: torch.Tensor,
     output_dtype: torch.dtype,
+    *,
+    scale_layout: Relu2ScaleLayout,
 ) -> torch.Tensor:
     """Compute unweighted squared-ReLU projections of MXFP4 expert routes.
 
@@ -529,6 +620,7 @@ def launch_gluon_relu2_moe_routes_gfx950(
         up_scale: E8M0 scale bytes [E, I, H / 32].
         down_scale: E8M0 scale bytes [E, H, I / 32].
         output_dtype: BF16 for complete projections or FP32 for TP partials.
+        scale_layout: The byte order of ``up_scale`` and ``down_scale``.
 
     Returns:
         Contiguous [tokens * top_k, H] projections in flattened route order,
@@ -562,6 +654,7 @@ def launch_gluon_relu2_moe_routes_gfx950(
         out=outputs,
         top_k=topk_ids.size(1),
         block_rows=block_rows,
+        scale_layout=scale_layout,
     )
     return outputs
 
@@ -580,6 +673,7 @@ def project_relu2_moe_routes_gfx950(
     out: torch.Tensor,
     top_k: int,
     block_rows: int,
+    scale_layout: Relu2ScaleLayout,
 ) -> None:
     """The up and down projections of planned MXFP4 expert routes, into
     caller-owned buffers: the two launches of
@@ -607,6 +701,9 @@ def project_relu2_moe_routes_gfx950(
         top_k: Routes per input row.
         block_rows: The plan's row-tile height
             (:func:`relu2_routes_block_rows` of R for the tiles measured).
+        scale_layout: The byte order of ``up_scale`` and ``down_scale``;
+            TILES needs each projection's (TN, TK) block to divide its
+            [N, K].
     """
     routes, hidden = out.shape
     local_experts, intermediate = up.size(0), up.size(1)
@@ -640,11 +737,24 @@ def project_relu2_moe_routes_gfx950(
     # keeps the launch graph-capturable even when routes change every step.
     tile_bound = min(routes, routes // block_rows + local_experts)
     up_tile, down_tile = _TILES[block_rows]
-    for inp, w, scale, dst, routes_per_input, relu2, tiles in (
-        (x, up, up_scale, activated, top_k, True, up_tile),
-        (activated, down, down_scale, out, 1, False, down_tile),
+    up_blocks, down_blocks = relu2_routes_scale_tiles()
+    for inp, w, scale, dst, routes_per_input, relu2, tiles, scale_block in (
+        (x, up, up_scale, activated, top_k, True, up_tile, up_blocks),
+        (activated, down, down_scale, out, 1, False, down_tile, down_blocks),
     ):
         block_n, block_k, stages, copy_first = tiles
+        if scale_layout is Relu2ScaleLayout.TILES:
+            s_tile_n, s_tile_k = scale_block
+            if dst.size(1) % s_tile_n or inp.size(1) % s_tile_k:
+                raise ValueError(
+                    f"{s_tile_n}x{s_tile_k} scale blocks do not divide "
+                    f"[{dst.size(1)}, {inp.size(1)}]"
+                )
+        elif scale_layout is Relu2ScaleLayout.ROWS:
+            # One block per expert: the row-major order.
+            s_tile_n, s_tile_k = dst.size(1), inp.size(1)
+        else:
+            raise ValueError(f"Unknown relu2 routes scale layout {scale_layout}")
         gluon_relu2_moe_routes_gfx950[
             (tile_bound * triton.cdiv(dst.size(1), block_n),)
         ](
@@ -669,6 +779,9 @@ def project_relu2_moe_routes_gfx950(
             # tiles (any column count), 32x32x16 for prefill tiles.
             INSTR_M=32 if block_rows == 64 else 16,
             COPY_FIRST=copy_first,
+            TILED_SCALES=scale_layout is Relu2ScaleLayout.TILES,
+            S_TILE_N=s_tile_n,
+            S_TILE_K=s_tile_k,
             num_warps=_NUM_WARPS,
             **extern_compile_options(),
         )

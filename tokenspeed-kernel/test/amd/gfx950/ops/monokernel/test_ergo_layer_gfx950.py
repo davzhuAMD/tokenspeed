@@ -90,13 +90,16 @@ from tokenspeed_kernel.ops.model.ergo.monokernel import (  # noqa: E402
 from tokenspeed_kernel.ops.moe import (  # noqa: E402
     expert_norm_combine,
     relu2_moe_routes,
+    relu2_moe_scale_tiles,
     sigmoid_bias_topk_fp32,
+    tile_relu2_moe_scales,
 )
 from tokenspeed_kernel.ops.residual import rms_norm_gated_residual  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.moe import (  # noqa: E402
     plan_relu2_routes_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (  # noqa: E402
+    Relu2ScaleLayout,
     gluon_relu2_moe_routes_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck  # noqa: E402
@@ -121,9 +124,14 @@ SWEEP_ROWS = (1, 7, 14, 16, 28, 32, 56)
 
 class Weights:
     """One layer's weights on one rank: the replicated ones (router, gains)
-    the same on every rank, the sharded ones the rank's own."""
+    the same on every rank, the sharded ones the rank's own. ``scale_layout``
+    ("rows" or "tiles") is the order of the experts' scales that the launches
+    read; the regular path's reference reads ``up_scale`` / ``down_scale`` in
+    checkpoint order either way."""
 
-    def __init__(self, layer_index: int, rank: int, no_route_rank, device):
+    def __init__(
+        self, layer_index: int, rank: int, no_route_rank, device, scale_layout: str
+    ):
         g = torch.Generator(device=device).manual_seed(1000 + layer_index)
 
         def gain():
@@ -175,6 +183,18 @@ class Weights:
 
         self.up, self.up_scale = bank(INTER, HIDDEN)
         self.down, self.down_scale = bank(HIDDEN, INTER)
+        self.scale_layout = scale_layout
+        if scale_layout == "tiles":
+            up_tile, down_tile = relu2_moe_scale_tiles(
+                hidden=HIDDEN, intermediate=INTER
+            )
+            self.launch_up_scale = tile_relu2_moe_scales(self.up_scale, up_tile)
+            self.launch_down_scale = tile_relu2_moe_scales(self.down_scale, down_tile)
+        else:
+            self.launch_up_scale, self.launch_down_scale = (
+                self.up_scale,
+                self.down_scale,
+            )
         self.expert_gain = 1 + 0.1 * torch.randn(
             LOCAL, HIDDEN, generator=r, device=device
         )
@@ -192,9 +212,10 @@ class Weights:
             shared_up=self.shared_up,
             shared_down=self.shared_down,
             expert_up=self.up,
-            expert_up_scale=self.up_scale,
+            expert_up_scale=self.launch_up_scale,
             expert_down=self.down,
-            expert_down_scale=self.down_scale,
+            expert_down_scale=self.launch_down_scale,
+            expert_scale_layout=Relu2ScaleLayout(scale_layout),
             expert_gain=self.expert_gain,
             shared_gain=self.shared_gain,
             post_ffn_gain=self.post_ffn_gain,
@@ -215,9 +236,10 @@ def layer_tensors(w: Weights) -> dict:
         "router_bias": w.router_bias,
         "routed_scaling": SCALING,
         "up_proj": w.up,
-        "up_proj_scale": w.up_scale,
+        "up_proj_scale": w.launch_up_scale,
         "down_proj": w.down,
-        "down_proj_scale": w.down_scale,
+        "down_proj_scale": w.launch_down_scale,
+        "expert_scale_layout": w.scale_layout,
         "expert_output_norm": w.expert_gain,
         "expert_start": w.expert_start,
         "shared_up": w.shared_up,
@@ -467,11 +489,18 @@ def _check_route_table(buffers, expert_start: int) -> None:
 
 
 def _worker(
-    me: int, port: int, rows: int, chain: int, no_route_rank, mode: str
+    me: int,
+    port: int,
+    rows: int,
+    chain: int,
+    no_route_rank,
+    mode: str,
+    scale_layout: str,
 ) -> None:
     """``mode``: "test" (the launch with the parity check and stuck
     records), "served" (through the kernel-boundary ops) or "split" (two
-    launches around the regular experts)."""
+    launches around the regular experts). ``scale_layout``: the experts'
+    scale order the launches read (Weights)."""
     served = mode == "served"
     torch.cuda.set_device(me)
     dist.init_process_group(
@@ -489,7 +518,9 @@ def _worker(
         # split's launches lay the scratch out as the front plan does.
         plan_of = layer.layer_plan if mode == "test" else layer.front_plan
         plan = plan_of(rows=rows, chain=chain, check_parity=not served)
-        weights = [Weights(i, me, no_route_rank, device) for i in range(2)]
+        weights = [
+            Weights(i, me, no_route_rank, device, scale_layout) for i in range(2)
+        ]
         fused = [
             prepare_ergo_layer(MAX_ROWS, layer_tensors(w), WORLD, me) for w in weights
         ]
@@ -655,7 +686,10 @@ def test_layer_matches_the_regular_path_on_8_ranks(rows: int, chain: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     mp.spawn(
-        _worker, args=(_port(), rows, chain, None, "test"), nprocs=WORLD, join=True
+        _worker,
+        args=(_port(), rows, chain, None, "test", "rows"),
+        nprocs=WORLD,
+        join=True,
     )
 
 
@@ -664,7 +698,10 @@ def test_served_layer_matches_the_regular_path_on_8_ranks(rows: int, chain: int)
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     mp.spawn(
-        _worker, args=(_port(), rows, chain, None, "served"), nprocs=WORLD, join=True
+        _worker,
+        args=(_port(), rows, chain, None, "served", "rows"),
+        nprocs=WORLD,
+        join=True,
     )
 
 
@@ -673,7 +710,10 @@ def test_split_layer_matches_the_regular_path_on_8_ranks(rows: int, chain: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     mp.spawn(
-        _worker, args=(_port(), rows, chain, None, "split"), nprocs=WORLD, join=True
+        _worker,
+        args=(_port(), rows, chain, None, "split", "rows"),
+        nprocs=WORLD,
+        join=True,
     )
 
 
@@ -681,7 +721,9 @@ def test_split_layer_matches_the_regular_path_on_8_ranks(rows: int, chain: int):
 def test_layer_with_a_rank_without_routes(mode: str):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    mp.spawn(_worker, args=(_port(), 7, 7, ZERO_RANK, mode), nprocs=WORLD, join=True)
+    mp.spawn(
+        _worker, args=(_port(), 7, 7, ZERO_RANK, mode, "rows"), nprocs=WORLD, join=True
+    )
 
 
 # Past 16 rows: the GEMV stages' 16-row MFMA blocks (28, 32), the stages of
@@ -692,7 +734,10 @@ def test_split_layer_past_16_rows_on_8_ranks(rows: int, chain: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     mp.spawn(
-        _worker, args=(_port(), rows, chain, None, "split"), nprocs=WORLD, join=True
+        _worker,
+        args=(_port(), rows, chain, None, "split", "rows"),
+        nprocs=WORLD,
+        join=True,
     )
 
 
@@ -701,7 +746,26 @@ def test_served_layer_past_16_rows_on_8_ranks(rows: int, chain: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     mp.spawn(
-        _worker, args=(_port(), rows, chain, None, "served"), nprocs=WORLD, join=True
+        _worker,
+        args=(_port(), rows, chain, None, "served", "rows"),
+        nprocs=WORLD,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("mode", ["test", "served"])
+@pytest.mark.parametrize("rows, chain", [(7, 7), (56, 7)])
+def test_layer_reads_tiled_scales_on_8_ranks(mode: str, rows: int, chain: int):
+    """Scales in the tiled order (Relu2ScaleLayout.TILES): the in-launch
+    expert stages ("test") and the split's regular experts ("served") give
+    what they give on checkpoint-order scales, against the same reference."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(
+        _worker,
+        args=(_port(), rows, chain, None, mode, "tiles"),
+        nprocs=WORLD,
+        join=True,
     )
 
 
@@ -709,7 +773,10 @@ def test_split_layer_with_a_rank_without_routes_at_56_rows():
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     mp.spawn(
-        _worker, args=(_port(), 56, 7, ZERO_RANK, "split"), nprocs=WORLD, join=True
+        _worker,
+        args=(_port(), 56, 7, ZERO_RANK, "split", "rows"),
+        nprocs=WORLD,
+        join=True,
     )
 
 
@@ -728,7 +795,7 @@ def _sweep_worker(me: int, port: int) -> None:
         device = torch.device(f"cuda:{me}")
         ctx = get_or_create_context(heap_size=1 << 30)
         group = IrisGroup(ctx, dist.group.WORLD, me, device)
-        weights = [Weights(i, me, None, device) for i in range(2)]
+        weights = [Weights(i, me, None, device, "rows") for i in range(2)]
         fused = [
             prepare_ergo_layer(MAX_ROWS, layer_tensors(w), WORLD, me) for w in weights
         ]

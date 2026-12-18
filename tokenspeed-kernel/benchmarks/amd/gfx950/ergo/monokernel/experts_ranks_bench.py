@@ -207,6 +207,7 @@ def _stage(me: int, rows: int, weights, inputs, ctx, group) -> float:
                 *weights,
                 plan.key,
                 me,
+                False,  # SCALE_TILES: checkpoint-order scales
                 num_warps=8,
                 **extern_compile_options(),
             )

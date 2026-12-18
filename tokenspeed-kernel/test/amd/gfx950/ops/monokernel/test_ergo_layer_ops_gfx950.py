@@ -42,7 +42,7 @@ WORLD, OWNED, MAX_ROWS = 8, 1024, 56
 
 @pytest.mark.parametrize("max_rows", [16, MAX_ROWS])
 def test_prepare_packs_a_rank_and_sizes_the_scratch(max_rows: int):
-    w = Weights(0, 3, None, torch.device("cuda"))
+    w = Weights(0, 3, None, torch.device("cuda"), "rows")
     fused = prepare_ergo_layer(max_rows, layer_tensors(w), WORLD, 3)
     assert fused is not None
     # The served split's launches, which lay the scratch out alike.

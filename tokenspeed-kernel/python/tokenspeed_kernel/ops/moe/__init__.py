@@ -47,6 +47,9 @@ __all__ = [
     "try_router_gemm_nvfp4",
     "bf16_moe_routes",
     "relu2_moe_routes",
+    "relu2_moe_routes_tiled_scales",
+    "relu2_moe_scale_tiles",
+    "tile_relu2_moe_scales",
     "expert_norm_combine",
     "sigmoid_bias_topk_fp32",
     "bf16_moe_routes_warmup",
@@ -2213,6 +2216,35 @@ def relu2_moe_routes(
     Returns:
         Contiguous [tokens * top_k, hidden] projections. Nonlocal rows are zero.
     """
+    hidden, intermediate = _check_relu2_routes(
+        x, topk_ids, up, down, up_scale, down_scale, output_dtype
+    )
+    kernel = select_kernel(
+        "moe",
+        "relu2_routes",
+        dense_format_signature(("x",), (x.dtype,)),
+        traits={
+            "weight_dtype": "bf16" if up_scale is None else "mxfp4",
+            "hidden": hidden,
+            "ispp": intermediate,
+        },
+    )
+    return kernel(
+        x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
+    )
+
+
+def _check_relu2_routes(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    up: torch.Tensor,
+    down: torch.Tensor,
+    up_scale: torch.Tensor | None,
+    down_scale: torch.Tensor | None,
+    output_dtype: torch.dtype,
+) -> tuple[int, int]:
+    """Validate :func:`relu2_moe_routes`' operands and return the hidden and
+    intermediate widths."""
     if x.ndim != 2 or topk_ids.ndim != 2 or topk_ids.size(0) != x.size(0):
         raise ValueError("Expected x [tokens, hidden] and topk_ids [tokens, top_k]")
     if up.ndim != 3 or down.ndim != 3:
@@ -2259,16 +2291,100 @@ def relu2_moe_routes(
         )
     if output_dtype not in (torch.float32, torch.bfloat16):
         raise ValueError("Expert projections must return BF16 or FP32")
-    kernel = select_kernel(
+    return hidden, intermediate
+
+
+def _relu2_tiled_scales_kernel(hidden: int, intermediate: int):
+    return select_kernel(
         "moe",
-        "relu2_routes",
-        dense_format_signature(("x",), (x.dtype,)),
-        traits={
-            "weight_dtype": "bf16" if up_scale is None else "mxfp4",
-            "hidden": hidden,
-            "ispp": intermediate,
-        },
+        "relu2_routes_tiled_scales",
+        dense_format_signature(("x",), (torch.bfloat16,)),
+        traits={"weight_dtype": "mxfp4", "hidden": hidden, "ispp": intermediate},
     )
+
+
+def relu2_moe_scale_tiles(
+    *, hidden: int, intermediate: int
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Return the scale blocks that :func:`relu2_moe_routes_tiled_scales`
+    reads for experts of these widths: ``((TN, TK), (TN, TK))`` of the up and
+    the down projection, the selected kernel's ``scale_tiles`` trait.
+
+    Raises:
+        NoKernelFoundError: No kernel on this platform reads tiled scales of
+            these widths.
+    """
+    kernel = _relu2_tiled_scales_kernel(hidden, intermediate)
+    (tiles,) = KernelRegistry.get().get_by_name(kernel.name).traits["scale_tiles"]
+    return tiles
+
+
+def tile_relu2_moe_scales(scale: torch.Tensor, tile: tuple[int, int]) -> torch.Tensor:
+    """Return one projection's E8M0 scales in the tiled order that
+    :func:`relu2_moe_routes_tiled_scales` reads.
+
+    A permutation of bytes: each expert's ``[N, K / 32]`` scales are stored as
+    ``[N / TN, K / TK, TN, TK / 32]`` blocks, in the same tensor shape. It runs
+    on ``scale``'s device and allocates only the result.
+
+    Args:
+        scale: E8M0 bytes ``[E, N, K / 32]`` in checkpoint order.
+        tile: ``(TN, TK)``, the projection's :func:`relu2_moe_scale_tiles`
+            entry: TN rows by TK inputs; TN must divide N and TK must divide K.
+
+    Returns:
+        A new contiguous ``[E, N, K / 32]`` tensor.
+    """
+    experts, n, groups = scale.shape
+    tile_n, tile_k = tile
+    if scale.dtype != torch.uint8 or tile_k % 32:
+        raise ValueError("Expected uint8 E8M0 scales and a multiple of 32 inputs")
+    tile_groups = tile_k // 32
+    if n % tile_n or groups % tile_groups:
+        raise ValueError(
+            f"A {tile_n}x{tile_k} scale block does not divide [{n}, {groups * 32}]"
+        )
+    return (
+        scale.reshape(experts, n // tile_n, tile_n, groups // tile_groups, tile_groups)
+        .transpose(2, 3)
+        .contiguous()
+        .view(experts, n, groups)
+    )
+
+
+def relu2_moe_routes_tiled_scales(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_start: int,
+    up: torch.Tensor,
+    down: torch.Tensor,
+    up_scale: torch.Tensor,
+    down_scale: torch.Tensor,
+    *,
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    """:func:`relu2_moe_routes` of MXFP4 weights whose E8M0 scales are in
+    :func:`tile_relu2_moe_scales` order (blocks from
+    :func:`relu2_moe_scale_tiles`), bit for bit its result. Each K step of
+    the kernel then reads one block of scales instead of a few bytes from
+    each of its rows.
+
+    Args:
+        x, topk_ids, expert_start, up, down, output_dtype: As in
+            :func:`relu2_moe_routes`; ``up`` and ``down`` are MXFP4 in
+            checkpoint order.
+        up_scale, down_scale: E8M0 bytes ``[E, I, H / 32]`` and
+            ``[E, H, I / 32]`` in tiled order.
+
+    Returns:
+        As :func:`relu2_moe_routes`.
+    """
+    if up_scale is None or down_scale is None:
+        raise ValueError("Tiled scales apply to MXFP4 projections only")
+    hidden, intermediate = _check_relu2_routes(
+        x, topk_ids, up, down, up_scale, down_scale, output_dtype
+    )
+    kernel = _relu2_tiled_scales_kernel(hidden, intermediate)
     return kernel(
         x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
     )

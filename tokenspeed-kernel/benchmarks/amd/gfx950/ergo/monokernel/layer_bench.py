@@ -205,7 +205,7 @@ def _worker(me: int, port: int, rows_list, routing, sample, from_rows, results) 
             for width, dtype in ((1, torch.bfloat16), (2, torch.float32))
         )
         own = slice(me * OWNED, (me + 1) * OWNED)
-        weights = [Weights(i, me, None, device) for i in range(LAYERS)]
+        weights = [Weights(i, me, None, device, "rows") for i in range(LAYERS)]
         step = torch.full((1,), 100, dtype=torch.int32, device=device)
         times = []
         for rows in rows_list:
