@@ -165,8 +165,10 @@ def test_qkv_verify_rows_are_compiled_at_startup(qkv):
     )
 
 
-# The router's 24 sub-bucket: a sixteen-way split, 32-row tiles.
-_ROUTER_SPLIT16 = (32, 16, 64, 2, 2, 4, 16, 1)
+# The router's 24 sub-bucket: a sixteen-way split, 32-row tiles, and the
+# same split over 64-deep tiles.
+_ROUTER_SPLIT16 = (32, 16, 256, 2, 2, 2, 16, 1)
+_ROUTER_SPLIT16_K64 = (32, 16, 64, 2, 2, 4, 16, 1)
 
 
 def test_router_three_request_rows_take_the_split16_decode_gemm():
@@ -178,6 +180,8 @@ def test_router_three_request_rows_take_the_split16_decode_gemm():
         x = a[:rows]
         out = mm(x, b, out_dtype=torch.float32)
         assert torch.equal(out, _decode_config(x, b, torch.float32, _ROUTER_SPLIT16))
+        k64 = _decode_config(x, b, torch.float32, _ROUTER_SPLIT16_K64)
+        assert torch.equal(out, k64)
         torch.testing.assert_close(out, x.float() @ b.float().T, atol=1e-4, rtol=1e-5)
     for rows in (25, 28, 32):
         assert not dense.supports_gluon_mm_a16w16_decode_gfx950(rows, 256, 8192)

@@ -1955,14 +1955,15 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # hipBLASLt's time (6.2-6.7 against 11.3-11.8 us at 65-128 rows, 7.5-7.7
     # against 11.2-11.9 us at 129-256, 11.8-13.6 against 16.4-17.1 us at
     # 257-512), FP32 output, cold-weight graph replay on MI350X. At 17-24
-    # rows (verify of three requests) hipBLASLt splits K sixteen ways with
-    # the same bits as the 24 sub-bucket: 5.2 against 11.3 us cold, 4.7
-    # against 8.7 warm. At 25-32 rows its bits differ from every split, so
-    # those rows keep hipBLASLt.
+    # rows (verify of three requests) hipBLASLt gives the bits of a
+    # sixteen-way K split, as the 24 sub-bucket's two 256-deep tiles a split
+    # do: 4.7 against 11.3 us cold, 4.1 against 8.7 warm (sixteen 64-deep
+    # tiles: 5.1-5.2 and 4.6). At 25-32 rows its bits differ from every split,
+    # so those rows keep hipBLASLt.
     (256, 8192): {
         8: (16, 16, 256, 1, 4, 4, 8, 1),
         16: (32, 16, 256, 2, 2, 4, 8, 1),
-        24: (32, 16, 64, 2, 2, 4, 16, 1),
+        24: (32, 16, 256, 2, 2, 2, 16, 1),
         64: (64, 16, 256, 4, 1, 2, 16, 1),
         128: (64, 16, 64, 4, 1, 8, 8, 1),
         256: (64, 32, 64, 2, 2, 8, 8, 1),
