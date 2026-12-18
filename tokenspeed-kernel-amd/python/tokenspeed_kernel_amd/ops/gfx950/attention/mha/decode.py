@@ -86,8 +86,10 @@ _SHORT_WINDOW_PAGES = 16
 # stream a long run of pages. Long windows take the split grid instead, as
 # full attention does: up to _FULL_DECODE_MAX_SPLITS splits of at least
 # _LONG_WINDOW_SPLIT_PAGES window pages, merged by the reduce kernel, one wave
-# per query row and head. The count follows the window's page count, not the
-# batch, so every batch size runs one compiled variant.
+# per query row and head, and about one work-group per CU: at 64 splits a
+# work-group pipelines its pages through 128 KB of LDS, so two cannot share a
+# CU (8 requests at 64K: 48.6 us with 64 splits, 38.4 us with 32, MI350X).
+# The count is a power of two, so batch sizes share a few compiled variants.
 _LONG_WINDOW_PAGES = 64
 _LONG_WINDOW_SPLIT_PAGES = 8
 _SLIDING_SPLIT_COUNTERS: dict[tuple[int, int, int, int], torch.Tensor] = {}
@@ -1928,8 +1930,13 @@ def get_config(
             num_kv_splits //= num_row_blocks
         num_kv_splits = builtins.max(1, min(8, num_kv_splits))
     elif long_window:
+        grid_splits = builtins.max(
+            1, _GFX950_SM_COUNT // (num_requests * num_kv_heads * num_row_blocks)
+        )
         num_kv_splits = min(
-            _FULL_DECODE_MAX_SPLITS, num_pages // _LONG_WINDOW_SPLIT_PAGES
+            _FULL_DECODE_MAX_SPLITS,
+            num_pages // _LONG_WINDOW_SPLIT_PAGES,
+            1 << (grid_splits.bit_length() - 1),
         )
     elif is_sliding:
         target_splits = 8 if num_requests <= 4 else 4

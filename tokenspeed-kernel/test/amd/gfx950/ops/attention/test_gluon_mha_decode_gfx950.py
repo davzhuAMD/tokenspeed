@@ -653,12 +653,12 @@ def _draft_inputs(lengths: list[int], seed: int) -> dict:
     return _verify_inputs(lengths, DRAFT_POSITIONS, DRAFT_Q_HEADS, 1, 128, seed)
 
 
-def test_long_window_splits_follow_the_window_not_the_batch() -> None:
-    """A window of more than 64 pages takes the split grid with a split count
-    set by its page count alone (512 pages: 64 splits of 8), so the drafter's
-    attention compiles one split-grid and one reduce variant for every batch
-    size, and none while serving."""
-    for requests in (1, 9):
+def test_long_window_splits_fill_the_grid_in_power_of_two_buckets() -> None:
+    """A window of more than 64 pages takes the split grid with about one
+    work-group per CU, in powers of two (512 pages: 64 splits up to 4
+    requests, 32 up to 8), so one warm-up per bucket covers every batch size
+    and nothing compiles while serving."""
+    for requests, splits in ((1, 64), (4, 64), (5, 32), (8, 32), (9, 16)):
         config = decode.get_config(
             q=torch.empty(requests * DRAFT_POSITIONS, DRAFT_Q_HEADS, 128),
             k_cache=torch.empty(1, PAGE_SIZE, 1, 128, dtype=torch.bfloat16),
@@ -667,18 +667,19 @@ def test_long_window_splits_follow_the_window_not_the_batch() -> None:
             window_left=DRAFT_WINDOW_LEFT,
             softmax_scale=None,
         )
-        assert (config.num_kv_splits, config.last_split_merges) == (64, False)
+        assert (config.num_kv_splits, config.last_split_merges) == (splits, False)
 
     def run(requests: int) -> None:
         # Distinct lengths of 10 pages each keep the page-table stride fixed.
         inputs = _draft_inputs([600 + r for r in range(requests)], requests)
         gluon_mha_decode_gfx950(**inputs, window_left=DRAFT_WINDOW_LEFT)
 
-    run(1)
+    for requests in (1, 5, 9):
+        run(requests)
     with assert_no_triton_compile(
         decode.gluon_mha_decode_gfx950, decode.gluon_mha_decode_reduce_gfx950
     ):
-        for requests in (2, 3, 5, 8, 13):
+        for requests in (2, 3, 4, 6, 8, 10, 13, 16):
             run(requests)
 
 
