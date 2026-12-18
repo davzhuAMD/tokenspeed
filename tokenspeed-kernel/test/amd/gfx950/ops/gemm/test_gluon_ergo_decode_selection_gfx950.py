@@ -18,22 +18,33 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""GFX950 decode GEMM LDS layout and one-row-tile programs.
+"""GFX950 decode GEMM LDS layout, one-row-tile programs and Ergo routes.
 
 - 256-deep operand tiles use an LDS layout whose MFMA operand reads hit 32
   distinct bank slots per half wave; it moves data, not arithmetic.
 - A launch of one row tile takes the tile as its column tile directly; it
   computes the same tiles as the grouped order of several row tiles.
+- Ergo's TP8 QKV projection at 65-128 rows takes the skinny GEMM, split eight
+  ways like the decode GEMM tiles that took those rows before: same bits.
+- Its FP32 router at 17-24 rows takes a sixteen-way split of the decode GEMM.
 """
 
 import pytest
 import torch
-from utils import is_cdna4
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
+from tokenspeed_kernel.ops.gemm import mm  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import mm as dense  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.skinny import (  # noqa: E402
+    compile_gluon_mm_a16w16_skinny_gfx950,
+    gluon_mm_a16w16_skinny_gfx950,
+    gluon_mm_a16w16_skinny_reduce_gfx950,
+    launch_gluon_mm_a16w16_skinny_gfx950,
+    supports_gluon_mm_a16w16_skinny_gfx950,
+)
 
 _RTOL = 2**-7
 
@@ -110,3 +121,65 @@ def test_one_row_tile_computes_the_tiles_of_the_grouped_order(n, k, config):
     torch.testing.assert_close(
         three.float(), a.float() @ b.float().T, atol=1e-4, rtol=_RTOL
     )
+
+
+_QKV_VERIFY_ROWS = (65, 77, 80, 96, 112, 127, 128)
+# The decode GEMM tiles that served 65-128 rows before: 32-row blocks with a
+# 16-row tail, 64 columns, split eight ways.
+_QKV_FORMER_TILE = (32, 64, 64, 1, 4, 4, 8, 8, 16)
+
+
+@pytest.fixture(scope="module")
+def qkv():
+    torch.manual_seed(0)
+    a = torch.randn((128, 8192), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((1280, 8192), device="cuda", dtype=torch.bfloat16) * 0.25
+    return a, b
+
+
+def test_qkv_verify_rows_take_the_skinny_gemm_with_the_former_bits(qkv):
+    a, b = qkv
+    assert not supports_gluon_mm_a16w16_skinny_gfx950(64, 1280, 8192)
+    assert not supports_gluon_mm_a16w16_skinny_gfx950(129, 1280, 8192)
+    for rows in _QKV_VERIFY_ROWS:
+        assert supports_gluon_mm_a16w16_skinny_gfx950(rows, 1280, 8192)
+        assert not dense.supports_gluon_mm_a16w16_decode_gfx950(rows, 1280, 8192)
+        x = a[:rows]
+        out = mm(x, b)
+        assert torch.equal(out, launch_gluon_mm_a16w16_skinny_gfx950(x, b, out=None))
+        assert torch.equal(out, _decode_config(x, b, torch.bfloat16, _QKV_FORMER_TILE))
+        torch.testing.assert_close(
+            out.float(), x.float() @ b.float().T, atol=1e-4, rtol=_RTOL
+        )
+
+
+def test_qkv_verify_rows_are_compiled_at_startup(qkv):
+    a, b = qkv
+    assert_warmup_covers(
+        (gluon_mm_a16w16_skinny_gfx950, gluon_mm_a16w16_skinny_reduce_gfx950),
+        lambda: compile_gluon_mm_a16w16_skinny_gfx950(b),
+        lambda rows: mm(a[:rows], b),
+        _QKV_VERIFY_ROWS,
+    )
+
+
+# The router's 24 sub-bucket: a sixteen-way split, 32-row tiles.
+_ROUTER_SPLIT16 = (32, 16, 64, 2, 2, 4, 16, 1)
+
+
+def test_router_three_request_rows_take_the_split16_decode_gemm():
+    torch.manual_seed(0)
+    a = torch.randn((32, 8192), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((256, 8192), device="cuda", dtype=torch.bfloat16) * 0.25
+    for rows in range(17, 25):
+        assert dense._choose_decode_config(rows, 256, 8192) == _ROUTER_SPLIT16
+        x = a[:rows]
+        out = mm(x, b, out_dtype=torch.float32)
+        assert torch.equal(out, _decode_config(x, b, torch.float32, _ROUTER_SPLIT16))
+        torch.testing.assert_close(out, x.float() @ b.float().T, atol=1e-4, rtol=1e-5)
+    for rows in (25, 28, 32):
+        assert not dense.supports_gluon_mm_a16w16_decode_gfx950(rows, 256, 8192)
+    # The row count is a runtime argument within the sub-bucket.
+    with assert_no_triton_compile(dense.gluon_mm_a16w16_medium_gfx950):
+        for rows in (17, 19, 21, 23, 24):
+            mm(a[:rows], b, out_dtype=torch.float32)

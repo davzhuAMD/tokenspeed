@@ -1876,7 +1876,7 @@ DECODE_M_BUCKETS = (4, 8, 16, 32, 64, 128, 256, 512)
 # bucket below up to the smallest listed one covering them with that entry, and
 # the rest with the bucket's own. A row-tail entry is keyed by the rows its
 # tiles cover, as one more row adds a whole tile.
-DECODE_M_SUB_BUCKETS = (144, 160, 192, 288, 384, 480)
+DECODE_M_SUB_BUCKETS = (24, 144, 160, 192, 288, 384, 480)
 # A ninth config element is a row tail (TAIL_M of gluon_mm_a16w16_medium_gfx950).
 _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # GLM-5.3 indexer wk + weights_proj (128 + 32 rows) over the 6144 hidden
@@ -1917,17 +1917,17 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # keep more weight bytes in flight than 256-deep ones at these rows. On
     # MI350X 16x16 tiles split eight ways beat the 32x32 four-way split at
     # every row count of the 8 and 16 buckets: 8.7-9.5 against 9.6-9.7 us.
-    # The 128-512 buckets serve verify of 10-73 requests (graph replay on
+    # The 256-512 buckets serve verify of 19-73 requests (graph replay on
     # MI350X inside capture_session, against hipBLASLt's tile and its
     # separate split-K reduction): 19.6-21.7 against 19.4-22.5 us at 129-256
     # rows and 20.6-21.2 against 22.6-23.3 at 288-364 (three 128-row tiles,
-    # sub-bucket 384), cold weights. At 65-128 rows 48-row tiles (a 32-row
-    # block and a 16-row tail) of 64 columns, four waves along N, take 14.9
-    # against 16.2 us at 112 rows cold and 12.6 against 13.8 warm, where four
-    # times wider 128-row tiles took 15.6 and 15.7 us. Split eight ways, the
-    # 128 and 256 buckets give hipBLASLt's bits at 112 and 224 rows (its GSU8
-    # splits K the same way). At 385-512 rows 160-row tiles (a 128-row block
-    # and a 32-row tail) of 64 columns, four waves, split four ways, keep 240
+    # sub-bucket 384), cold weights. At 65-128 rows (verify of 10-18
+    # requests) the skinny GEMM takes this shape (skinny.py) with the same
+    # eight-way split, so the same bits as this table's former 48-row tiles.
+    # Split eight ways, the 256 bucket gives hipBLASLt's bits at 224 rows
+    # (its GSU8 splits K the same way). At 385-512 rows 160-row tiles (a
+    # 128-row block and a 32-row tail) of 64 columns, four waves, split four
+    # ways, keep 240
     # programs busy up to 480 rows (sub-bucket 480): at 448 rows 25.1 against
     # 27.3 us for hipBLASLt and for four 128-row tiles of 128 columns, cold
     # (24.7 against 24.6 and 26.5 warm), with the same split, so the same
@@ -1939,7 +1939,6 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         16: (16, 16, 256, 1, 4, 3, 8, 8),
         32: (32, 32, 64, 2, 2, 8, 4, 1),
         64: (64, 64, 64, 2, 2, 4, 8, 1),
-        128: (32, 64, 64, 1, 4, 4, 8, 8, 16),
         256: (128, 128, 64, 2, 4, 4, 8, 1),
         384: (128, 64, 64, 4, 1, 4, 4, 1),
         480: (128, 64, 64, 2, 2, 4, 4, 8, 32),
@@ -1952,10 +1951,15 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # The 128-512 buckets serve its verify of 10-73 requests: 0.54-0.80x
     # hipBLASLt's time (6.2-6.7 against 11.3-11.8 us at 65-128 rows, 7.5-7.7
     # against 11.2-11.9 us at 129-256, 11.8-13.6 against 16.4-17.1 us at
-    # 257-512), FP32 output, cold-weight graph replay on MI350X.
+    # 257-512), FP32 output, cold-weight graph replay on MI350X. At 17-24
+    # rows (verify of three requests) hipBLASLt splits K sixteen ways with
+    # the same bits as the 24 sub-bucket: 5.2 against 11.3 us cold, 4.7
+    # against 8.7 warm. At 25-32 rows its bits differ from every split, so
+    # those rows keep hipBLASLt.
     (256, 8192): {
         8: (16, 16, 256, 1, 4, 4, 8, 1),
         16: (32, 16, 256, 2, 2, 4, 8, 1),
+        24: (32, 16, 64, 2, 2, 4, 16, 1),
         64: (64, 16, 64, 4, 1, 8, 16, 1),
         128: (64, 16, 64, 4, 1, 8, 8, 1),
         256: (64, 32, 64, 2, 2, 8, 8, 1),

@@ -468,6 +468,11 @@ _SKINNY_CONFIGS: dict[tuple[int, int], _SkinnyConfig] = {
     # Past 160 rows the second tile's extra weight read leaves little or no
     # margin, so hipBLASLt keeps those rows.
     (1024, 8192): _SkinnyConfig(split_k=16, num_xcds=8, first_m=33, last_m=160),
+    # Ergo's TP8 QKV projection at verify of 10-18 requests (65-128 rows):
+    # split eight ways like the decode GEMM's buckets around it, so the same
+    # bits as its 48-row tiles that took these rows before, and 0.84-0.91x
+    # their time with cold weights (12.5-13.8 against 14.8-15.2 us, MI350X).
+    (1280, 8192): _SkinnyConfig(split_k=8, num_xcds=8, first_m=65, last_m=128),
 }
 
 
