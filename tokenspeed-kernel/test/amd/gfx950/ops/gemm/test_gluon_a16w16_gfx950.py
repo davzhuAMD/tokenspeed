@@ -522,9 +522,9 @@ def test_mm_fp32_output_row_count_does_not_recompile() -> None:
 
 
 def test_mm_fp32_output_keeps_other_kernels_outside_the_decode_buckets() -> None:
-    # The router weight has no 17-32 row bucket, so mm runs another kernel.
+    # The router weight has no 25-32 row bucket, so mm runs another kernel.
     torch.manual_seed(0)
-    m, n, k = 24, 256, 8192
+    m, n, k = 28, 256, 8192
     assert not supports_gluon_mm_a16w16_decode_gfx950(m, n, k)
     a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
     b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
@@ -573,12 +573,18 @@ def test_decode_gemm_supports_only_measured_buckets() -> None:
     assert supports_gluon_mm_a16w16_decode_gfx950(9, 1024, 8192)
     assert supports_gluon_mm_a16w16_decode_gfx950(32, 1024, 8192)
     assert not supports_gluon_mm_a16w16_decode_gfx950(33, 1024, 8192)
-    # Ergo's TP8 QKV projection through 512 verify rows, and its router at
-    # 2-16 and 33-512 rows (no 32-row bucket).
+    # Ergo's TP8 QKV projection through 512 verify rows except 65-128 (the
+    # skinny GEMM's), and its router at 2-24 and 33-512 rows (25-32 keep
+    # hipBLASLt).
     assert supports_gluon_mm_a16w16_decode_gfx950(64, 1280, 8192)
-    assert supports_gluon_mm_a16w16_decode_gfx950(65, 1280, 8192)
+    assert not supports_gluon_mm_a16w16_decode_gfx950(65, 1280, 8192)
+    assert not supports_gluon_mm_a16w16_decode_gfx950(128, 1280, 8192)
+    assert supports_gluon_mm_a16w16_decode_gfx950(129, 1280, 8192)
     assert supports_gluon_mm_a16w16_decode_gfx950(16, 256, 8192)
-    assert not supports_gluon_mm_a16w16_decode_gfx950(17, 256, 8192)
+    assert supports_gluon_mm_a16w16_decode_gfx950(17, 256, 8192)
+    assert supports_gluon_mm_a16w16_decode_gfx950(24, 256, 8192)
+    assert not supports_gluon_mm_a16w16_decode_gfx950(25, 256, 8192)
+    assert not supports_gluon_mm_a16w16_decode_gfx950(32, 256, 8192)
     assert supports_gluon_mm_a16w16_decode_gfx950(33, 256, 8192)
     assert supports_gluon_mm_a16w16_decode_gfx950(64, 256, 8192)
     # Row-tail entries serve only the rows their tiles cover.

@@ -133,6 +133,78 @@ def _tile_to_pid(
     return pid_m, pid_n
 
 
+# 256-deep K-major operand tiles in LDS (the tiles of at most 64 rows that
+# the tiled MFMA GEMMs copy straight from global memory with BLOCK_K = 256).
+#
+# A direct-to-LDS copy (buffer_load ... lds) writes each wave instruction's
+# 64 x 16 bytes to 1 KB of contiguous LDS in lane order, so padding can only
+# sit between 512-element intervals, and two 256-element K rows share one.
+# The MFMA operand read (ds_read_b128, 16x16x32 with eight K values a lane)
+# has lane l read row l % 16 at 16-byte chunk c + l // 16. The rocprofv3 bank
+# conflict counts on gfx950 fit this rule for these reads: the LDS serves a
+# half wave at a time over 512 bytes of banks, and two of the 32 lanes whose
+# 16 bytes fall in one 16-byte slot of those 512 bytes, at different
+# addresses, cost a cycle more. Rows in order with 16 elements of padding an
+# interval put rows 2i and 2i + 1 in one slot: a two-way conflict on every
+# read (SQ_LDS_BANK_CONFLICT at half of SQ_LDS_IDX_ACTIVE).
+#
+# This layout pads each interval by 32 elements, which moves it by four
+# slots, and XORs the second chunk bit of the odd rows, so the 16 rows and
+# two chunks of a half wave read 32 distinct slots (0 conflict cycles in
+# rocprofv3 on gfx950). That bit varies only between the half waves of a
+# read, so each lane keeps one base address plus a constant offset per K
+# step; each 8-element K run stays contiguous, so copies and reads keep their
+# 16-byte vectors. The layout moves data only: every result keeps its bits.
+# Other depths keep the padded row order: 512-deep rows land 32 bytes apart
+# and already read conflict-free, and no layout tried removed the two-way
+# conflicts that 64-deep tiles show.
+
+
+@gluon.constexpr_function
+def _mfma_lds_k256_offsets(rows: int):
+    """[row, k] bases of each LDS element offset bit of a 256-deep tile."""
+    bases = [[0, 1 << bit] for bit in range(8)] + [[1, 16]]
+    row = 2
+    while row < rows:
+        bases.append([row, 0])
+        row *= 2
+    return bases
+
+
+@gluon.constexpr_function
+def _mfma_lds_k256_shared_layout(rows: int, k_major_to_kn: bool):
+    bases = _mfma_lds_k256_offsets(rows)
+    shape = [rows, 256]
+    if k_major_to_kn:
+        bases = [[k, row] for row, k in bases]
+        shape = [256, rows]
+    return gl.PaddedSharedLayout([[512, 32]], bases, [], shape)
+
+
+@gluon.constexpr_function
+def _mfma_lds_copy_layout(offset_bases, vector_bits: int, num_warps: int, shape):
+    """Global-load layout whose direct-to-LDS copies follow ``offset_bases``.
+
+    Lane l of a wave copies 2**vector_bits elements to LDS offset
+    l * 2**vector_bits of its interval, as the copy instruction requires; the
+    offset bits above a wave instruction go to the warps, then to registers.
+    Warps past the tile repeat the copies of the first ones.
+    """
+    lanes = 6
+    warp_bits = num_warps.bit_length() - 1
+    rest = offset_bases[vector_bits + lanes :]
+    warp_bases = rest[:warp_bits]
+    while len(warp_bases) < warp_bits:
+        warp_bases.append([0, 0])
+    return gl.DistributedLinearLayout(
+        reg_bases=offset_bases[:vector_bits] + rest[warp_bits:],
+        lane_bases=offset_bases[vector_bits : vector_bits + lanes],
+        warp_bases=warp_bases,
+        block_bases=[],
+        shape=shape,
+    )
+
+
 @gluon.constexpr_function
 def _mfma_lds_gload_layout_a(block_m: int, block_k: int, _num_warps: int):
     if _num_warps == 8 and block_m == 128 and block_k == 64:
@@ -148,8 +220,10 @@ def _mfma_lds_gload_layout_a(block_m: int, block_k: int, _num_warps: int):
     if block_m <= 64 or block_k >= 128:
         if block_k >= 512:
             return gl.BlockedLayout([1, 8], [1, 64], [_num_warps, 1], [1, 0])
-        if block_k >= 256:
-            return gl.BlockedLayout([1, 8], [2, 32], [_num_warps, 1], [1, 0])
+        if block_k == 256:
+            return _mfma_lds_copy_layout(
+                _mfma_lds_k256_offsets(block_m), 3, _num_warps, [block_m, 256]
+            )
         if block_k >= 128:
             return gl.BlockedLayout([1, 8], [4, 16], [_num_warps, 1], [1, 0])
         return gl.BlockedLayout([1, 8], [8, 8], [_num_warps, 1], [1, 0])
@@ -176,8 +250,9 @@ def _mfma_lds_gload_layout_b(block_n: int, block_k: int, _num_warps: int):
     if block_n <= 64 or block_k >= 128:
         if block_k >= 512:
             return gl.BlockedLayout([8, 1], [64, 1], [1, _num_warps], [0, 1])
-        if block_k >= 256:
-            return gl.BlockedLayout([8, 1], [32, 2], [1, _num_warps], [0, 1])
+        if block_k == 256:
+            offsets = [[k, n] for n, k in _mfma_lds_k256_offsets(block_n)]
+            return _mfma_lds_copy_layout(offsets, 3, _num_warps, [256, block_n])
         if block_k >= 128:
             return gl.BlockedLayout([8, 1], [16, 4], [1, _num_warps], [0, 1])
         return gl.BlockedLayout([8, 1], [8, 8], [1, _num_warps], [0, 1])
@@ -197,6 +272,10 @@ def _mfma_lds_gload_layout_tail(tail_m: int, block_k: int, num_warps: int):
     # would write LDS twice; dword copies keep one owner per element.
     if block_k <= 512 and tail_m >= num_warps * (512 // block_k):
         return _mfma_lds_gload_layout_a(tail_m, block_k, num_warps)
+    if block_k == 256:
+        return _mfma_lds_copy_layout(
+            _mfma_lds_k256_offsets(tail_m), 1, num_warps, [tail_m, 256]
+        )
     lanes_k = min(block_k // 2, 64)
     return gl.BlockedLayout([1, 2], [64 // lanes_k, lanes_k], [num_warps, 1], [1, 0])
 
@@ -282,6 +361,8 @@ def _mfma_lds_manual_shared_layout_b(block_n: int, block_k: int):
 @gluon.constexpr_function
 def _mfma_lds_shared_layout_a(dot_layout_a, block_m: int, block_k: int, dtype):
     if block_m <= 64 or block_k >= 128:
+        if block_k == 256:
+            return _mfma_lds_k256_shared_layout(block_m, False)
         return _mfma_lds_manual_shared_layout_a(block_m, block_k)
     layout = gl.amd.cdna4.compute_efficient_padded_shared_layout(
         dot_layout_a,
@@ -297,6 +378,8 @@ def _mfma_lds_shared_layout_a(dot_layout_a, block_m: int, block_k: int, dtype):
 @gluon.constexpr_function
 def _mfma_lds_shared_layout_b(dot_layout_b, block_n: int, block_k: int, dtype):
     if block_n <= 64 or block_k >= 128:
+        if block_k == 256:
+            return _mfma_lds_k256_shared_layout(block_n, True)
         return _mfma_lds_manual_shared_layout_b(block_n, block_k)
     layout = gl.amd.cdna4.compute_efficient_padded_shared_layout(
         dot_layout_b,
@@ -723,7 +806,13 @@ def gluon_mm_a16w16_medium_gfx950(
         tile = pid % num_tiles
         split = pid // num_tiles
         k_base = split * (K // SPLIT_K)
-    pid_m, pid_n = _tile_to_pid(tile, num_pid_m, num_pid_n, GROUP_SIZE_M)
+    if num_pid_m == 1:
+        # One row tile: the tile is the column tile. This skips the grouped
+        # order's two runtime divisions, which sit before the first copy.
+        pid_m = tile * 0
+        pid_n = tile
+    else:
+        pid_m, pid_n = _tile_to_pid(tile, num_pid_m, num_pid_n, GROUP_SIZE_M)
 
     gl.static_assert(
         BLOCK_M % 16 == 0, "tiled MFMA GEMM requires BLOCK_M multiple of 16"
@@ -1787,7 +1876,7 @@ DECODE_M_BUCKETS = (4, 8, 16, 32, 64, 128, 256, 512)
 # bucket below up to the smallest listed one covering them with that entry, and
 # the rest with the bucket's own. A row-tail entry is keyed by the rows its
 # tiles cover, as one more row adds a whole tile.
-DECODE_M_SUB_BUCKETS = (144, 160, 192, 288, 384, 480)
+DECODE_M_SUB_BUCKETS = (24, 144, 160, 192, 288, 384, 480)
 # A ninth config element is a row tail (TAIL_M of gluon_mm_a16w16_medium_gfx950).
 _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # GLM-5.3 indexer wk + weights_proj (128 + 32 rows) over the 6144 hidden
@@ -1828,17 +1917,17 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # keep more weight bytes in flight than 256-deep ones at these rows. On
     # MI350X 16x16 tiles split eight ways beat the 32x32 four-way split at
     # every row count of the 8 and 16 buckets: 8.7-9.5 against 9.6-9.7 us.
-    # The 128-512 buckets serve verify of 10-73 requests (graph replay on
+    # The 256-512 buckets serve verify of 19-73 requests (graph replay on
     # MI350X inside capture_session, against hipBLASLt's tile and its
     # separate split-K reduction): 19.6-21.7 against 19.4-22.5 us at 129-256
     # rows and 20.6-21.2 against 22.6-23.3 at 288-364 (three 128-row tiles,
-    # sub-bucket 384), cold weights. At 65-128 rows 48-row tiles (a 32-row
-    # block and a 16-row tail) of 64 columns, four waves along N, take 14.9
-    # against 16.2 us at 112 rows cold and 12.6 against 13.8 warm, where four
-    # times wider 128-row tiles took 15.6 and 15.7 us. Split eight ways, the
-    # 128 and 256 buckets give hipBLASLt's bits at 112 and 224 rows (its GSU8
-    # splits K the same way). At 385-512 rows 160-row tiles (a 128-row block
-    # and a 32-row tail) of 64 columns, four waves, split four ways, keep 240
+    # sub-bucket 384), cold weights. At 65-128 rows (verify of 10-18
+    # requests) the skinny GEMM takes this shape (skinny.py) with the same
+    # eight-way split, so the same bits as this table's former 48-row tiles.
+    # Split eight ways, the 256 bucket gives hipBLASLt's bits at 224 rows
+    # (its GSU8 splits K the same way). At 385-512 rows 160-row tiles (a
+    # 128-row block and a 32-row tail) of 64 columns, four waves, split four
+    # ways, keep 240
     # programs busy up to 480 rows (sub-bucket 480): at 448 rows 25.1 against
     # 27.3 us for hipBLASLt and for four 128-row tiles of 128 columns, cold
     # (24.7 against 24.6 and 26.5 warm), with the same split, so the same
@@ -1850,24 +1939,32 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         16: (16, 16, 256, 1, 4, 3, 8, 8),
         32: (32, 32, 64, 2, 2, 8, 4, 1),
         64: (64, 64, 64, 2, 2, 4, 8, 1),
-        128: (32, 64, 64, 1, 4, 4, 8, 8, 16),
         256: (128, 128, 64, 2, 4, 4, 8, 1),
         384: (128, 64, 64, 4, 1, 4, 4, 1),
         480: (128, 64, 64, 2, 2, 4, 4, 8, 32),
         512: (128, 128, 64, 4, 2, 4, 4, 1),
     },
     # The 64 bucket serves Ergo's TP8 MoE router (FP32 logits) at 33-64
-    # verify rows: 5.5 against 11.8 us for hipBLASLt at 56 rows (MI350X). At
+    # verify rows: 5.5 against 11.8 us for hipBLASLt at 56 rows (MI350X); its
+    # two 256-deep K tiles a split (conflict-free LDS reads) take 4.99-5.20
+    # against 5.05-5.50 us for sixteen 64-deep ones at 33-64 rows cold, same
+    # sixteen-way split and so the same bits. At
     # 5-8 rows an eight-way split of 256-deep K tiles takes 5.0 us against
     # 5.8-6.0 us for the four-way 512-deep one, BF16 or FP32 output (MI350X).
     # The 128-512 buckets serve its verify of 10-73 requests: 0.54-0.80x
     # hipBLASLt's time (6.2-6.7 against 11.3-11.8 us at 65-128 rows, 7.5-7.7
     # against 11.2-11.9 us at 129-256, 11.8-13.6 against 16.4-17.1 us at
-    # 257-512), FP32 output, cold-weight graph replay on MI350X.
+    # 257-512), FP32 output, cold-weight graph replay on MI350X. At 17-24
+    # rows (verify of three requests) hipBLASLt gives the bits of a
+    # sixteen-way K split, as the 24 sub-bucket's two 256-deep tiles a split
+    # do: 4.7 against 11.3 us cold, 4.1 against 8.7 warm (sixteen 64-deep
+    # tiles: 5.1-5.2 and 4.6). At 25-32 rows its bits differ from every split,
+    # so those rows keep hipBLASLt.
     (256, 8192): {
         8: (16, 16, 256, 1, 4, 4, 8, 1),
         16: (32, 16, 256, 2, 2, 4, 8, 1),
-        64: (64, 16, 64, 4, 1, 8, 16, 1),
+        24: (32, 16, 256, 2, 2, 2, 16, 1),
+        64: (64, 16, 256, 4, 1, 2, 16, 1),
         128: (64, 16, 64, 4, 1, 8, 8, 1),
         256: (64, 32, 64, 2, 2, 8, 8, 1),
         512: (64, 32, 64, 2, 2, 8, 8, 1),
@@ -1912,9 +2009,12 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # (14.7-15.8 against 17.4-17.6 us for this table's 256-row tile at
     # 133-160 rows), and hipBLASLt from 161 to 256 (16.0-16.6 against 17.5-17.7
     # us at 161-192). The 512 bucket serves Ergo's verify of 37-73 requests:
-    # 19.4-20.9 against 20.1-27.2 us for hipBLASLt at 257-512 rows.
+    # 19.4-20.9 against 20.1-27.2 us for hipBLASLt at 257-512 rows. At 5-8
+    # rows 256-deep tiles (conflict-free LDS reads) take 6.28 against 6.33 us
+    # cold and 4.43-4.53 against 4.95-5.03 warm for the 64-deep ones, with the
+    # same eight-way split and so the same bits.
     (1024, 8192): {
-        8: (16, 32, 64, 2, 2, 8, 8, 1),
+        8: (16, 32, 256, 2, 2, 4, 8, 1),
         16: (16, 16, 512, 2, 2, 4, 4, 8),
         32: (32, 32, 256, 2, 2, 4, 8, 8),
         512: (128, 64, 64, 4, 1, 4, 4, 1),

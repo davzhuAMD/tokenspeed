@@ -20,13 +20,13 @@
 
 """GFX950 decode GEMM row tails on Ergo's TP8 QKV projection (1280 x 8192).
 
-Speculative verify of 16 to 64 requests sends 112 to 448 rows. The 65-128
-and 385-480 row buckets of the QKV weight run tiles of a power-of-two row
-block plus a row tail: 48 rows (32 + 16) and 160 rows (128 + 32); 481-512
-rows keep 128-row tiles. These tests cover the rows around every tile and
-tail edge, where the last tile is partly filled, ends at the block/tail
-boundary or inside the tail, or is full, the bucket edges, and that the
-startup compile serves every row count.
+Speculative verify of 16 to 64 requests sends 112 to 448 rows. The 385-480
+row bucket of the QKV weight runs tiles of a power-of-two row block plus a
+row tail: 160 rows (128 + 32); 481-512 rows keep 128-row tiles. (65-128 rows
+take the skinny GEMM, test_gluon_ergo_decode_selection_gfx950.py.) These
+tests cover the rows around every tile and tail edge, where the last tile is
+partly filled, ends at the block/tail boundary or inside the tail, or is
+full, the bucket edges, and that the startup compile serves every row count.
 """
 
 import pytest
@@ -51,14 +51,6 @@ _RTOL = 2**-7
 # with only block rows, ending at the block/tail boundary, one tail row, a
 # full tile; plus the 129-256 bucket and the 481-512 rows past the tails.
 _TAIL_ROWS = (
-    65,
-    79,
-    80,
-    81,
-    96,
-    97,
-    112,
-    128,
     129,
     224,
     256,

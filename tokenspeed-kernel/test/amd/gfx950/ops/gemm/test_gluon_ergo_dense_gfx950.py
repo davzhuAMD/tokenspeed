@@ -43,15 +43,16 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (  # noqa: E402
 
 _RTOL = 2**-7
 
-# (N, K, output dtype, rows): QKV, attention output and FP32 shared-expert
-# down (8192 x 1024), shared-expert up past the skinny GEMM's 160 rows, and
-# the FP32 router, at bucket edges and at Ergo's verify rows.
+# (N, K, output dtype, rows): QKV past the skinny GEMM's 65-128 rows,
+# attention output and FP32 shared-expert down (8192 x 1024), shared-expert
+# up past the skinny GEMM's 160 rows, and the FP32 router, at bucket edges
+# and at Ergo's verify rows.
 _ERGO_ROWS = [
     pytest.param(
         1280,
         8192,
         torch.bfloat16,
-        (65, 112, 128, 129, 224, 256, 257, 448, 512),
+        (129, 224, 256, 257, 448, 512),
         id="qkv",
     ),
     pytest.param(
