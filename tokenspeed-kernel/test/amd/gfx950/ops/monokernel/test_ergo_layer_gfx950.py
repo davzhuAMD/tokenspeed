@@ -753,8 +753,12 @@ def test_served_layer_past_16_rows_on_8_ranks(rows: int, chain: int):
     )
 
 
-@pytest.mark.parametrize("mode", ["test", "served"])
-@pytest.mark.parametrize("rows, chain", [(7, 7), (56, 7)])
+# The single launch ("test") serves up to 16 rows; the served op (the split)
+# up to 56.
+@pytest.mark.parametrize(
+    "mode, rows, chain",
+    [("test", 7, 7), ("test", 14, 7), ("served", 7, 7), ("served", 56, 7)],
+)
 def test_layer_reads_tiled_scales_on_8_ranks(mode: str, rows: int, chain: int):
     """Scales in the tiled order (Relu2ScaleLayout.TILES): the in-launch
     expert stages ("test") and the split's regular experts ("served") give
