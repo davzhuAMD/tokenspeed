@@ -2005,9 +2005,12 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # (14.7-15.8 against 17.4-17.6 us for this table's 256-row tile at
     # 133-160 rows), and hipBLASLt from 161 to 256 (16.0-16.6 against 17.5-17.7
     # us at 161-192). The 512 bucket serves Ergo's verify of 37-73 requests:
-    # 19.4-20.9 against 20.1-27.2 us for hipBLASLt at 257-512 rows.
+    # 19.4-20.9 against 20.1-27.2 us for hipBLASLt at 257-512 rows. At 5-8
+    # rows 256-deep tiles (conflict-free LDS reads) take 6.28 against 6.33 us
+    # cold and 4.43-4.53 against 4.95-5.03 warm for the 64-deep ones, with the
+    # same eight-way split and so the same bits.
     (1024, 8192): {
-        8: (16, 32, 64, 2, 2, 8, 8, 1),
+        8: (16, 32, 256, 2, 2, 4, 8, 1),
         16: (16, 16, 512, 2, 2, 4, 4, 8),
         32: (32, 32, 256, 2, 2, 4, 8, 8),
         512: (128, 64, 64, 4, 1, 4, 4, 1),
