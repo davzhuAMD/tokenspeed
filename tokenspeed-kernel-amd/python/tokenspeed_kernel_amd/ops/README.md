@@ -4106,6 +4106,16 @@ and return the same bits.
 - Token and route counts are runtime values: the grids follow them and no
   kernel argument specializes on them, apart from the plan's route count,
   which keeps Triton's divisibility-by-16 specialization (two variants).
+- Scale order (`Relu2ScaleLayout`, an explicit argument of both
+  launchers): `ROWS` is the checkpoint order above and serves
+  `relu2_moe_routes`; `TILES` keeps the shape but stores each expert's
+  scales as `[N / TN, K / TK, TN, TK / 32]` blocks, with `(TN, TK)` the
+  16-row tiles' `(BLOCK_N, BLOCK_K)` (`relu2_routes_scale_tiles`: up
+  64x512, down 128x256), and serves `relu2_moe_routes_tiled_scales`
+  (`gluon_relu2_moe_routes_tiled_scales_gfx950`, whose `scale_tiles` trait
+  names the blocks; `tile_relu2_moe_scales` makes the order once at weight
+  load). The packed weights stay in checkpoint order. Only bytes move, so
+  the results are the same bits.
 
 #### Algorithm
 
@@ -4135,6 +4145,18 @@ streaming its weights, so 32-row tiles of 128x256 in two stages take over
 Triton kernel's for every tile height, hence identical sums. Masked copies
 read out of bounds, which the buffer loads turn into zeros; absent routes
 feed only accumulator columns that are never stored.
+
+With `TILES` scales each K step of a 16-row tile copies one contiguous
+1 KiB block of scales instead of 16 bytes (up) or 8 bytes (down) from each
+of its 64 or 128 rows, which touches 16 or 32 cache lines per wave
+instruction. The storage offset of row `r`, scale group `g` splits into a
+part for the tile's first row (the buffer base), a part for the lane and a
+part for the K block (each a whole number of blocks or within one), so the
+copy layouts, LDS layouts and the loop stay as they are; 32- and 64-row
+tiles read the same blocks in pieces. On MI350X with recorded Ergo routing
+(the busiest EP rank, cold weights) `TILES` takes 0.93-0.99 of the `ROWS`
+time at 7-448 rows. Tiling the packed weights the same way changed
+nothing: their 128-256 byte row pieces are whole cache lines already.
 
 Three details keep the copies pipelined. The expert index goes through
 `readfirstlane`, since buffer descriptors built from a value the compiler

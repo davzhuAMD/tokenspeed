@@ -4409,7 +4409,9 @@ if platform.is_amd:
 
 if platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.moe import (
+        Relu2ScaleLayout,
         launch_gluon_relu2_moe_routes_gfx950,
+        relu2_routes_scale_tiles,
     )
 
     @register_kernel(
@@ -4443,8 +4445,63 @@ if platform.is_amd:
     ) -> torch.Tensor:
         """Project MXFP4 expert routes with scaled upcasts into BF16 MFMAs,
         bit for bit the portable Triton kernel's result."""
+        # The op takes checkpoint-order scales.
         return launch_gluon_relu2_moe_routes_gfx950(
-            x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
+            x,
+            topk_ids,
+            expert_start,
+            up,
+            down,
+            up_scale,
+            down_scale,
+            output_dtype,
+            scale_layout=Relu2ScaleLayout.ROWS,
+        )
+
+    @register_kernel(
+        "moe",
+        "relu2_routes_tiled_scales",
+        name="gluon_relu2_moe_routes_tiled_scales_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
+        traits={
+            "weight_dtype": frozenset({"mxfp4"}),
+            # Whole scale blocks: up 64x512 (I rows by H inputs), down
+            # 128x256 (H rows by I inputs).
+            "hidden_alignment": frozenset({512}),
+            "ispp_alignment": frozenset({256}),
+            # The blocks the scales are stored in (relu2_moe_scale_tiles).
+            "scale_tiles": frozenset({relu2_routes_scale_tiles()}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_relu2_moe_routes_tiled_scales_gfx950(
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_start: int,
+        up: torch.Tensor,
+        down: torch.Tensor,
+        up_scale: torch.Tensor,
+        down_scale: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """``gluon_relu2_moe_routes_gfx950`` on E8M0 scales stored in its
+        16-row tiles' blocks: each K step copies one block of scales."""
+        return launch_gluon_relu2_moe_routes_gfx950(
+            x,
+            topk_ids,
+            expert_start,
+            up,
+            down,
+            up_scale,
+            down_scale,
+            output_dtype,
+            scale_layout=Relu2ScaleLayout.TILES,
         )
 
 

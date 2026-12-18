@@ -54,6 +54,7 @@ import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (
+    Relu2ScaleLayout,
     project_relu2_moe_routes_gfx950,
     relu2_routes_block_rows,
 )
@@ -324,6 +325,7 @@ def gluon_ergo_layer_gfx950(
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
     CHECK_PARITY: gl.constexpr,
+    EXPERT_SCALE_TILES: gl.constexpr,
 ):
     """The post-attention half of one decode step of one layer on rank
     ``RANK``, or the part of it in ``PLAN``: the whole half
@@ -336,7 +338,8 @@ def gluon_ergo_layer_gfx950(
     ``route_ops``: (router tiles, router bias); ``scaling``: the routed
     scaling factor. ``shared_ops``: (shared up tiles, shared down tiles).
     ``expert_ops``: (up, up scales, down, down scales, per-expert gains) of
-    the rank's 32 experts (:func:`pack_layer`).
+    the rank's 32 experts (:func:`pack_layer`); with ``EXPERT_SCALE_TILES``
+    the scales are in Relu2ScaleLayout.TILES order.
     ``ffn_ops``: (residual output ``h_out``, shared-norm gain, post-FFN gain,
     the gate's branch and stream coefficients, next input gain, ``a_out``).
     Every gain and coefficient holds the rank's owned columns.
@@ -419,8 +422,8 @@ def gluon_ergo_layer_gfx950(
         if active:
             shared.shd_stage(mb, task, w_down, RANK, "shd")
     if schedule.has_stage(PLAN, "eup"):
-        experts.up_stage(mb, w_up_e, s_up_e, RANK)
-        experts.down_stage(mb, w_down_e, s_down_e, RANK)
+        experts.up_stage(mb, w_up_e, s_up_e, RANK, EXPERT_SCALE_TILES)
+        experts.down_stage(mb, w_down_e, s_down_e, RANK, EXPERT_SCALE_TILES)
         experts.combine_stage(mb, expert_gain, RANK)
     if schedule.has_stage(PLAN, "xcopy"):
         task, active = schedule.stage_task(PLAN, "xcopy")
@@ -494,6 +497,7 @@ class LayerWeights:
     shared_up: torch.Tensor
     shared_down: torch.Tensor
     experts: tuple[torch.Tensor, ...]
+    expert_scale_layout: Relu2ScaleLayout
     shared_gain: torch.Tensor
     post_ffn_gain: torch.Tensor
     ffn_branch: torch.Tensor
@@ -524,6 +528,7 @@ def pack_layer(
     expert_up_scale: torch.Tensor,
     expert_down: torch.Tensor,
     expert_down_scale: torch.Tensor,
+    expert_scale_layout: Relu2ScaleLayout,
     expert_gain: torch.Tensor,
     shared_gain: torch.Tensor,
     post_ffn_gain: torch.Tensor,
@@ -543,11 +548,13 @@ def pack_layer(
         shared_up: BF16 ``[1024, 8192]``, the rank's shared up projection;
             shared_down: BF16 ``[8192, 1024]``, its shared down projection.
         expert_up, expert_up_scale: The rank's 32 experts' MXFP4 up
-            projections, uint8 ``[32, 4096, 4096]`` (two values a byte) and
-            their E8M0 scales ``[32, 4096, 256]``, in checkpoint layout (read
-            in place).
+            projections, uint8 ``[32, 4096, 4096]`` (two values a byte) in
+            checkpoint layout, and their E8M0 scales ``[32, 4096, 256]``, in
+            ``expert_scale_layout`` order (read in place).
         expert_down, expert_down_scale: Their down projections, uint8
             ``[32, 8192, 2048]``, and scales ``[32, 8192, 128]``.
+        expert_scale_layout: The byte order of the experts' scales, as the
+            regular path reads them.
         expert_gain: FP32 ``[32, 8192]``, the rank's experts' output-norm
             gains.
         shared_gain, post_ffn_gain, ffn_branch, ffn_stream: FP32 ``[8192]``,
@@ -602,6 +609,7 @@ def pack_layer(
             expert_down_scale,
             expert_gain,
         ),
+        expert_scale_layout=expert_scale_layout,
         shared_gain=_owned(rank, shared_gain, "shared_gain"),
         post_ffn_gain=_owned(rank, post_ffn_gain, "post_ffn_gain"),
         ffn_branch=_owned(rank, ffn_branch, "ffn_branch"),
@@ -656,6 +664,7 @@ def _launch(
             plan.key,
             w.rank,
             check_parity,
+            w.expert_scale_layout is Relu2ScaleLayout.TILES,
         )
 
     kernel = gluon_ergo_layer_gfx950.warmup(
@@ -937,6 +946,7 @@ def launch_split_experts_gfx950(weights: LayerWeights, buffers: SplitBuffers) ->
         out=buffers.routes,
         top_k=int(TOP_K),
         block_rows=int(ROUTE_BLOCK_ROWS),
+        scale_layout=weights.expert_scale_layout,
     )
 
 

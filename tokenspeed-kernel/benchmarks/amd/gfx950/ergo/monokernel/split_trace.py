@@ -122,7 +122,7 @@ def _worker(me: int, port: int, rows: int, routing, sample, from_rows, results) 
         )
         group.finish_prepare()
         own = slice(me * OWNED, (me + 1) * OWNED)
-        weights = [Weights(i, me, None, device) for i in range(LAYERS)]
+        weights = [Weights(i, me, None, device, "rows") for i in range(LAYERS)]
         step = torch.full((1,), 100, dtype=torch.int32, device=device)
         g = torch.Generator().manual_seed(1000 * me + rows)
         z = [

@@ -39,6 +39,9 @@ class ErgoConfig(PretrainedConfig):
         rope_theta: Rotary frequency base for sliding attention.
         decode_monokernel: Whether decode steps of up to 16 rows run each MoE
             layer's post-attention half as one monokernel launch.
+        expert_scale_tiles: Whether the routed experts' E8M0 scales are stored
+            in the tiled block order of the tiled-scales expert kernel
+            (``--ergo-expert-scale-tiles``).
         layer_types: Full attention at each interval and sliding attention elsewhere.
         cache_layer_types: Cache group labels. A mixed stack splits its sliding
             layers round-robin when they outnumber the full-attention layers.
@@ -55,6 +58,7 @@ class ErgoConfig(PretrainedConfig):
         local_attention_window: int,
         rope_theta: float,
         decode_monokernel: bool = False,
+        expert_scale_tiles: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -66,6 +70,8 @@ class ErgoConfig(PretrainedConfig):
         self.rope_theta = rope_theta
         # --decode-monokernel (model_config sets it on the target's config).
         self.decode_monokernel = bool(decode_monokernel)
+        # --ergo-expert-scale-tiles (model_config sets it on the target's config).
+        self.expert_scale_tiles = bool(expert_scale_tiles)
 
     @property
     def sliding_window(self) -> int:

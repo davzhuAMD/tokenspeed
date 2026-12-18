@@ -51,6 +51,8 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 from tokenspeed_kernel.ops.moe import (  # noqa: E402
     expert_norm_combine,
     relu2_moe_routes,
+    relu2_moe_scale_tiles,
+    tile_relu2_moe_scales,
 )
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
@@ -80,10 +82,11 @@ def experts_kernel(
     gain,
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
+    SCALE_TILES: gl.constexpr,
 ):
     peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 8)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
-    experts.experts_stages(mb, up, up_scale, down, down_scale, gain, RANK)
+    experts.experts_stages(mb, up, up_scale, down, down_scale, gain, RANK, SCALE_TILES)
 
 
 def _plan(rows: int) -> Plan:
@@ -160,7 +163,9 @@ def _routed(scratch, plan, row: int, copy: int, tag: int) -> torch.Tensor:
     return (pairs & 0xFFFFFFFF).to(torch.int32).view(torch.float32).cpu()
 
 
-def _worker(me: int, port: int, rows: int) -> None:
+def _worker(me: int, port: int, rows: int, scale_layout: str) -> None:
+    """``scale_layout``: the order of the scales the stages read ("rows" or
+    "tiles"); the regular path's reference reads checkpoint order."""
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -177,6 +182,13 @@ def _worker(me: int, port: int, rows: int) -> None:
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         group.finish_prepare()
         up, up_scale, down, down_scale, gain = _rank_weights(me, device)
+        launch_up_scale, launch_down_scale = up_scale, down_scale
+        if scale_layout == "tiles":
+            up_tile, down_tile = relu2_moe_scale_tiles(
+                hidden=HIDDEN, intermediate=INTER
+            )
+            launch_up_scale = tile_relu2_moe_scales(up_scale, up_tile)
+            launch_down_scale = tile_relu2_moe_scales(down_scale, down_tile)
         start = me * LOCAL
         for k in range(LAUNCHES):
             step = 7 + k
@@ -205,12 +217,13 @@ def _worker(me: int, port: int, rows: int) -> None:
                 torch.full((1,), step, dtype=torch.int32, device=device),
                 group.bases,
                 up,
-                up_scale,
+                launch_up_scale,
                 down,
-                down_scale,
+                launch_down_scale,
                 gain,
                 plan.key,
                 me,
+                scale_layout == "tiles",
                 num_warps=8,
                 **extern_compile_options(),
             )
@@ -282,4 +295,13 @@ def test_experts_plan_reads_only_earlier_regions():
 def test_experts_stages_match_the_regular_path_on_8_ranks(rows: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    mp.spawn(_worker, args=(_port(), rows), nprocs=WORLD, join=True)
+    mp.spawn(_worker, args=(_port(), rows, "rows"), nprocs=WORLD, join=True)
+
+
+@pytest.mark.parametrize("rows", [7, 16])
+def test_experts_stages_read_tiled_scales_on_8_ranks(rows: int):
+    """Scales in Relu2ScaleLayout.TILES order: the stages match the regular
+    path on checkpoint-order scales as closely as with rows."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(_worker, args=(_port(), rows, "tiles"), nprocs=WORLD, join=True)

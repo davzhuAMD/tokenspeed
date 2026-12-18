@@ -30,6 +30,7 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 try:
+    from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import Relu2ScaleLayout
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import layer as _ergo_layer
 except ImportError:
     _ergo_layer = None
@@ -85,6 +86,9 @@ if _ergo_layer is not None:
             expert_up_scale=t["up_proj_scale"],
             expert_down=t["down_proj"],
             expert_down_scale=t["down_proj_scale"],
+            # "rows" or "tiles": the scales' order, as relu2_moe_routes or
+            # relu2_moe_routes_tiled_scales reads them.
+            expert_scale_layout=Relu2ScaleLayout(t["expert_scale_layout"]),
             expert_gain=t["expert_output_norm"],
             shared_gain=t["shared_gain"],
             post_ffn_gain=t["post_ffn_gain"],

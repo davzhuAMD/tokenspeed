@@ -29,6 +29,7 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (  # noqa: E402
+    Relu2ScaleLayout,
     launch_gluon_relu2_moe_routes_gfx950,
     project_relu2_moe_routes_gfx950,
     relu2_routes_block_rows,
@@ -94,6 +95,7 @@ def _planned(x, ids, weights, out, activated):
         out=out,
         top_k=TOP_K,
         block_rows=block_rows,
+        scale_layout=Relu2ScaleLayout.ROWS,
     )
 
 
@@ -107,7 +109,15 @@ def test_planned_projections_match_the_launcher(ergo_weights, tokens, routing):
     x = torch.randn(tokens, HIDDEN, generator=gen, device="cuda").bfloat16()
     ids = _ids(tokens, tokens + 3, routing)
     want = launch_gluon_relu2_moe_routes_gfx950(
-        x, ids, START, up, down, up_scale, down_scale, torch.bfloat16
+        x,
+        ids,
+        START,
+        up,
+        down,
+        up_scale,
+        down_scale,
+        torch.bfloat16,
+        scale_layout=Relu2ScaleLayout.ROWS,
     )
     out = torch.full(
         (ids.numel(), HIDDEN), SENTINEL, dtype=torch.bfloat16, device="cuda"
@@ -133,7 +143,15 @@ def test_reused_buffers_follow_each_plan(ergo_weights):
         out, activated = out_all[:routes], act_all[:routes]
         _planned(x, ids, ergo_weights, out, activated)
         want = launch_gluon_relu2_moe_routes_gfx950(
-            x, ids, START, up, down, up_scale, down_scale, torch.bfloat16
+            x,
+            ids,
+            START,
+            up,
+            down,
+            up_scale,
+            down_scale,
+            torch.bfloat16,
+            scale_layout=Relu2ScaleLayout.ROWS,
         )
         local = ((ids >= START) & (ids < START + LOCAL_EXPERTS)).reshape(-1)
         assert torch.equal(out[local], want[local])
@@ -155,6 +173,7 @@ def test_planned_projections_reject_mismatched_buffers(ergo_weights):
         out=torch.empty(routes, HIDDEN, dtype=torch.bfloat16, device="cuda"),
         top_k=TOP_K,
         block_rows=16,
+        scale_layout=Relu2ScaleLayout.ROWS,
     )
     for change in (
         {"block_rows": 24},

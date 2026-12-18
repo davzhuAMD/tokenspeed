@@ -38,7 +38,9 @@ from the regular path's MFMA, so results agree within rounding, not bitwise.
 
 Weights keep the checkpoint's linear layout: ``up [E, INTER, HIDDEN / 2]``,
 ``down [E, HIDDEN, INTER / 2]`` packed bytes with E8M0 scales
-``[E, N, K / 32]``.
+``[E, N, K / 32]``. The stage form also reads scales stored in the regular
+path's tiled blocks (``Relu2ScaleLayout.TILES``, its ``SCALE_TILES``
+argument); ``ergo_experts_stage`` reads checkpoint-order scales only.
 
 The two projections stream each selected local expert once: a program owns
 one slot of the union of the rank's selected experts and one block of output
@@ -60,6 +62,7 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd import _extern
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import relu2_routes_scale_tiles
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
     bf16,
     mailbox,
@@ -82,6 +85,12 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 
 MAX_ROWS = 16
 ROWS = gl.constexpr(MAX_ROWS)
+# The (rows, E8M0 groups) blocks of tiled scales (Relu2ScaleLayout.TILES).
+_UP_SCALE_TILE, _DOWN_SCALE_TILE = relu2_routes_scale_tiles()
+UP_SCALE_TILE_N = gl.constexpr(_UP_SCALE_TILE[0])
+UP_SCALE_TILE_G = gl.constexpr(_UP_SCALE_TILE[1] // MX_BLOCK.value)
+DOWN_SCALE_TILE_N = gl.constexpr(_DOWN_SCALE_TILE[0])
+DOWN_SCALE_TILE_G = gl.constexpr(_DOWN_SCALE_TILE[1] // MX_BLOCK.value)
 MAX_ROUTES = gl.constexpr(MAX_ROWS * TOP_K)
 # Slot table: [0] the union's size, [1 + i] slot i's expert, then per slot the
 # route of each row (or -1): every row picks an expert at most once.
@@ -601,7 +610,17 @@ def _packed_layout(split, nw16):
 
 @gluon.jit
 def _fp4_tiles(
-    w, s, expert, n0, K: gl.constexpr, FIRST: gl.constexpr, STEPS: gl.constexpr, live
+    w,
+    s,
+    expert,
+    n0,
+    K: gl.constexpr,
+    FIRST: gl.constexpr,
+    STEPS: gl.constexpr,
+    live,
+    SCALE_TILES: gl.constexpr,
+    S_TILE_N: gl.constexpr,
+    S_TILE_G: gl.constexpr,
 ):
     """Issue the weight loads of chain steps ``FIRST .. FIRST + STEPS - 1`` of
     one expert's MXFP4 rows ``n0 .. n0 + 16 NW16 - 1``. Step ``i`` of K-split
@@ -616,6 +635,9 @@ def _fp4_tiles(
             bytes.
         expert: The local expert.
         live: False to load nothing (a prefetch past the last block).
+        SCALE_TILES: The scales are in ``[N / S_TILE_N, K / 32 / S_TILE_G,
+            S_TILE_N, S_TILE_G]`` blocks per expert (Relu2ScaleLayout.TILES),
+            not rows.
 
     Returns:
         ``(packed, scales)``: per step a ``[SPLIT, 64, 16 NW16]`` byte tile
@@ -645,16 +667,26 @@ def _fp4_tiles(
     sg = gl.arange(0, 4, gl.SliceLayout(0, gl.SliceLayout(2, sl)))
     sn = gl.arange(0, 16 * NW16, gl.SliceLayout(0, gl.SliceLayout(1, sl)))
     srow = expert * N + n0 + sn
-    soffset = (
-        srow[None, None, :] * (K // MX_BLOCK)
-        + ((FIRST * SPLIT + sv) * 4)[:, None, None]
-    )
-    soffset = soffset + sg[None, :, None]
+    # The E8M0 group of each scale at step 0; step i is 4 SPLIT groups on.
+    group = ((FIRST * SPLIT + sv) * 4)[:, None, None] + sg[None, :, None]
+    if SCALE_TILES:
+        KG: gl.constexpr = K // MX_BLOCK
+        # A row's part of the offset; the row's experts are whole blocks.
+        row_part = srow // S_TILE_N * (S_TILE_N * KG) + srow % S_TILE_N * S_TILE_G
     scales = ()
     for i in gl.static_range(STEPS):
+        g = group + i * SPLIT * 4
+        if SCALE_TILES:
+            soffset = (
+                row_part[None, None, :]
+                + g // S_TILE_G * (S_TILE_N * S_TILE_G)
+                + g % S_TILE_G
+            )
+        else:
+            soffset = srow[None, None, :] * (K // MX_BLOCK) + g
         scales += (
             gl.amd.cdna4.buffer_load(
-                s, soffset + i * SPLIT * 4, mask=live & (soffset >= 0), cache=".cg"
+                s, soffset, mask=live & (soffset >= 0), cache=".cg"
             ),
         )
     return packed, scales
@@ -813,7 +845,7 @@ def _relu2(acc):
 
 
 @gluon.jit
-def up_stage(mb, w, s, RANK: gl.constexpr):
+def up_stage(mb, w, s, RANK: gl.constexpr, SCALE_TILES: gl.constexpr):
     """This CTA's eup work: blocks of 32 intermediate columns of its slot
     (:func:`_slot_share`).
 
@@ -828,6 +860,7 @@ def up_stage(mb, w, s, RANK: gl.constexpr):
         w, s: The rank's up projection bytes ``[32, INTER, HIDDEN / 2]`` and
             E8M0 scales ``[32, INTER, HIDDEN / 32]``.
         RANK: This rank: local expert ``e`` is global expert ``32 RANK + e``.
+        SCALE_TILES: ``s`` is in Relu2ScaleLayout.TILES order, not rows.
     """
     mb.stamp("eup", trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
@@ -864,7 +897,19 @@ def up_stage(mb, w, s, RANK: gl.constexpr):
             # while the next block's (ahead) load. The loop runs two blocks a
             # trip, so each tile set keeps its registers (a register copy of
             # a tile at the loop edge would wait for its loads).
-            cur = _fp4_tiles(w, s, expert, block * UP_N, HIDDEN, 0, STEPS, block >= 0)
+            cur = _fp4_tiles(
+                w,
+                s,
+                expert,
+                block * UP_N,
+                HIDDEN,
+                0,
+                STEPS,
+                block >= 0,
+                SCALE_TILES,
+                UP_SCALE_TILE_N,
+                UP_SCALE_TILE_G,
+            )
             rows, pks = _route_list(picks, RP, first)
             for g in gl.static_range(RP // GR):
                 # Groups past the pass's routes load nothing: their MFMA rows
@@ -891,11 +936,35 @@ def up_stage(mb, w, s, RANK: gl.constexpr):
             for b in range(block, UP_BLOCKS, 2 * step):
                 nb = b + step
                 n1 = gl.minimum(nb, UP_BLOCKS - 1) * UP_N
-                ahead = _fp4_tiles(w, s, expert, n1, HIDDEN, 0, STEPS, nb < UP_BLOCKS)
+                ahead = _fp4_tiles(
+                    w,
+                    s,
+                    expert,
+                    n1,
+                    HIDDEN,
+                    0,
+                    STEPS,
+                    nb < UP_BLOCKS,
+                    SCALE_TILES,
+                    UP_SCALE_TILE_N,
+                    UP_SCALE_TILE_G,
+                )
                 _up_out(mb, x_smem, cur, RP, rows, base, p, pl, ol, b)
                 nnb = nb + step
                 n2 = gl.minimum(nnb, UP_BLOCKS - 1) * UP_N
-                cur = _fp4_tiles(w, s, expert, n2, HIDDEN, 0, STEPS, nnb < UP_BLOCKS)
+                cur = _fp4_tiles(
+                    w,
+                    s,
+                    expert,
+                    n2,
+                    HIDDEN,
+                    0,
+                    STEPS,
+                    nnb < UP_BLOCKS,
+                    SCALE_TILES,
+                    UP_SCALE_TILE_N,
+                    UP_SCALE_TILE_G,
+                )
                 if nb < UP_BLOCKS:
                     _up_out(mb, x_smem, ahead, RP, rows, base, p, pl, ol, nb)
             # The next pass overwrites the rows.
@@ -904,7 +973,7 @@ def up_stage(mb, w, s, RANK: gl.constexpr):
 
 
 @gluon.jit
-def down_stage(mb, w, s, RANK: gl.constexpr):
+def down_stage(mb, w, s, RANK: gl.constexpr, SCALE_TILES: gl.constexpr):
     """This CTA's edown work: blocks of 32 hidden columns of its slot
     (:func:`_slot_share`), all the slot's routes on BF16 MFMA tiles as in
     :func:`up_stage`.
@@ -914,6 +983,7 @@ def down_stage(mb, w, s, RANK: gl.constexpr):
         w, s: The rank's down projection bytes ``[32, HIDDEN, INTER / 2]`` and
             E8M0 scales ``[32, HIDDEN, INTER / 32]``.
         RANK: This rank.
+        SCALE_TILES: ``s`` is in Relu2ScaleLayout.TILES order, not rows.
     """
     mb.stamp("edown", trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
@@ -930,7 +1000,17 @@ def down_stage(mb, w, s, RANK: gl.constexpr):
         expert, picks = _slot(ids, mask, slot)
         # Two blocks' weights in flight, as in up_stage.
         cur = _fp4_tiles(
-            w, s, expert, block * DOWN_N, EXPERT_INTER, 0, STEPS, block >= 0
+            w,
+            s,
+            expert,
+            block * DOWN_N,
+            EXPERT_INTER,
+            0,
+            STEPS,
+            block >= 0,
+            SCALE_TILES,
+            DOWN_SCALE_TILE_N,
+            DOWN_SCALE_TILE_G,
         )
         routes = gl.sum((picks >= 0).to(gl.int32), 0)
         rows, pks = _route_list(picks, RP, 0)
@@ -975,13 +1055,33 @@ def down_stage(mb, w, s, RANK: gl.constexpr):
             nb = b + step
             n1 = gl.minimum(nb, DOWN_BLOCKS - 1) * DOWN_N
             ahead = _fp4_tiles(
-                w, s, expert, n1, EXPERT_INTER, 0, STEPS, nb < DOWN_BLOCKS
+                w,
+                s,
+                expert,
+                n1,
+                EXPERT_INTER,
+                0,
+                STEPS,
+                nb < DOWN_BLOCKS,
+                SCALE_TILES,
+                DOWN_SCALE_TILE_N,
+                DOWN_SCALE_TILE_G,
             )
             _down_out(mb, act, cur, RP, rows, pks, base, p, pl, ol, b)
             nnb = nb + step
             n2 = gl.minimum(nnb, DOWN_BLOCKS - 1) * DOWN_N
             cur = _fp4_tiles(
-                w, s, expert, n2, EXPERT_INTER, 0, STEPS, nnb < DOWN_BLOCKS
+                w,
+                s,
+                expert,
+                n2,
+                EXPERT_INTER,
+                0,
+                STEPS,
+                nnb < DOWN_BLOCKS,
+                SCALE_TILES,
+                DOWN_SCALE_TILE_N,
+                DOWN_SCALE_TILE_G,
             )
             if nb < DOWN_BLOCKS:
                 _down_out(mb, act, ahead, RP, rows, pks, base, p, pl, ol, nb)
@@ -1047,7 +1147,16 @@ def combine_stage(mb, gain, RANK: gl.constexpr):
 
 
 @gluon.jit
-def experts_stages(mb, up, up_scale, down, down_scale, gain, RANK: gl.constexpr):
+def experts_stages(
+    mb,
+    up,
+    up_scale,
+    down,
+    down_scale,
+    gain,
+    RANK: gl.constexpr,
+    SCALE_TILES: gl.constexpr,
+):
     """This CTA's tasks of eup, edown and ecomb, in plan order.
 
     Args:
@@ -1056,7 +1165,9 @@ def experts_stages(mb, up, up_scale, down, down_scale, gain, RANK: gl.constexpr)
             projections, in the checkpoint's layout (see the module doc).
         gain: The rank's FP32 per-expert output norm gains ``[32, HIDDEN]``.
         RANK: This rank.
+        SCALE_TILES: The scales are in Relu2ScaleLayout.TILES order, not
+            rows.
     """
-    up_stage(mb, up, up_scale, RANK)
-    down_stage(mb, down, down_scale, RANK)
+    up_stage(mb, up, up_scale, RANK, SCALE_TILES)
+    down_stage(mb, down, down_scale, RANK, SCALE_TILES)
     combine_stage(mb, gain, RANK)
