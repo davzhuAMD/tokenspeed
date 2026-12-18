@@ -33,16 +33,20 @@ task's end, in us after the front launch's first stamp, and the median task
 time, the median over the layers (a launch at a time reads cold weights). It
 also prints the front launch's span, the gap until the back launch (the
 expert projections plus two launch gaps) and the back launch's span. Then
-the same spans as the max over the ranks.
+the same spans as the max over the ranks. With ``--fold`` each back launch
+ends with the next layer's attention front (the qkv and heads stages)
+instead of writing ``a_out``.
 
 Run from ``tokenspeed-kernel/`` on 8 idle GPUs:
 ``python3 benchmarks/amd/gfx950/ergo/monokernel/split_trace.py [--routing FILE
-[--from-rows N]] rows``.
+[--from-rows N]] [--fold] rows``.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
+import dataclasses
 import os
 import sys
 from datetime import timedelta
@@ -64,6 +68,7 @@ from layer_bench import (  # noqa: E402
     _recorded,
     _routed,
 )
+from test_ergo_layer_gfx950 import front_tensors, rope_table  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
@@ -102,7 +107,18 @@ def _spans(buf: torch.Tensor, plan) -> dict[str, tuple[float, ...]]:
     return out
 
 
-def _worker(me: int, port: int, rows: int, routing, sample, from_rows, results) -> None:
+def _with_front(w: Weights, next_w: Weights, table: torch.Tensor) -> Weights:
+    """``w`` packed with ``next_w``'s attention front."""
+    f = copy.copy(w)
+    f.packed = dataclasses.replace(
+        w.packed, front=layer.pack_front(**front_tensors(next_w, table))
+    )
+    return f
+
+
+def _worker(
+    me: int, port: int, rows: int, routing, sample, from_rows, fold: bool, results
+) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -116,7 +132,7 @@ def _worker(me: int, port: int, rows: int, routing, sample, from_rows, results) 
         ctx = get_or_create_context(heap_size=1 << 30)
         group = IrisGroup(ctx, dist.group.WORLD, me, device)
         front = layer.front_plan(rows=rows, chain=1, check_parity=False)
-        back = layer.back_plan(rows=rows, chain=1, check_parity=False, fold_front=False)
+        back = layer.back_plan(rows=rows, chain=1, check_parity=False, fold_front=fold)
         scratch = ctx.zeros(
             (max(front.scratch_pairs, back.scratch_pairs),), dtype=torch.int64
         )
@@ -144,6 +160,26 @@ def _worker(me: int, port: int, rows: int, routing, sample, from_rows, results) 
             ]
             stream = torch.zeros(rows, HIDDEN, device=device)
             stream[torch.arange(rows), torch.arange(rows)] = 4.0
+        if fold:
+            # Each back launch folds the next layer's front: its packing holds
+            # that layer's wqkv, norm gains and RoPE table.
+            table = rope_table(device)
+            sets = [
+                _with_front(w, sets[(i + 1) % LAYERS], table)
+                for i, w in enumerate(sets)
+            ]
+            positions = torch.randint(
+                0, 4096, (rows,), generator=torch.Generator().manual_seed(rows)
+            ).to(device)
+            fronts = [
+                layer.FrontOutputs(
+                    positions=positions,
+                    q=torch.empty(rows, ATTN, dtype=torch.bfloat16, device=device),
+                    k=torch.empty(rows, 128, dtype=torch.bfloat16, device=device),
+                    v=torch.empty(rows, 128, dtype=torch.bfloat16, device=device),
+                )
+                for _ in range(LAYERS)
+            ]
         hs = [stream[:, own].contiguous() for _ in range(LAYERS)]
         h_outs = [torch.empty_like(hs[0]) for _ in range(LAYERS)]
         a_out = [
@@ -188,7 +224,7 @@ def _worker(me: int, port: int, rows: int, routing, sample, from_rows, results) 
                     h_out=h_outs[i],
                     a_out=a_out[i],
                     next_gain=sets[(i + 1) % LAYERS].input_gain[own].contiguous(),
-                    front_outputs=None,
+                    front_outputs=fronts[i] if fold else None,
                     trace_buf=traces[i][1],
                     **common,
                 )
@@ -252,6 +288,11 @@ def main() -> None:
         default=None,
         help="take the first rows of recorded steps of this many rows",
     )
+    parser.add_argument(
+        "--fold",
+        action="store_true",
+        help="the back launch folds the next layer's attention front",
+    )
     parser.add_argument("rows", type=int)
     args = parser.parse_args()
     with mp.Manager() as manager:
@@ -264,6 +305,7 @@ def main() -> None:
                 args.routing,
                 args.sample,
                 args.from_rows,
+                args.fold,
                 results,
             ),
             nprocs=WORLD,
@@ -272,7 +314,8 @@ def main() -> None:
         per_layer = list(results["ranks"])
     routing = "random" if args.routing is None else os.path.basename(args.routing)
     print(
-        f"split stage timeline, {args.rows} rows, {routing} routing, median of {LAYERS} layers"
+        f"split stage timeline, {args.rows} rows, {routing} routing"
+        f"{', folded next front' if args.fold else ''}, median of {LAYERS} layers"
     )
     print(
         "us after the front launch's first stamp: first start / last end / "
