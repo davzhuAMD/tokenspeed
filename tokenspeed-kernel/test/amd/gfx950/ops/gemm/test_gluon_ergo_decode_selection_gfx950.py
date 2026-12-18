@@ -228,3 +228,20 @@ def test_router_verify_rows_keep_their_bits_on_256_deep_tiles():
         former = _decode_config(x, b, torch.float32, _ROUTER_FORMER_TILE)
         assert torch.equal(out, former)
         torch.testing.assert_close(out, x.float() @ b.float().T, atol=1e-4, rtol=1e-5)
+
+
+# QKV's 16-column tiles that served 5-16 rows before.
+_QKV_FORMER_SMALL_TILE = (16, 16, 256, 1, 4, 3, 8, 8)
+
+
+def test_qkv_one_request_rows_keep_their_bits_on_64_column_tiles(qkv):
+    a, b = qkv
+    for rows in (5, 7, 8, 9, 14, 16):
+        assert dense._choose_decode_config(rows, 1280, 8192)[1] == 64
+        x = a[:rows]
+        out = mm(x, b)
+        former = _decode_config(x, b, torch.bfloat16, _QKV_FORMER_SMALL_TILE)
+        assert torch.equal(out, former)
+        torch.testing.assert_close(
+            out.float(), x.float() @ b.float().T, atol=1e-4, rtol=_RTOL
+        )

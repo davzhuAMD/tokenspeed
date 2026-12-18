@@ -1938,6 +1938,9 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # keep more weight bytes in flight than 256-deep ones at these rows. On
     # MI350X 16x16 tiles split eight ways beat the 32x32 four-way split at
     # every row count of the 8 and 16 buckets: 8.7-9.5 against 9.6-9.7 us.
+    # 64-column tiles with the same split (160 programs, so the same bits)
+    # take 8.20 / 8.45 against 8.32 / 8.64 us at 7 / 14 rows cold, 5.9-6.2
+    # against 6.0-6.7 warm: more programs (1280 at split 16) ran slower.
     # The 256-512 buckets serve verify of 19-73 requests (graph replay on
     # MI350X inside capture_session, against hipBLASLt's tile and its
     # separate split-K reduction): 19.6-21.7 against 19.4-22.5 us at 129-256
@@ -1956,8 +1959,8 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # rows a fourth row of those tiles takes a second round of programs (45
     # against 28 us at 512 rows), so 481-512 keep the 128-row tiles.
     (1280, 8192): {
-        8: (16, 16, 256, 1, 4, 3, 8, 8),
-        16: (16, 16, 256, 1, 4, 3, 8, 8),
+        8: (16, 64, 256, 1, 4, 3, 8, 8),
+        16: (16, 64, 256, 1, 4, 3, 8, 8),
         32: (32, 32, 64, 2, 2, 8, 4, 1),
         64: (64, 64, 64, 2, 2, 4, 8, 1),
         256: (128, 128, 64, 2, 4, 4, 8, 1),
