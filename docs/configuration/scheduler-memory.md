@@ -32,11 +32,13 @@ On hosts with kernel NUMA balancing enabled (`/proc/sys/kernel/numa_balancing`
 nonzero), ROCm keeps the serial `hipHostMalloc` default instead. Registered
 buffers are private anonymous memory that NUMA balancing migrates between NUMA
 nodes, and each migration makes the GPU driver suspend the process's queues
-while it revalidates the registered range, which stalls decoding requests;
-`hipHostMalloc` memory is a shared mapping that NUMA balancing skips. To keep
-parallel registration on such a host, disable NUMA balancing
-(`sysctl kernel.numa_balancing=0`); setting the registration options explicitly
-on a host that keeps NUMA balancing brings the stalls back.
+while it revalidates the registered range, which stalls decoding requests.
+With the ROCm 7.2 runtime that PyTorch 2.14 bundles, `hipHostMalloc` memory is
+private anonymous memory too (with transparent huge pages), so keeping it does
+not avoid these migrations; `--host-memory-policy interleave` and
+`--pinned-host-memory driver` below do. To keep parallel registration on such a
+host, disable NUMA balancing (`sysctl kernel.numa_balancing=0`) or use
+`--host-memory-policy interleave`.
 
 To keep NUMA balancing away from the engine's memory without changing the host,
 launch with `--host-memory-policy interleave`. The launcher sets an interleaved

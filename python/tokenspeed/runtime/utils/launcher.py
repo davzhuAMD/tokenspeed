@@ -116,9 +116,11 @@ ROCM_HOST_REGISTRATION_DEFAULT = (
 # Kernel NUMA balancing migrates private anonymous pages between NUMA nodes.
 # Registered pinned buffers (malloc plus hipHostRegister) are such pages, and
 # each migration makes the GPU driver suspend all of the process's queues while
-# it revalidates the registered range, stalling the forward pass. hipHostMalloc
-# memory is a shared mapping that NUMA balancing skips, so ROCm keeps it while
-# balancing is on.
+# it revalidates the registered range, stalling the forward pass. With the ROCm
+# 7.2 runtime that PyTorch 2.14 bundles, hipHostMalloc memory is private
+# anonymous memory too, so the serial hipHostMalloc that ROCm keeps while
+# balancing is on does not avoid these migrations; set_process_memory_policy
+# and set_pinned_host_memory_owner do.
 NUMA_BALANCING_SYSCTL = "/proc/sys/kernel/numa_balancing"
 # --pinned-host-memory values: who owns the pages behind pinned host buffers.
 PINNED_HOST_MEMORY_OWNERS = ("driver",)
