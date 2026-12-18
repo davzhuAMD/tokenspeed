@@ -372,6 +372,7 @@ def gluon_ergo_layer_gfx950(
             "code",
         )
     w_o, z, h, post_gain, branch_coef, stream_coef, ffn_gain = attn_ops
+    w_up, w_down = shared_ops
     w_up_e, s_up_e, w_down_e, s_down_e, expert_gain = expert_ops
     x_out, topk_ids, topk_weights, routes, sorted_routes, expert_starts, tile_ends = (
         split_ops
@@ -391,11 +392,24 @@ def gluon_ergo_layer_gfx950(
             route.router_stage(mb, task, w_router, "router")
         task, active = schedule.stage_task(PLAN, "topk")
         if active:
-            route.topk_stage(mb, task, router_bias, scaling, "topk")
-    w_up, w_down = shared_ops
+            if schedule.has_stage(PLAN, "shu"):
+                # A top-8 CTA issues its shu task's weight loads before the
+                # top-8: they land while it waits for the logits, and its shu
+                # task (the next stage) then waits only for xin. Every CTA has
+                # a shu task.
+                gl.static_assert(schedule.stage_tasks(PLAN, "shu") == G)
+                shu_task, _ = schedule.stage_task(PLAN, "shu")
+                tiles = shared.shu_weights(w_up, shu_task)
+                route.topk_stage(mb, task, router_bias, scaling, "topk")
+                mb.stamp("shu", trace.START)
+                shared.shu_compute(mb, shu_task, tiles, "shu")
+            else:
+                route.topk_stage(mb, task, router_bias, scaling, "topk")
     if schedule.has_stage(PLAN, "shu"):
         task, active = schedule.stage_task(PLAN, "shu")
-        if active:
+        # A top-8 CTA ran its shu task after the top-8.
+        _, ran_topk = schedule.stage_task(PLAN, "topk")
+        if active & (ran_topk == 0):
             shared.shu_stage(mb, task, w_up, "shu")
         task, active = schedule.stage_task(PLAN, "sha")
         if active:
