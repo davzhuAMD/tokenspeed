@@ -27,8 +27,8 @@
 - Ergo's TP8 QKV projection at 65-128 rows takes the skinny GEMM, split eight
   ways like the decode GEMM tiles that took those rows before: same bits.
 - Its FP32 router at 17-24 rows takes a sixteen-way split of the decode GEMM.
-- Its shared-expert up projection at 5-8 rows takes 256-deep tiles, split
-  eight ways like the 64-deep tiles before: same bits.
+- Its shared-expert up projection at 5-8 rows and its router at 33-64 rows
+  take 256-deep tiles with the K split of the 64-deep tiles before: same bits.
 """
 
 import pytest
@@ -204,3 +204,20 @@ def test_shared_up_one_request_rows_keep_their_bits_on_256_deep_tiles():
         torch.testing.assert_close(
             out.float(), x.float() @ b.float().T, atol=1e-4, rtol=_RTOL
         )
+
+
+# The router's 64-deep tiles that served 33-64 rows before.
+_ROUTER_FORMER_TILE = (64, 16, 64, 4, 1, 8, 16, 1)
+
+
+def test_router_verify_rows_keep_their_bits_on_256_deep_tiles():
+    torch.manual_seed(0)
+    a = torch.randn((64, 8192), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((256, 8192), device="cuda", dtype=torch.bfloat16) * 0.25
+    for rows in (33, 40, 56, 63, 64):
+        assert dense._choose_decode_config(rows, 256, 8192)[2] == 256
+        x = a[:rows]
+        out = mm(x, b, out_dtype=torch.float32)
+        former = _decode_config(x, b, torch.float32, _ROUTER_FORMER_TILE)
+        assert torch.equal(out, former)
+        torch.testing.assert_close(out, x.float() @ b.float().T, atol=1e-4, rtol=1e-5)

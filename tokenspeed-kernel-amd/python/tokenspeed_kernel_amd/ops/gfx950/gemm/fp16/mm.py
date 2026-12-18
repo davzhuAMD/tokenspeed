@@ -1945,7 +1945,10 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         512: (128, 128, 64, 4, 2, 4, 4, 1),
     },
     # The 64 bucket serves Ergo's TP8 MoE router (FP32 logits) at 33-64
-    # verify rows: 5.5 against 11.8 us for hipBLASLt at 56 rows (MI350X). At
+    # verify rows: 5.5 against 11.8 us for hipBLASLt at 56 rows (MI350X); its
+    # two 256-deep K tiles a split (conflict-free LDS reads) take 4.99-5.20
+    # against 5.05-5.50 us for sixteen 64-deep ones at 33-64 rows cold, same
+    # sixteen-way split and so the same bits. At
     # 5-8 rows an eight-way split of 256-deep K tiles takes 5.0 us against
     # 5.8-6.0 us for the four-way 512-deep one, BF16 or FP32 output (MI350X).
     # The 128-512 buckets serve its verify of 10-73 requests: 0.54-0.80x
@@ -1960,7 +1963,7 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         8: (16, 16, 256, 1, 4, 4, 8, 1),
         16: (32, 16, 256, 2, 2, 4, 8, 1),
         24: (32, 16, 64, 2, 2, 4, 16, 1),
-        64: (64, 16, 64, 4, 1, 8, 16, 1),
+        64: (64, 16, 256, 4, 1, 2, 16, 1),
         128: (64, 16, 64, 4, 1, 8, 8, 1),
         256: (64, 32, 64, 2, 2, 8, 8, 1),
         512: (64, 32, 64, 2, 2, 8, 8, 1),
