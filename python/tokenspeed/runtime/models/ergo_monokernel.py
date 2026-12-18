@@ -73,6 +73,8 @@ input norm).
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 import torch.distributed as dist
 
@@ -91,6 +93,11 @@ from tokenspeed.runtime.models.monokernel import (
 MAX_REQUESTS = 8
 CHAIN_ROWS = 8
 MAX_ROWS = 56
+# Without --decode-monokernel-max-rows the launches keep the range round 5
+# served: up to DEFAULT_REQUESTS requests and DEFAULT_ROWS rows. The rest of
+# the range above is opt-in through the flag.
+DEFAULT_REQUESTS = 2
+DEFAULT_ROWS = 16
 WORLD = 8
 # The kernels' model dimensions and constants (tokenspeed_kernel_amd's
 # ergo/dims.py). A checkpoint with other values keeps the regular path.
@@ -208,34 +215,45 @@ def prepare_layer(model: torch.nn.Module, index: int, max_rows: int):
     return [NO_KERNEL] if fused is None else fused
 
 
-def takes_monokernels(rows: int, ctx: ForwardContext, max_rows: int) -> bool:
+@dataclass(frozen=True)
+class RowGate:
+    """The decode steps a launch serves: at most ``requests`` requests and
+    ``rows`` token rows in all."""
+
+    requests: int
+    rows: int
+
+
+def takes_monokernels(rows: int, ctx: ForwardContext, gate: RowGate) -> bool:
     """Whether a forward of ``rows`` token rows launches: a decode step of 1
-    to ``MAX_REQUESTS`` requests of equal rows (one token each, or a DSpark
-    verify), at most ``CHAIN_ROWS`` rows a request and ``max_rows`` in all (the
-    serving row gate, at most ``MAX_ROWS``). A decode step gives every request
-    the same rows, so ``rows / ctx.bs`` is each request's chain."""
+    to ``gate.requests`` requests of equal rows (one token each, or a DSpark
+    verify), at most ``CHAIN_ROWS`` rows a request and ``gate.rows`` in all
+    (the serving row gate, at most ``MAX_REQUESTS`` and ``MAX_ROWS``). A decode
+    step gives every request the same rows, so ``rows / ctx.bs`` is each
+    request's chain."""
     return (
         ctx.forward_mode.is_decode()
-        and 1 <= ctx.bs <= MAX_REQUESTS
-        and 1 <= rows <= max_rows
+        and 1 <= ctx.bs <= gate.requests
+        and 1 <= rows <= gate.rows
         and rows % ctx.bs == 0
         and rows // ctx.bs <= CHAIN_ROWS
     )
 
 
-def row_gate() -> int:
-    """The most rows a launch takes: ``--decode-monokernel-max-rows``, or
-    every row count the kernels serve."""
+def row_gate() -> RowGate:
+    """The steps a launch takes: up to ``MAX_REQUESTS`` requests and
+    ``--decode-monokernel-max-rows`` rows, or round 5's ``DEFAULT_REQUESTS``
+    and ``DEFAULT_ROWS`` without the flag."""
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
-    gate = global_server_args_dict["decode_monokernel_max_rows"]
-    if gate is None:
-        return MAX_ROWS
-    if not 1 <= gate <= MAX_ROWS:
+    rows = global_server_args_dict["decode_monokernel_max_rows"]
+    if rows is None:
+        return RowGate(DEFAULT_REQUESTS, DEFAULT_ROWS)
+    if not 1 <= rows <= MAX_ROWS:
         raise ValueError(
-            f"--decode-monokernel-max-rows {gate}: Ergo's monokernels take 1-{MAX_ROWS} rows"
+            f"--decode-monokernel-max-rows {rows}: Ergo's monokernels take 1-{MAX_ROWS} rows"
         )
-    return gate
+    return RowGate(MAX_REQUESTS, rows)
 
 
 def whole_rows_layers(fused: dict[int, object], taps) -> frozenset:
@@ -341,10 +359,10 @@ class ErgoMonokernelLayer(MonokernelLayer):
         self.next_gain: torch.Tensor | None = None
         # The serving row gate the layer was packed for (row_gate), set with
         # fused.
-        self.max_rows = 0
+        self.gate: RowGate | None = None
 
     def launch_chain(self, rows: int, ctx: ForwardContext) -> int | None:
-        if self.fused is None or not takes_monokernels(rows, ctx, self.max_rows):
+        if self.fused is None or not takes_monokernels(rows, ctx, self.gate):
             return None
         return rows // ctx.bs
 
@@ -412,17 +430,17 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
     startup naming each layer that cannot launch, with its reasons."""
     unserved: dict[int, list[str]] = {}
     last = len(model.layers) - 1
-    max_rows = row_gate()
+    gate = row_gate()
     for index, layer in enumerate(model.layers):
         if index in (0, last):
             layer.fused = None  # a boundary layer keeps the regular code
             continue
-        packed = prepare_layer(model, index, max_rows)
+        packed = prepare_layer(model, index, gate.rows)
         if isinstance(packed, list):
             unserved[index] = packed
         else:
             layer.fused = packed
-            layer.max_rows = max_rows
+            layer.gate = gate
             layer.next_gain = model.layers[index + 1].attention_norm.weight[
                 owned_columns(model.mapping.attn.tp_rank)
             ]
@@ -463,7 +481,7 @@ def prepare_monokernel_state(
     whole_rows = whole_rows_layers(fused, model.layers_to_capture)
     state = ErgoMonokernelState(
         fused,
-        max(model.layers[index].max_rows for index in fused),
+        max(model.layers[index].gate.rows for index in fused),
         whole_rows,
         model.mapping.attn.tp_group,
         group,
@@ -477,6 +495,7 @@ def prepare_monokernel_state(
 
 __all__ = [
     "MAX_ROWS",
+    "RowGate",
     "ErgoMonokernelLayer",
     "ErgoMonokernelState",
     "enable_decode_monokernels",

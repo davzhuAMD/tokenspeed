@@ -50,11 +50,15 @@ from tokenspeed.runtime.models.ergo import (  # noqa: E402
 )
 from tokenspeed.runtime.models.ergo_monokernel import (  # noqa: E402
     BOUNDARY_LAYER,
+    DEFAULT_REQUESTS,
+    DEFAULT_ROWS,
+    MAX_REQUESTS,
     MAX_ROWS,
     NOT_MXFP4,
     NOT_TP8_EP8,
     OTHER_CONSTANTS,
     OTHER_SHAPES,
+    RowGate,
     enable_decode_monokernels,
     model_reasons,
     row_gate,
@@ -81,41 +85,60 @@ def _ctx(mode: ForwardMode, bs: int, rows: int) -> ForwardContext:
 
 def test_decode_steps_of_up_to_eight_requests_take_the_kernels() -> None:
     """1 to 8 requests of equal rows, at most 8 rows a request (a DSpark-6
-    verify is 7) and 56 in all, launch; anything else keeps the regular
-    path."""
-    assert MAX_ROWS == 56
-    assert takes_monokernels(1, _ctx(ForwardMode.DECODE, 1, 1), MAX_ROWS)
-    assert takes_monokernels(7, _ctx(ForwardMode.DECODE, 1, 7), MAX_ROWS)
-    assert takes_monokernels(14, _ctx(ForwardMode.DECODE, 2, 14), MAX_ROWS)
-    assert takes_monokernels(16, _ctx(ForwardMode.DECODE, 2, 16), MAX_ROWS)
-    assert takes_monokernels(21, _ctx(ForwardMode.DECODE, 3, 21), MAX_ROWS)
-    assert takes_monokernels(28, _ctx(ForwardMode.DECODE, 4, 28), MAX_ROWS)
-    assert takes_monokernels(8, _ctx(ForwardMode.DECODE, 8, 8), MAX_ROWS)
-    assert takes_monokernels(56, _ctx(ForwardMode.DECODE, 8, 56), MAX_ROWS)
-    assert takes_monokernels(56, _ctx(ForwardMode.DECODE, 7, 56), MAX_ROWS)
+    verify is 7) and 56 in all, launch under the widest gate; anything else
+    keeps the regular path."""
+    assert (MAX_REQUESTS, MAX_ROWS) == (8, 56)
+    full = RowGate(MAX_REQUESTS, MAX_ROWS)
+    assert takes_monokernels(1, _ctx(ForwardMode.DECODE, 1, 1), full)
+    assert takes_monokernels(7, _ctx(ForwardMode.DECODE, 1, 7), full)
+    assert takes_monokernels(14, _ctx(ForwardMode.DECODE, 2, 14), full)
+    assert takes_monokernels(16, _ctx(ForwardMode.DECODE, 2, 16), full)
+    assert takes_monokernels(21, _ctx(ForwardMode.DECODE, 3, 21), full)
+    assert takes_monokernels(28, _ctx(ForwardMode.DECODE, 4, 28), full)
+    assert takes_monokernels(8, _ctx(ForwardMode.DECODE, 8, 8), full)
+    assert takes_monokernels(56, _ctx(ForwardMode.DECODE, 8, 56), full)
+    assert takes_monokernels(56, _ctx(ForwardMode.DECODE, 7, 56), full)
     # Nine requests, or rows past 56 (eight requests of 8 rows).
-    assert not takes_monokernels(9, _ctx(ForwardMode.DECODE, 9, 9), MAX_ROWS)
-    assert not takes_monokernels(64, _ctx(ForwardMode.DECODE, 8, 64), MAX_ROWS)
-    assert not takes_monokernels(18, _ctx(ForwardMode.DECODE, 2, 18), MAX_ROWS)
+    assert not takes_monokernels(9, _ctx(ForwardMode.DECODE, 9, 9), full)
+    assert not takes_monokernels(64, _ctx(ForwardMode.DECODE, 8, 64), full)
+    assert not takes_monokernels(18, _ctx(ForwardMode.DECODE, 2, 18), full)
     # One request's 16 rows: a chain the kernels do not compile.
-    assert not takes_monokernels(16, _ctx(ForwardMode.DECODE, 1, 16), MAX_ROWS)
-    assert not takes_monokernels(7, _ctx(ForwardMode.EXTEND, 1, 7), MAX_ROWS)
-    assert not takes_monokernels(1, _ctx(ForwardMode.IDLE, 1, 1), MAX_ROWS)
+    assert not takes_monokernels(16, _ctx(ForwardMode.DECODE, 1, 16), full)
+    assert not takes_monokernels(7, _ctx(ForwardMode.EXTEND, 1, 7), full)
+    assert not takes_monokernels(1, _ctx(ForwardMode.IDLE, 1, 1), full)
+
+
+def test_without_the_flag_the_gate_keeps_round_5s_range(monkeypatch) -> None:
+    """Without --decode-monokernel-max-rows a launch serves at most two
+    requests and 16 rows, as round 5 did: three or more requests keep the
+    regular path even when their rows fit."""
+    monkeypatch.setitem(global_server_args_dict, "decode_monokernel_max_rows", None)
+    gate = row_gate()
+    assert gate == RowGate(DEFAULT_REQUESTS, DEFAULT_ROWS) == RowGate(2, 16)
+    assert takes_monokernels(7, _ctx(ForwardMode.DECODE, 1, 7), gate)
+    assert takes_monokernels(14, _ctx(ForwardMode.DECODE, 2, 14), gate)
+    assert takes_monokernels(16, _ctx(ForwardMode.DECODE, 2, 16), gate)
+    assert not takes_monokernels(3, _ctx(ForwardMode.DECODE, 3, 3), gate)
+    assert not takes_monokernels(8, _ctx(ForwardMode.DECODE, 8, 8), gate)
+    assert not takes_monokernels(21, _ctx(ForwardMode.DECODE, 3, 21), gate)
+    assert not takes_monokernels(28, _ctx(ForwardMode.DECODE, 4, 28), gate)
 
 
 def test_the_row_gate_keeps_larger_steps_regular(monkeypatch) -> None:
-    """--decode-monokernel-max-rows 7 launches one request's verify, not two."""
+    """--decode-monokernel-max-rows N serves up to eight requests and N rows:
+    7 launches one request's verify, not two."""
     monkeypatch.setitem(global_server_args_dict, "decode_monokernel_max_rows", 7)
     gate = row_gate()
-    assert gate == 7
+    assert gate == RowGate(MAX_REQUESTS, 7)
     assert takes_monokernels(7, _ctx(ForwardMode.DECODE, 1, 7), gate)
     assert not takes_monokernels(14, _ctx(ForwardMode.DECODE, 2, 14), gate)
-    monkeypatch.setitem(global_server_args_dict, "decode_monokernel_max_rows", None)
-    assert row_gate() == MAX_ROWS
     monkeypatch.setitem(global_server_args_dict, "decode_monokernel_max_rows", 28)
     gate = row_gate()
     assert takes_monokernels(28, _ctx(ForwardMode.DECODE, 4, 28), gate)
+    assert takes_monokernels(8, _ctx(ForwardMode.DECODE, 8, 8), gate)
     assert not takes_monokernels(35, _ctx(ForwardMode.DECODE, 5, 35), gate)
+    monkeypatch.setitem(global_server_args_dict, "decode_monokernel_max_rows", 56)
+    assert takes_monokernels(56, _ctx(ForwardMode.DECODE, 8, 56), row_gate())
     monkeypatch.setitem(global_server_args_dict, "decode_monokernel_max_rows", 57)
     with pytest.raises(ValueError, match="take 1-56 rows"):
         row_gate()

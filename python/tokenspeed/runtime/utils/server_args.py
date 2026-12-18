@@ -866,8 +866,9 @@ class ServerArgs:
     # monokernel launch (DECODE_MONOKERNEL_ARCHITECTURES). Off by default.
     decode_monokernel: bool = False
     # The most token rows of a decode step that takes the decode monokernel;
-    # larger steps keep the regular path. None: every row count the model's
-    # kernels serve. Only models whose seam reads it accept it (Ergo).
+    # larger steps keep the regular path. None: the model's default range
+    # (Ergo: 2 requests, 16 rows). Only models whose seam reads it accept it
+    # (Ergo).
     decode_monokernel_max_rows: int | None = None
     # A directory for each rank's decode monokernel stuck-poll record file
     # (None: the records stay in pinned memory).
@@ -5796,8 +5797,8 @@ class ServerArgs:
             help=(
                 "With --decode-monokernel: the most token rows of a decode step "
                 "that takes the monokernels (a DSpark-6 verify is 7 rows a "
-                "request); larger steps keep the regular path. Default: every "
-                "row count the kernels serve. Ergo only."
+                "request), up to 8 requests; larger steps keep the regular "
+                "path. Default: at most 2 requests and 16 rows. Ergo only."
             ),
         )
         parser.add_argument(
