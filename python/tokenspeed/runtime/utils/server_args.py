@@ -881,6 +881,9 @@ class ServerArgs:
     # A directory for each rank's decode monokernel stuck-poll record file
     # (None: the records stay in pinned memory).
     monokernel_stuck_record_dir: str | None = None
+    # Store Ergo's routed-expert E8M0 scales in the tiled block order of the
+    # tiled-scales expert kernel, reordered once while loading. Off by default.
+    ergo_expert_scale_tiles: bool = False
     # A variable-loop Inkling2 checkpoint's loop passes (None: the
     # checkpoint's num_passes), and whether all passes of a core layer share
     # one KV cache (False: one per pass, the checkpoint's layout).
@@ -1509,6 +1512,15 @@ class ServerArgs:
             refusal = decode_monokernel_refusal(architectures)
             if refusal is not None:
                 raise ValueError(refusal)
+        if (
+            self.ergo_expert_scale_tiles
+            and architectures is not None
+            and "ErgoForCausalLM" not in architectures
+        ):
+            raise ValueError(
+                "--ergo-expert-scale-tiles applies to Ergo only; this checkpoint "
+                f"is {architectures}"
+            )
         if self.decode_monokernel_max_rows is not None:
             if not self.decode_monokernel:
                 raise ValueError(
@@ -5813,6 +5825,21 @@ class ServerArgs:
                 "use on that host. writer: keep them on the NUMA node of the "
                 "GPU of the rank that loads them. A single rank's table stays "
                 "on its own GPU's node either way."
+            ),
+        )
+        parser.add_argument(
+            "--ergo-expert-scale-tiles",
+            action=argparse.BooleanOptionalAction,
+            default=ServerArgs.ergo_expert_scale_tiles,
+            help=(
+                "Store Ergo's routed-expert E8M0 scales in the tiled block "
+                "order of the tiled-scales expert kernel (reordered once while "
+                "loading, in place; bit-identical outputs), so each K step of "
+                "a decode expert tile reads one block of scales instead of a "
+                "few bytes from each of its rows. The regular path, the decode "
+                "monokernel's split experts and its in-launch expert stages "
+                "read that order. Startup fails where no kernel reads it. "
+                "Ergo with MXFP4 experts only."
             ),
         )
         parser.add_argument(

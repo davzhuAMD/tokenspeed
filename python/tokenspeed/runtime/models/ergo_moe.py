@@ -29,7 +29,10 @@ from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.moe import (
     expert_norm_combine,
     relu2_moe_routes,
+    relu2_moe_routes_tiled_scales,
+    relu2_moe_scale_tiles,
     sigmoid_bias_topk_fp32,
+    tile_relu2_moe_scales,
 )
 from torch import nn
 
@@ -82,7 +85,12 @@ class ErgoRoutedExperts(nn.Module):
             ``[expert_start, expert_start + local_experts)``.
         up_proj, down_proj: Local expert projections in checkpoint layout.
         up_proj_scale, down_proj_scale: One E8M0 scale byte per 32 input channels
-            of each MXFP4 projection row, or None for BF16.
+            of each MXFP4 projection row, or None for BF16. With
+            ``scale_tiles`` they hold the same bytes in the kernel's tiled
+            block order (``tile_relu2_moe_scales``), written while loading.
+        scale_tiles: The ``(TN, TK)`` scale blocks of the up and the down
+            projection that ``relu2_moe_routes_tiled_scales`` reads, when the
+            config's ``expert_scale_tiles`` asks for tiled scales; else None.
         expert_output_norm: Channel gains applied after the complete down
             projection and before the weighted sum.
         norm_expert_start: Global expert ID of row zero in the normalization
@@ -115,6 +123,16 @@ class ErgoRoutedExperts(nn.Module):
             raise ValueError(
                 "MXFP4 requires whole blocks of 32 in each hidden and intermediate shard"
             )
+        # --ergo-expert-scale-tiles: the scale loaders write the kernel's
+        # tiled order, and the projections read it. Selecting the kernel here
+        # fails startup on platforms without one.
+        self.scale_tiles: tuple[tuple[int, int], tuple[int, int]] | None = None
+        if config.expert_scale_tiles:
+            if not mxfp4:
+                raise ValueError("Tiled expert scales need MXFP4 experts")
+            self.scale_tiles = relu2_moe_scale_tiles(
+                hidden=hidden, intermediate=intermediate
+            )
 
         self.gate_kernel = nn.Parameter(
             torch.empty((self.num_experts, hidden), dtype=torch.bfloat16),
@@ -137,45 +155,46 @@ class ErgoRoutedExperts(nn.Module):
         # host transpose of a BF16 layer would copy tens of GB before upload.
         if mxfp4:
             self.up_proj = self._projection(
-                intermediate, hidden // 2, torch.uint8, shard_dim=1
+                intermediate, hidden // 2, torch.uint8, self._loader(1, None)
             )
             self.down_proj = self._projection(
-                hidden, intermediate // 2, torch.uint8, shard_dim=2
+                hidden, intermediate // 2, torch.uint8, self._loader(2, None)
             )
         else:
             self.up_proj = self._projection(
-                hidden, intermediate, torch.bfloat16, shard_dim=2
+                hidden, intermediate, torch.bfloat16, self._loader(2, None)
             )
             self.down_proj = self._projection(
-                intermediate, hidden, torch.bfloat16, shard_dim=1
+                intermediate, hidden, torch.bfloat16, self._loader(1, None)
             )
         self.up_proj_scale: nn.Parameter | None = None
         self.down_proj_scale: nn.Parameter | None = None
         if mxfp4:
+            up_tile, down_tile = self.scale_tiles or (None, None)
             self.up_proj_scale = self._projection(
-                intermediate, hidden // 32, torch.uint8, shard_dim=1
+                intermediate, hidden // 32, torch.uint8, self._loader(1, up_tile)
             )
             self.down_proj_scale = self._projection(
-                hidden, intermediate // 32, torch.uint8, shard_dim=2
+                hidden, intermediate // 32, torch.uint8, self._loader(2, down_tile)
             )
 
     def _projection(
-        self,
-        rows: int,
-        columns: int,
-        dtype: torch.dtype,
-        *,
-        shard_dim: int,
+        self, rows: int, columns: int, dtype: torch.dtype, loader
     ) -> nn.Parameter:
         param = nn.Parameter(
             torch.empty((self.local_experts, rows, columns), dtype=dtype),
             requires_grad=False,
         )
-        set_weight_attrs(
-            param,
-            {"weight_loader": partial(self._load_projection, shard_dim=shard_dim)},
-        )
+        set_weight_attrs(param, {"weight_loader": loader})
         return param
+
+    def _loader(self, shard_dim: int, tile: tuple[int, int] | None):
+        """The weight loader of a projection sharded along ``shard_dim``. With a
+        ``tile`` (a scale's ``scale_tiles`` entry) it writes the tiled order;
+        None keeps the checkpoint order."""
+        if tile is None:
+            return partial(self._load_projection, shard_dim=shard_dim)
+        return partial(self._load_tiled_scales, shard_dim=shard_dim, tile=tile)
 
     def _expert_slice(self, loaded: torch.Tensor) -> torch.Tensor:
         if loaded.size(0) != self.num_experts:
@@ -189,7 +208,8 @@ class ErgoRoutedExperts(nn.Module):
             param, loaded if self.mapping.has_tp else self._expert_slice(loaded)
         )
 
-    def _load_projection(self, param, loaded, *, shard_dim: int):
+    def _shard(self, param, loaded, shard_dim: int) -> torch.Tensor:
+        """This rank's slice of a checkpoint projection (or scale) tensor."""
         if loaded.ndim != 3 or loaded.dtype != param.dtype:
             raise ValueError(
                 f"Expected rank-three {param.dtype} expert weights, got {loaded.shape} {loaded.dtype}"
@@ -200,8 +220,18 @@ class ErgoRoutedExperts(nn.Module):
             raise ValueError(
                 "Checkpoint intermediate width does not match the tensor-parallel shards"
             )
-        shard = loaded.narrow(shard_dim, width * self.mapping.tp_rank, width)
-        default_weight_loader(param, shard)
+        return loaded.narrow(shard_dim, width * self.mapping.tp_rank, width)
+
+    def _load_projection(self, param, loaded, *, shard_dim: int):
+        default_weight_loader(param, self._shard(param, loaded, shard_dim))
+
+    def _load_tiled_scales(self, param, loaded, *, shard_dim: int, tile):
+        """Load a scale shard in the tiled order. The permutation runs on the
+        checkpoint tensor's device (the host when reading a checkpoint) and is
+        copied into the parameter in place: one copy of the scales on the GPU
+        and no extra allocation there."""
+        shard = self._shard(param, loaded, shard_dim)
+        default_weight_loader(param, tile_relu2_moe_scales(shard, tile))
 
     @property
     def sums_over_ep(self) -> bool:
@@ -226,7 +256,13 @@ class ErgoRoutedExperts(nn.Module):
         weights, ids = sigmoid_bias_topk_fp32(
             logits, self.router_bias, self.top_k, self.routed_scaling_factor, x.dtype
         )
-        routes = relu2_moe_routes(
+        # Tiled scales take the entry that reads them (bit-identical).
+        project = (
+            relu2_moe_routes
+            if self.scale_tiles is None
+            else relu2_moe_routes_tiled_scales
+        )
+        routes = project(
             x,
             ids,
             self.expert_start,
