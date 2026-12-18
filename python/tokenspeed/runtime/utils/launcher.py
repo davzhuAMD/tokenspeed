@@ -23,8 +23,10 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import dataclasses
 import os
+import platform
 import re
 import socket
 import subprocess
@@ -127,6 +129,86 @@ def numa_balancing_enabled(sysctl_path: str) -> bool:
             return sysctl.read().strip() != "0"
     except FileNotFoundError:
         return False
+
+
+# --host-memory-policy values: the Linux memory policy the engine launcher sets
+# before it starts the ranks (each rank inherits it).
+HOST_MEMORY_POLICIES = ("interleave",)
+# set_mempolicy(2) mode numbers (include/uapi/linux/mempolicy.h).
+_MPOL_MODES = {"interleave": 3}
+# set_mempolicy(2) system call numbers; glibc has no wrapper for it.
+_SET_MEMPOLICY_SYSCALL = {"x86_64": 238, "aarch64": 237}
+
+
+def allowed_numa_nodes(status_path: str) -> tuple[int, ...]:
+    """Return the NUMA nodes this process may allocate from.
+
+    Args:
+        status_path: A ``/proc/<pid>/status`` file; its ``Mems_allowed_list``
+            line (for example ``0-1`` or ``0,2-3``) lists the nodes the
+            process's cpuset allows.
+
+    Returns:
+        The allowed node ids in ascending order.
+    """
+    with open(status_path) as status:
+        for line in status:
+            if line.startswith("Mems_allowed_list:"):
+                nodes = []
+                for part in line.split(":", 1)[1].strip().split(","):
+                    first, _, last = part.partition("-")
+                    nodes.extend(range(int(first), int(last or first) + 1))
+                return tuple(nodes)
+    raise ValueError(f"{status_path} has no Mems_allowed_list line")
+
+
+def set_process_memory_policy(policy: str) -> None:
+    """Set the calling thread's Linux memory policy over the allowed nodes.
+
+    Processes started afterwards from this thread inherit the policy, and it
+    survives exec, so the engine launcher calls this before it starts the
+    ranks. Under an explicit policy, kernel NUMA balancing leaves a process's
+    pages where they are (it only scans memory under the default,
+    migrate-on-fault policy). On ROCm, migrating a page that the GPU driver
+    has registered makes it suspend all of the process's queues while it
+    revalidates the range (see ``NUMA_BALANCING_SYSCTL``).
+
+    Args:
+        policy: One of ``HOST_MEMORY_POLICIES``. ``interleave`` spreads
+            allocations page by page over the nodes in ``Mems_allowed_list``.
+
+    Raises:
+        ValueError: For an unknown policy or a CPU architecture without a
+            known ``set_mempolicy`` system call number.
+        OSError: When the kernel refuses the policy.
+    """
+    if policy not in HOST_MEMORY_POLICIES:
+        raise ValueError(
+            f"memory policy must be one of {list(HOST_MEMORY_POLICIES)}, got {policy!r}"
+        )
+    machine = platform.machine()
+    if machine not in _SET_MEMPOLICY_SYSCALL:
+        raise ValueError(f"--host-memory-policy is not supported on {machine}")
+    nodes = allowed_numa_nodes("/proc/self/status")
+    word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    words = max(nodes) // word_bits + 1
+    mask = (ctypes.c_ulong * words)()
+    for node in nodes:
+        mask[node // word_bits] |= 1 << (node % word_bits)
+    libc = ctypes.CDLL(None, use_errno=True)
+    # maxnode counts the mask's bits plus one: the kernel reads maxnode - 1.
+    result = libc.syscall(
+        ctypes.c_long(_SET_MEMPOLICY_SYSCALL[machine]),
+        ctypes.c_int(_MPOL_MODES[policy]),
+        mask,
+        ctypes.c_ulong(words * word_bits + 1),
+    )
+    if result != 0:
+        errno = ctypes.get_errno()
+        raise OSError(
+            errno,
+            f"set_mempolicy({policy}, nodes {nodes}) failed: {os.strerror(errno)}",
+        )
 
 
 def set_pinned_allocator_default() -> None:

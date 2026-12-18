@@ -68,7 +68,11 @@ from tokenspeed.runtime.utils import (
     maybe_model_redirect,
     nullable_str,
 )
-from tokenspeed.runtime.utils.launcher import check_dist_init_port, detect_topology
+from tokenspeed.runtime.utils.launcher import (
+    HOST_MEMORY_POLICIES,
+    check_dist_init_port,
+    detect_topology,
+)
 from tokenspeed.runtime.utils.network import (
     is_port_available,
     join_host_port,
@@ -557,6 +561,10 @@ class ServerArgs:
     # the extra capacity.
     disaggregation_decode_extra_slots: int | None = None
     max_total_tokens: int | None = None
+    # Linux memory policy the engine launcher sets before starting the ranks,
+    # which inherit it (launcher.HOST_MEMORY_POLICIES); None keeps the policy
+    # the launcher inherited.
+    host_memory_policy: str | None = None
     chunked_prefill_size: int | None = None
     max_prefill_tokens: int = 8192
     # Optional bound on summed per-request KV pages in a local prefill batch.
@@ -4062,6 +4070,10 @@ class ServerArgs:
         self.validate_decode_extra_slots()
         self.validate_allreduce_quantization()
         self.validate_weight_memory_policy()
+        if self.host_memory_policy is not None:
+            _require_choice(
+                "--host-memory-policy", self.host_memory_policy, HOST_MEMORY_POLICIES
+            )
         self.validate_forward_reload()
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
@@ -4533,6 +4545,19 @@ class ServerArgs:
             default=ServerArgs.max_total_tokens,
             help="The maximum number of tokens in the memory pool. If not specified, it will be automatically calculated based on the memory usage fraction. "
             "This overrides the automatically calculated token pool size.",
+        )
+        parser.add_argument(
+            "--host-memory-policy",
+            choices=HOST_MEMORY_POLICIES,
+            default=ServerArgs.host_memory_policy,
+            help="Linux memory policy for the engine processes' host memory, "
+            "set by the launcher before it starts the ranks, which inherit it. "
+            "interleave spreads pages over the allowed NUMA nodes. Kernel NUMA "
+            "balancing does not migrate pages under an explicit policy, and on "
+            "ROCm each migration of a page the GPU driver has registered "
+            "suspends the rank's queues while the driver revalidates it, which "
+            "pauses decoding. Unset (the default) keeps the inherited policy. "
+            "See docs/configuration/scheduler-memory.md.",
         )
         parser.add_argument(
             "--chunked-prefill-size",

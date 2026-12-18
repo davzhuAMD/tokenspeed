@@ -319,7 +319,12 @@ parallel registration because it page-locks a large Host L2 faster than serial
 `hipHostMalloc`, most of all on hosts behind a virtualizing IOMMU. With kernel
 NUMA balancing enabled, ROCm keeps `hipHostMalloc`: NUMA balancing migrates
 registered pages, and every migration suspends the process's GPU queues (see
-the server configuration's "Scheduler and memory" section).
+the server configuration's "Scheduler and memory" section). The opt-in
+`--host-memory-policy interleave` takes the engine's memory out of NUMA
+balancing as a whole instead of per allocation: the launcher sets the policy
+before the ranks start, so every private mapping a rank makes, registered or
+not, carries an explicit policy that balancing does not scan. Bound pools keep
+their own `mbind` policy either way.
 
 With the PyTorch allocator, L2 retains a 4 KiB-aligned tensor view when
 the Disk tier requires direct I/O alignment or when NVIDIA CUDA uses the
