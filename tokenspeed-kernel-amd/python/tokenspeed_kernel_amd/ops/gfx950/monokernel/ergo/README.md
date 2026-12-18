@@ -59,10 +59,13 @@ the in-launch experts.
 **Rows past 16.** A row computes the same bits at any row count. The GEMV
 stages (oproj, router, shu, shd) multiply 16-row MFMA blocks of the rows on
 the same weight tiles, in the same K order (`bf16.gemv`); their activation
-rows take `2 KiB` of LDS each (130 KiB at 56 rows). The stages of 8 tasks a
-row (bnd, fb, xcopy, xout, rsum) run in rounds past 32 rows: a CTA runs
-tasks `task + i * 256` one after another, and a task waits only on tasks of
-its own round or an earlier stage.
+rows take `2 KiB` of LDS each (130 KiB at 56 rows). The stages that split a
+row in 8 column blocks or owner ranks (bnd, fb, xcopy, xout) run two of them
+a task past 32 rows (`layer._blocks`): they stay in one round of tasks, and
+a row's blocks share one exchange. rsum keeps one owner a task and runs in
+two rounds past 32 rows (a CTA runs tasks `task + i * 256` one after
+another); it polls nothing. rplan's route scan keeps consecutive routes in
+each thread's registers, so it runs once per level, not once per register.
 
 ## Contract
 

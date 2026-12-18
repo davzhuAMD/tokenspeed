@@ -66,16 +66,23 @@ def test_prepare_packs_a_rank_and_sizes_the_scratch(max_rows: int):
 
 def test_the_single_launch_keeps_16_rows_and_the_split_takes_56():
     """The single launch's in-launch experts serve 16 rows; the split's
-    launches 56 (8 tasks a row in two rounds past 32 rows)."""
+    launches 56, the boundaries and copies in one round of tasks (two
+    column blocks or owners a task past 32 rows)."""
     assert layer.MAX_ROWS == MAX_ROWS and layer.LAYER_MAX_ROWS == 16
     layer.layer_plan(rows=16, chain=1, check_parity=False)
     with pytest.raises(ValueError, match="1 to 16 rows"):
         layer.layer_plan(rows=17, chain=1, check_parity=False)
+    for rows in (1, 7, 28, 32, 33, 56):
+        for plan_of in (layer.front_plan, layer.back_plan):
+            plan = plan_of(rows=rows, chain=1, check_parity=True)
+            split = 8 if rows <= 32 else 4
+            for name in ("bnd1", "bnd2", "xcopy", "fb1", "fb3", "xout"):
+                if plan.has_stage(name):
+                    assert plan.stage(name).tasks == split * rows, (rows, name)
+            # rsum runs one owner a task, in two rounds past 32 rows.
+            if plan.has_stage("rsum"):
+                assert plan.stage("rsum").tasks == 8 * rows
     for plan_of in (layer.front_plan, layer.back_plan):
-        plan = plan_of(rows=MAX_ROWS, chain=7, check_parity=True)
-        assert plan.stage("xcopy" if plan.has_stage("xcopy") else "xout").tasks == (
-            8 * MAX_ROWS
-        )
         with pytest.raises(ValueError, match="1 to 56 rows"):
             plan_of(rows=MAX_ROWS + 1, chain=1, check_parity=True)
     # The split's plans hold no in-launch expert regions.

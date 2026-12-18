@@ -27,7 +27,8 @@ projections (``relu2_moe_routes``) then run on the front launch's FFN input
 and top-8. The back launch normalizes and sums their routes, then runs the
 FFN boundary. These stages carry the values across:
 
-* xcopy (front), 8 tasks a row, one per owner rank: waits for that owner's 8
+* xcopy (front), 8 owner ranks a row, one or two a task (two keep a launch
+  of more than 32 rows in one round of tasks): waits for an owner's 8
   ``xflag`` flags of the row and copies its 1024 columns of the FFN input
   from ``xin`` into ``x_out`` (BF16 ``[rows, 8192]``, global memory).
 * rcopy (front), one task a row: the row's top-8 from ``route`` into
@@ -46,7 +47,8 @@ FFN boundary. These stages carry the values across:
   of this rank's FP32 routed local sum, ``expert_norm_combine`` of the
   routes bit for bit, put into the owner's ``red2`` as kind 1, as the
   in-launch experts' ecomb puts it. Spread over 8 tasks a row, the norm and
-  the sum take no launch of their own.
+  the sum take no launch of their own. Past 32 rows its tasks run in two
+  rounds.
 
 The same ``copy_published`` copies the FFN boundary's next input (``xout``).
 """
@@ -70,11 +72,26 @@ TASKS = gl.constexpr(8)  # flags a row of one owner: its boundary tasks
 ROUTED_KIND = gl.constexpr(1)  # red2 kind of the routed local sum
 
 
-def front_stages(base: int, plan_base: int, rows: int) -> tuple[Stage, ...]:
+def _owner_tasks(rows: int, owners: int) -> int:
+    if owners not in (1, 2):
+        raise ValueError(f"1 or 2 owners a task, got {owners}")
+    return int(WORLD) * rows // owners
+
+
+def front_stages(
+    base: int, plan_base: int, rows: int, owners: int
+) -> tuple[Stage, ...]:
     """xcopy and rcopy of ``rows`` token rows, task 0 of each on CTA
-    ``base``, and rplan's one task on CTA ``plan_base``."""
+    ``base``, ``owners`` owner ranks an xcopy task (1 or 2), and rplan's one
+    task on CTA ``plan_base``."""
     return (
-        Stage("xcopy", int(WORLD) * rows, base, reads=("xin", "xflag"), writes=()),
+        Stage(
+            "xcopy",
+            _owner_tasks(rows, owners),
+            base,
+            reads=("xin", "xflag"),
+            writes=(),
+        ),
         Stage("rcopy", rows, base, reads=("route",), writes=()),
         Stage("rplan", 1, plan_base, reads=("route",), writes=()),
     )
@@ -85,30 +102,42 @@ def back_stages(base: int, rows: int) -> tuple[Stage, ...]:
     return (Stage("rsum", int(WORLD) * rows, base, writes=("red2",)),)
 
 
+@gluon.constexpr_function
+def owners_per_task(plan, name):
+    """Owner ranks a task of stage ``name`` (of ``WORLD`` a row) serves."""
+    return WORLD * plan.plan.rows // plan.plan.stage(name).tasks
+
+
 @gluon.jit
-def copy_published(mb, task, out, WORDS: gl.constexpr, FLAGS: gl.constexpr):
-    """Task ``task``: owner rank ``task % 8``'s 1024 columns of row ``task //
-    8``, published as BF16 words in ``WORDS`` with 8 flags an owner in
-    ``FLAGS``, into ``out`` (BF16 ``[rows, 8192]``)."""
-    row, owner, _ = schedule.row_task(mb.plan, task, WORLD)
+def copy_published(
+    mb, task, out, WORDS: gl.constexpr, FLAGS: gl.constexpr, OWNERS: gl.constexpr
+):
+    """Task ``task``: its ``OWNERS`` owner ranks' 1024 columns each of row
+    ``task // (8 / OWNERS)`` (owners ``OWNERS * (task % (8 / OWNERS)) ..``),
+    published as BF16 words in ``WORDS`` with 8 flags an owner in ``FLAGS``,
+    into ``out`` (BF16 ``[rows, 8192]``)."""
+    row, first, _ = schedule.row_task(mb.plan, task, WORLD // OWNERS)
     mb = mb.row(row)
     nw: gl.constexpr = gl.num_warps()
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
-    mb.poll_flags(FLAGS, owner * TASKS + gl.arange(0, TASKS, lanes))
+    # The task's owners' flags in one poll.
+    mb.poll_flags(FLAGS, first * OWNERS * TASKS + gl.arange(0, OWNERS * TASKS, lanes))
     # No word load may issue before every wave's poll returned.
     gl.barrier()
     wl: gl.constexpr = gl.BlockedLayout([OWNED // 2 // (64 * nw)], [64], [nw], [0])
     j = gl.arange(0, OWNED // 2, wl)
-    words = mb.load_words(WORDS, owner * (OWNED // 2) + j)
     words_out = out.to(gl.pointer_type(gl.int32), bitcast=True)
-    gl.store(words_out + row * (HIDDEN // 2) + owner * (OWNED // 2) + j, words)
+    for k in gl.static_range(OWNERS):
+        owner = first * OWNERS + k
+        words = mb.load_words(WORDS, owner * (OWNED // 2) + j)
+        gl.store(words_out + row * (HIDDEN // 2) + owner * (OWNED // 2) + j, words)
 
 
 @gluon.jit
 def xcopy_stage(mb, task, x_out, STAGE: gl.constexpr):
     """Task ``task`` of xcopy (see the module docstring)."""
     mb.stamp(STAGE, trace.START)
-    copy_published(mb, task, x_out, "xin", "xflag")
+    copy_published(mb, task, x_out, "xin", "xflag", owners_per_task(mb.plan, STAGE))
     mb.stamp(STAGE, trace.END)
 
 
@@ -123,6 +152,13 @@ def rcopy_stage(mb, task, topk_ids, topk_weights, STAGE: gl.constexpr):
     gl.store(topk_ids + task * TOP_K + k, ids.to(gl.int64))
     gl.store(topk_weights + task * TOP_K + k, weights.to(gl.float32, bitcast=True))
     mb.stamp(STAGE, trace.END)
+
+
+@gluon.constexpr_function
+def _route_regs(block_routes, num_warps):
+    """Routes a thread holds in rplan's hit matrix: ``block_routes`` over
+    the lane pairs and the waves."""
+    return max(1, block_routes // (2 * num_warps))
 
 
 @gluon.constexpr_function
@@ -160,8 +196,13 @@ def rplan_stage(
     ROUTES: gl.constexpr = ROWS * TOP_K
     BLOCK_R: gl.constexpr = _route_block(ROUTES)
     # [route, local expert] hits: the 32 experts along the lanes, the routes
-    # over the lane pairs and the waves.
-    hl: gl.constexpr = gl.BlockedLayout([1, 1], [2, 32], [nw, 1], [1, 0])
+    # over the lane pairs and the waves, consecutive routes in each thread's
+    # registers. The scan along the routes then runs once over the registers,
+    # the lane pairs and the waves; routes strided over the threads would
+    # make it a chain of one cross-wave scan a register.
+    hl: gl.constexpr = gl.BlockedLayout(
+        [_route_regs(BLOCK_R, nw), 1], [2, 32], [nw, 1], [1, 0]
+    )
     q = gl.arange(0, BLOCK_R, gl.SliceLayout(1, hl))
     # Route q is slot q % 8 of row q // 8's route; routes past the launch's
     # poll its last row again (the padding of Mailbox.row_offset).
@@ -169,6 +210,7 @@ def rplan_stage(
     ids = mb.poll_pairs(
         (row * schedule.row_pairs(mb.plan) + mb.pairs("route", q % TOP_K),)
     )[0]
+    mb.stamp(STAGE, trace.READY)
     expert = ids - RANK * LOCAL_EXPERTS
     local = (q < ROUTES) & (expert >= 0) & (expert < LOCAL_EXPERTS)
     el: gl.constexpr = gl.SliceLayout(0, hl)
@@ -187,6 +229,7 @@ def rplan_stage(
     # before it.
     starts = gl.convert_layout(starts, el)
     entry = gl.sum((gl.cumsum(hits, 0) - hits + starts[None, :]) * hits, 1)
+    mb.stamp(STAGE, trace.COMPUTED)
     gl.store(sorted_routes + entry, q, mask=local)
     mb.stamp(STAGE, trace.END)
 
@@ -274,6 +317,7 @@ __all__ = [
     "back_stages",
     "copy_published",
     "front_stages",
+    "owners_per_task",
     "rcopy_stage",
     "rplan_stage",
     "rsum_stage",

@@ -94,8 +94,9 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
 GRID = 256
 WAVES = 8
 # The most rows of the split's launches (the served op): eight requests of a
-# DSpark-6 verify (7 tokens each). Stages of 8 tasks a row run in rounds past
-# 32 rows, and the GEMV stages' MFMA rows are the rows themselves past 16.
+# DSpark-6 verify (7 tokens each). Past 32 rows a task of the stages of 8
+# column blocks or owners a row runs two of them (:func:`_blocks`), and past
+# 16 the GEMV stages' MFMA rows are the rows themselves.
 MAX_ROWS = 56
 # The most rows of the single launch: its in-launch expert stages serve at
 # most 16 (experts.MAX_ROWS).
@@ -192,18 +193,26 @@ def _plan(
     )
 
 
+def _blocks(rows: int) -> int:
+    """Column blocks (or owner ranks) a task of the boundaries and the
+    copies, which split a row in 8: one, or two past 32 rows, so they run in
+    one round of tasks and a row's blocks share one exchange. A block's
+    arithmetic is the same either way."""
+    return 1 if int(WORLD) * rows <= GRID else 2
+
+
 def _attn_stages(rows: int) -> tuple[Stage, ...]:
     return (
         oproj.stages(BASES["oproj"])
-        + attn_boundary.stages({"bnd": BASES["bnd"]}, rows)
+        + attn_boundary.stages({"bnd": BASES["bnd"]}, rows, _blocks(rows))
         + route.stages(BASES["router"], BASES["topk"], rows)
     )
 
 
 def _back_stages(rows: int) -> tuple[Stage, ...]:
-    return ffn_boundary.stages({"fb": BASES["fb"]}, rows) + ffn_boundary.xout_stages(
-        BASES["xout"], rows
-    )
+    return ffn_boundary.stages(
+        {"fb": BASES["fb"]}, rows, _blocks(rows)
+    ) + ffn_boundary.xout_stages(BASES["xout"], rows, _blocks(rows))
 
 
 # A plan is immutable; the launcher asks for it on every launch.
@@ -256,7 +265,7 @@ def front_plan(
     stages = (
         _attn_stages(rows)
         + up_stages
-        + handoff.front_stages(BASES["copy"], BASES["rplan"], rows)
+        + handoff.front_stages(BASES["copy"], BASES["rplan"], rows, _blocks(rows))
     )
     return _plan(
         stages, rows, chain, check_parity, False, (), poll_check, poll_timeout_shift
@@ -336,10 +345,11 @@ def gluon_ergo_layer_gfx950(
     ``tile_ends``; :mod:`handoff`).
     ``code_offset``, ``code_quads``: this binary's ``code_warm.text_range``.
 
-    The stages of 8 tasks a row (the boundaries, the copies and rsum) run
-    in rounds past 32 rows: a CTA runs its tasks ``task + i * GRID`` one
-    after another. A task's polls wait only on tasks of its own round or an
-    earlier stage, so the rounds keep the plan's deadlock freedom.
+    A stage of more tasks than CTAs (rsum past 32 rows) runs in rounds: a CTA
+    runs its tasks ``task + i * GRID`` one after another. rsum polls nothing,
+    so its rounds keep the plan's deadlock freedom. (rsum keeps one owner a
+    task: two owners a task, each route's norm computed once, measured
+    slower at 56 rows.)
     """
     G: gl.constexpr = schedule.grid(PLAN)
     table = trace.allocate(trace_buf)
@@ -370,10 +380,10 @@ def gluon_ergo_layer_gfx950(
         task, active = schedule.stage_task(PLAN, "oproj")
         if active:
             oproj.oproj_stage(mb, task, w_o, z, RANK, "oproj")
-        task, rounds = schedule.stage_rounds(PLAN, "bnd1")
-        for i in range(rounds):
+        task, active = schedule.stage_task(PLAN, "bnd1")
+        if active:
             attn_boundary.boundary_stages(
-                mb, task + i * G, h, post_gain, branch_coef, stream_coef, ffn_gain, RANK
+                mb, task, h, post_gain, branch_coef, stream_coef, ffn_gain, RANK
             )
         w_router, router_bias = route_ops
         task, active = schedule.stage_task(PLAN, "router")
@@ -399,9 +409,9 @@ def gluon_ergo_layer_gfx950(
         experts.down_stage(mb, w_down_e, s_down_e, RANK)
         experts.combine_stage(mb, expert_gain, RANK)
     if schedule.has_stage(PLAN, "xcopy"):
-        task, rounds = schedule.stage_rounds(PLAN, "xcopy")
-        for i in range(rounds):
-            handoff.xcopy_stage(mb, task + i * G, x_out, "xcopy")
+        task, active = schedule.stage_task(PLAN, "xcopy")
+        if active:
+            handoff.xcopy_stage(mb, task, x_out, "xcopy")
         task, active = schedule.stage_task(PLAN, "rcopy")
         if active:
             handoff.rcopy_stage(mb, task, topk_ids, topk_weights, "rcopy")
@@ -433,11 +443,11 @@ def gluon_ergo_layer_gfx950(
         h_out, shared_gain, post_gain2, branch_coef2, stream_coef2, next_gain, a_out = (
             ffn_ops
         )
-        task, rounds = schedule.stage_rounds(PLAN, "fb1")
-        for i in range(rounds):
+        task, active = schedule.stage_task(PLAN, "fb1")
+        if active:
             ffn_boundary.boundary_stages(
                 mb,
-                task + i * G,
+                task,
                 h_out,
                 shared_gain,
                 post_gain2,
@@ -446,9 +456,9 @@ def gluon_ergo_layer_gfx950(
                 next_gain,
                 RANK,
             )
-        task, rounds = schedule.stage_rounds(PLAN, "xout")
-        for i in range(rounds):
-            ffn_boundary.xout_stage(mb, task + i * G, a_out, "xout")
+        task, active = schedule.stage_task(PLAN, "xout")
+        if active:
+            ffn_boundary.xout_stage(mb, task, a_out, "xout")
     trace.flush(table, trace_buf)
 
 
