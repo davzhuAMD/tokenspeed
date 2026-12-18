@@ -587,6 +587,7 @@ if platform.is_amd:
             B,
             torch.float32,
             counters=counters,
+            relu2=False,
             out=out,
             warm_variants=is_warming_up(),
         )
@@ -640,9 +641,14 @@ if platform.is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={"mnk_problem_filter": frozenset({_supports_mm_a16w16_decode})},
+        features={"relu2_epilogue"},
     )
     def gluon_mm_a16w16_decode_gfx950(
-        x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        relu2: bool = False,
     ) -> torch.Tensor:
         """``x @ weight.T`` for the measured K3 decode shapes (M >= 2).
 
@@ -650,6 +656,9 @@ if platform.is_amd:
             x: ``[M, K]`` contiguous bf16 activation.
             weight: ``[N, K]`` contiguous bf16 weight.
             out: optional ``[M, N]`` destination.
+            relu2: Store ``relu(x @ weight.T) ** 2`` instead (feature
+                ``relu2_epilogue``; ``mv(activation="relu2")`` passes it),
+                bitwise the product followed by ``activation.relu2``.
 
         Returns:
             ``[M, N]`` output in ``x``'s dtype.
@@ -664,6 +673,7 @@ if platform.is_amd:
             weight,
             x.dtype,
             counters=counters,
+            relu2=relu2,
             out=out,
             warm_variants=is_warming_up(),
         )
@@ -688,9 +698,14 @@ if platform.is_amd:
             "operands_aligned_16": frozenset({True}),
             "out_aligned_16": frozenset({True}),
         },
+        features={"relu2_epilogue"},
     )
     def gluon_mm_a16w16_skinny_gfx950(
-        x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        relu2: bool = False,
     ) -> torch.Tensor:
         """``x @ weight.T`` for the skinny GEMM's measured shapes and rows.
 
@@ -701,11 +716,14 @@ if platform.is_amd:
             weight: ``[N, K]`` contiguous bf16 weight, 16-byte aligned.
             out: optional ``[M, N]`` destination, contiguous and 16-byte
                 aligned.
+            relu2: Store ``relu(x @ weight.T) ** 2`` instead (feature
+                ``relu2_epilogue``; ``mv(activation="relu2")`` passes it),
+                bitwise the product followed by ``activation.relu2``.
 
         Returns:
             ``[M, N]`` output in ``x``'s dtype.
         """
-        return _mm_a16w16_skinny_impl(x, weight, out=out)
+        return _mm_a16w16_skinny_impl(x, weight, relu2=relu2, out=out)
 
     @register_kernel(
         "gemm",
@@ -793,7 +811,7 @@ if platform.is_amd:
             device=hidden_states.device,
         )
         return _mm_a16w16_decode_impl(
-            hidden_states, weight, torch.float32, counters=counters
+            hidden_states, weight, torch.float32, counters=counters, relu2=False
         )
 
     @register_kernel(

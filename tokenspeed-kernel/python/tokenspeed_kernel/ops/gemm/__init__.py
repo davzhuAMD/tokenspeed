@@ -31,6 +31,7 @@ from typing import Any, Literal
 
 import torch
 from tokenspeed_kernel.compile_monitor import is_serving
+from tokenspeed_kernel.ops.activation import relu2
 from tokenspeed_kernel.ops.gemm._cute_dsl.nvfp4_gemm_swiglu_layout import (
     interleave_linear_and_gate,
     swizzle_blockscale_2d,
@@ -917,6 +918,48 @@ def prepare_fp8_channel_weight(
     return codes, scales.view(-1)
 
 
+# The output activations mm and mv apply: in the epilogue of a selected kernel
+# with the "<name>_epilogue" feature, else as a launch after the GEMM.
+_GEMM_ACTIVATIONS = ("relu2",)
+
+
+def _check_gemm_activation(
+    activation: str | None,
+    *,
+    quant: str | None,
+    scaled: bool,
+    bias: torch.Tensor | None,
+    prepacked_scales: bool,
+) -> None:
+    """Reject an output activation on a GEMM that rounds elsewhere first.
+
+    The activation reads the product rounded to the output dtype; scales,
+    bias and quantized operands would add rounding points its fused and
+    separate forms do not share.
+    """
+    if activation is None:
+        return
+    if activation not in _GEMM_ACTIVATIONS:
+        raise ValueError(
+            f"unknown GEMM activation {activation!r}; expected one of "
+            f"{_GEMM_ACTIVATIONS}"
+        )
+    if quant not in (None, "none") or scaled or bias is not None or prepacked_scales:
+        raise ValueError(
+            f"GEMM activation {activation!r} takes dense unscaled operands "
+            "without bias"
+        )
+
+
+def _apply_gemm_activation(
+    output: torch.Tensor, activation: str | None
+) -> torch.Tensor:
+    """Apply ``activation`` in place to a GEMM output its kernel did not."""
+    if activation is None:
+        return output
+    return relu2(output, output, fp8_scale=None)
+
+
 def mm(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -934,6 +977,7 @@ def mm(
     solution: str | None = None,
     prepacked_scales: bool = False,
     shuffled_B_scales: torch.Tensor | None = None,
+    activation: str | None = None,
 ) -> torch.Tensor:
     """Dense matrix multiply with automatic kernel selection.
 
@@ -983,7 +1027,21 @@ def mm(
         shuffled_B_scales: Optional ``prepare_shuffled_mxfp8_weight_scales``
             copy of the canonical ``B_scales``. The native gfx950 MXFP8 GEMM
             reads it instead; other kernels ignore it.
+        activation: ``"relu2"`` returns ``relu(A @ B.T) ** 2``: the product
+            rounded to the output dtype, its positive part squared in FP32
+            and rounded once, bitwise ``activation.relu2`` of the plain
+            result. A selected kernel with the ``relu2_epilogue`` feature
+            applies it in its epilogue (one launch); otherwise ``relu2`` runs
+            after the GEMM. Dense, unscaled operands without bias only.
+            None returns the product.
     """
+    _check_gemm_activation(
+        activation,
+        quant=quant,
+        scaled=A_scales is not None or B_scales is not None or alpha is not None,
+        bias=bias,
+        prepacked_scales=prepacked_scales,
+    )
     if plan is not None and prepacked_scales:
         raise ValueError("A GEMM plan cannot use prepacked online quantization")
     if (
@@ -1105,7 +1163,8 @@ def mm(
                     **shape_params,
                     has_out=out is not None,
                 ):
-                    return run_npu_m128_wnz_gemm(A, B, wnz_ops, bias=bias, out=out)
+                    output = run_npu_m128_wnz_gemm(A, B, wnz_ops, bias=bias, out=out)
+                return _apply_gemm_activation(output, activation)
         # Row-parallel layers add bias only on rank 0. All ranks must expose
         # the same bias-free tuning branch for FI's timing collectives, even
         # when this rank's actual GEMM retains the generic biased path.
@@ -1137,7 +1196,8 @@ def mm(
                 **shape_params,
                 has_out=out is not None,
             ):
-                return flashinfer_bf16_gemm(A, B, out)
+                output = flashinfer_bf16_gemm(A, B, out)
+            return _apply_gemm_activation(output, activation)
         # Decode rows on small weights take one pinned TGV tile on SM100/103/107
         # under PDL (README "Decode GEMMs on small weights"). Like the joint
         # path, only before serving: CUDA graphs captured at startup keep the
@@ -1167,9 +1227,10 @@ def mm(
                 **shape_params,
                 has_out=out is not None,
             ):
-                return flashinfer_tgv_decode_gemm(A, B, out, tgv_tactic)
+                output = flashinfer_tgv_decode_gemm(A, B, out, tgv_tactic)
+            return _apply_gemm_activation(output, activation)
         if bias is None and not small_n and _use_mv(A, B, out):
-            return mv(A, B, out)
+            return mv(A, B, out, activation=activation)
 
     traits = _mm_traits(
         A,
@@ -1283,7 +1344,7 @@ def mm(
             output.add_(bias.to(dtype=output.dtype))
         else:
             output = output + bias.to(dtype=output.dtype)
-    return output
+    return _apply_gemm_activation(output, activation)
 
 
 def bmm(
@@ -2595,12 +2656,24 @@ def _use_mv(
     )
 
 
+def _mv_fuses_relu2(impl) -> bool:
+    """Whether a selected ``gemm.mv`` kernel applies ``relu2`` itself."""
+    registry = KernelRegistry.get()
+    return any(
+        registry.get_impl(spec.name) is impl
+        for spec in registry.get_for_operator(
+            "gemm", "mv", features=frozenset({"relu2_epilogue"})
+        )
+    )
+
+
 def mv(
     x: torch.Tensor,
     weight: torch.Tensor,
     out: torch.Tensor | None = None,
     *,
     weight_split: torch.Tensor | None = None,
+    activation: str | None = None,
 ) -> torch.Tensor:
     """``x @ weight.T`` through joint FI tuning or the ordinary registry fallback.
 
@@ -2617,11 +2690,16 @@ def mv(
         out: optional ``[M, N]`` destination in the promoted dtype.
         weight_split: the weight's :func:`mv_weight_split`, for an
             FP32 weight; ``None`` keeps the kernels that read ``weight``.
+        activation: As for :func:`mm`: ``"relu2"`` returns the squared ReLU
+            of the rounded product, in the epilogue of a kernel with the
+            ``relu2_epilogue`` feature or after the GEMM; None the product.
 
     Returns:
         ``[M, N]`` output in the promoted dtype of ``x`` and ``weight``.
     """
-
+    _check_gemm_activation(
+        activation, quant=None, scaled=False, bias=None, prepacked_scales=False
+    )
     expected = (x.shape[0], weight.shape[0])
     if out is not None:
         if (
@@ -2632,7 +2710,7 @@ def mv(
         ):
             raise ValueError(f"out must match x and have shape {expected}")
         if not out.is_contiguous():
-            return torch_decode_gemv(x, weight, out)
+            return _apply_gemm_activation(torch_decode_gemv(x, weight, out), activation)
 
     autotune_bf16_gemm(x, weight)
     if (
@@ -2641,10 +2719,12 @@ def mv(
     ):
         # Serving never compiles: FI keys runners on the row count, rowcta may be cold.
         if is_serving():
-            return torch_decode_gemv(x, weight, out)
-        return flashinfer_bf16_gemm(x, weight, out)
+            output = torch_decode_gemv(x, weight, out)
+        else:
+            output = flashinfer_bf16_gemm(x, weight, out)
+        return _apply_gemm_activation(output, activation)
     if not x.is_contiguous() or not weight.is_contiguous():
-        return torch_decode_gemv(x, weight, out)
+        return _apply_gemm_activation(torch_decode_gemv(x, weight, out), activation)
     impl = _select_mv(
         x.shape[0],
         weight.shape[0],
@@ -2656,8 +2736,10 @@ def mv(
         *_mv_alignment(x, weight, out),
     )
     if impl is triton_bf16x3_gemm_fp32:
-        return impl(x, weight_split, out)
-    return impl(x, weight, out)
+        return _apply_gemm_activation(impl(x, weight_split, out), activation)
+    if activation == "relu2" and _mv_fuses_relu2(impl):
+        return impl(x, weight, out, relu2=True)
+    return _apply_gemm_activation(impl(x, weight, out), activation)
 
 
 def mv_weight_split(weight: torch.Tensor) -> torch.Tensor | None:
@@ -5021,7 +5103,12 @@ def kimi3_router_projection(
         )
         # FP32 accumulate and FP32 store, matching the other router paths.
         return launch_gluon_mm_a16w16_decode_gfx950(
-            hidden_states, weight, torch.float32, counters=counters, out=out
+            hidden_states,
+            weight,
+            torch.float32,
+            counters=counters,
+            relu2=False,
+            out=out,
         )
     if solution == "cuda":
         if not specialized:

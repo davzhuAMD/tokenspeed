@@ -634,6 +634,31 @@ def test_mlp_squared_relu_matches_unfused_activation():
     torch.testing.assert_close(got, want, atol=0, rtol=0)
 
 
+# The TP8 shared expert (8192 -> 1024 channels a rank) at Ergo's decode rows:
+# on gfx950 its up projection squares in the GEMM's epilogue at 7, 56 and 448
+# rows and keeps the separate relu2 launch at 224.
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("rows", [7, 56, 224, 448])
+def test_shared_expert_squared_relu_matches_unfused_activation(rows: int):
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+    from tokenspeed.runtime.models.ergo import ErgoMLP
+
+    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+        mlp = ErgoMLP(8192, 1024, Mapping(rank=0, world_size=1), "shared")
+    rng = torch.Generator(device="cuda").manual_seed(rows)
+    for linear in (mlp.up, mlp.down):
+        linear.weight.data.copy_(
+            torch.randn(linear.weight.shape, generator=rng, device="cuda") / 64
+        )
+    x = torch.randn(rows, 8192, generator=rng, device="cuda").bfloat16()
+    with torch.inference_mode():
+        want = mlp.up(x)[0].relu().square()
+        got = mlp.up_relu2(x)
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
+        torch.testing.assert_close(mlp(x), mlp.down(want)[0], atol=0, rtol=0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_tp_down_projection_writes_into_all_reduce_memory(monkeypatch):
     from tokenspeed.runtime.distributed.comm_backend import registry

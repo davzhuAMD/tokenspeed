@@ -80,7 +80,9 @@ def _decode(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         dtype=torch.int32,
         device=a.device,
     )
-    return launch_gluon_mm_a16w16_decode_gfx950(a, b, torch.bfloat16, counters=counters)
+    return launch_gluon_mm_a16w16_decode_gfx950(
+        a, b, torch.bfloat16, counters=counters, relu2=False
+    )
 
 
 @pytest.fixture(scope="module")

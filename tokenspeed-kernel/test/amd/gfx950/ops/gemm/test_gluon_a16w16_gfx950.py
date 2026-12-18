@@ -418,7 +418,7 @@ def _decode(a, b, out_dtype, out=None):
         device=a.device,
     )
     return launch_gluon_mm_a16w16_decode_gfx950(
-        a, b, out_dtype, counters=counters, out=out
+        a, b, out_dtype, counters=counters, relu2=False, out=out
     )
 
 
@@ -719,7 +719,14 @@ def test_decode_gemm_row_tail_matches_reference(n, k, config, m) -> None:
         out = torch.full((m + 64, n), float("nan"), device="cuda", dtype=torch.bfloat16)
         # Both weight cache hints: one row tile reads the weight once.
         _launch_decode_config(
-            a, b, out[:m], counters, config, m <= rows_per_tile, warm=False
+            a,
+            b,
+            out[:m],
+            counters,
+            config,
+            m <= rows_per_tile,
+            relu2=False,
+            warm=False,
         )
         torch.testing.assert_close(
             out[:m], _decode_reference(a, b, torch.bfloat16), atol=1e-4, rtol=_RTOL
@@ -754,7 +761,7 @@ def test_decode_gemm_warmup_compiles_every_row_bucket(n: int, k: int) -> None:
     assert_warmup_covers(
         (gluon_mm_a16w16_medium_gfx950,),
         lambda: launch_gluon_mm_a16w16_decode_gfx950(
-            a, b, torch.bfloat16, counters=counters, warm_variants=True
+            a, b, torch.bfloat16, counters=counters, relu2=False, warm_variants=True
         ),
         run,
         (2, 6, 7, 12, 14, 16, 20, 27, 32, 40, 48, 61, 64),
@@ -825,7 +832,7 @@ def test_derived_decode_configs_launch_on_other_shapes_and_cu_counts(
         a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
         out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
         _launch_decode_config(
-            a, b, out, counters, config, bucket <= block_m, warm=False
+            a, b, out, counters, config, bucket <= block_m, relu2=False, warm=False
         )
         torch.testing.assert_close(
             out, _decode_reference(a, b, torch.bfloat16), atol=1e-4, rtol=_RTOL
@@ -1371,7 +1378,11 @@ def test_column_shard_equals_the_replicated_decode_gemm_columns(m: int) -> None:
     b = torch.randn((8192, 4096), device="cuda", dtype=torch.bfloat16) * 0.25
     assert supports_gluon_mm_a16w16_column_shard_gfx950(m, 8192, 1024, 4096)
     full = launch_gluon_mm_a16w16_decode_gfx950(
-        a, b, torch.bfloat16, counters=torch.zeros(1, dtype=torch.int32, device="cuda")
+        a,
+        b,
+        torch.bfloat16,
+        counters=torch.zeros(1, dtype=torch.int32, device="cuda"),
+        relu2=False,
     )
     for shard in (0, 5):
         out = torch.empty(m, 1024, dtype=torch.bfloat16, device="cuda")
@@ -1414,7 +1425,7 @@ def _skinny_problem(rows: int = _SKINNY_LAST_M):
 
 
 def _skinny(a, weight, out=None):
-    return launch_gluon_mm_a16w16_skinny_gfx950(a, weight, out=out)
+    return launch_gluon_mm_a16w16_skinny_gfx950(a, weight, relu2=False, out=out)
 
 
 def _off_by_one(rows: int, columns: int) -> torch.Tensor:
@@ -1656,8 +1667,9 @@ def test_skinny_gemm_warmup_compiles_every_binary_from_any_row_count():
     """A GEMM on the weight inside kernel_warmup compiles every skinny binary.
 
     Startup warmup need not run a row count the skinny GEMM takes: that GEMM
-    compiles both row tiles and the reduce, and then no row count of the
-    measured range compiles either kernel."""
+    compiles both row tiles and the reduce with and without its relu2
+    epilogue, and then no row count of the measured range compiles either
+    kernel."""
     a, weight = _skinny_problem()
     kernels = (gluon_mm_a16w16_skinny_gfx950, gluon_mm_a16w16_skinny_reduce_gfx950)
     below = a[: _SKINNY_FIRST_M - 1].contiguous()
@@ -1691,7 +1703,7 @@ def test_skinny_gemm_warmup_compiles_every_binary_from_any_row_count():
         range(_SKINNY_FIRST_M, _SKINNY_LAST_M + 1),
     )
     assert len(compiled_kernels(gluon_mm_a16w16_skinny_gfx950)) == 2
-    assert len(compiled_kernels(gluon_mm_a16w16_skinny_reduce_gfx950)) == 1
+    assert len(compiled_kernels(gluon_mm_a16w16_skinny_reduce_gfx950)) == 2
 
 
 def test_skinny_gemm_binaries_do_not_depend_on_where_the_tensors_live():
@@ -1728,7 +1740,8 @@ def test_skinny_gemm_binaries_do_not_depend_on_where_the_tensors_live():
 
     assert_warmup_covers(kernels, warm, run, _SKINNY_ROWS)
     assert len(compiled_kernels(gluon_mm_a16w16_skinny_gfx950)) == 2
-    assert len(compiled_kernels(gluon_mm_a16w16_skinny_reduce_gfx950)) == 1
+    # The plain reduce and the relu2 epilogue's.
+    assert len(compiled_kernels(gluon_mm_a16w16_skinny_reduce_gfx950)) == 2
 
 
 @pytest.mark.parametrize("m", [33, 128])

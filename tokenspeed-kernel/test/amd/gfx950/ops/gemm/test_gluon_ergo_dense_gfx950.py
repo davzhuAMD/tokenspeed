@@ -80,7 +80,9 @@ def _decode(a, b, out_dtype):
         dtype=torch.int32,
         device=a.device,
     )
-    return launch_gluon_mm_a16w16_decode_gfx950(a, b, out_dtype, counters=counters)
+    return launch_gluon_mm_a16w16_decode_gfx950(
+        a, b, out_dtype, counters=counters, relu2=False
+    )
 
 
 @pytest.mark.parametrize("n,k,out_dtype,rows", _ERGO_ROWS)

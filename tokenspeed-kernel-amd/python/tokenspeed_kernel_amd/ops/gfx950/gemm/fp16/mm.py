@@ -611,6 +611,14 @@ def gluon_mm_a16w16_splitk_reduce_gfx950(
     )
 
 
+@gluon.jit
+def _relu2_of_rounded(acc, dtype: gl.constexpr):
+    """``relu(acc) ** 2`` of the FP32 ``acc`` rounded to ``dtype`` first,
+    squared in FP32; the caller's store rounds the square once."""
+    positive = gl.maximum(acc.to(dtype).to(gl.float32), 0.0)
+    return positive * positive
+
+
 @gluon.jit(launch_metadata=_dense16_mediumm_launch_metadata, do_not_specialize=("M",))
 def gluon_mm_a16w16_medium_gfx950(
     a_ptr,
@@ -659,6 +667,7 @@ def gluon_mm_a16w16_medium_gfx950(
     GATE: gl.constexpr = False,
     TAIL_M: gl.constexpr = 0,
     COUNTER_STRIDE: gl.constexpr = 1,
+    RELU2: gl.constexpr = False,
 ):
     """MFMA/LDS dense16 GEMM for selected M <= 128 decode and middle-M tiles.
 
@@ -669,6 +678,10 @@ def gluon_mm_a16w16_medium_gfx950(
     ``GATE`` stores ``round(C) * sigmoid(gate)`` with the gate read at
     ``gate_ptr + row * stride_gate_m + group * STRIDE_GATE_G + column``; C is
     rounded to its dtype first, as an unfused GEMM followed by the gate is.
+
+    ``RELU2`` stores ``relu(round(C)) ** 2``: C rounded to its dtype, its
+    positive part squared in FP32 and rounded once, as an unfused GEMM
+    followed by ``activation.relu2`` is.
 
     ``QUANT_OUT`` stores C as group-32 E4M3 codes of the BF16-rounded result
     (requires BLOCK_N % 32 == 0) and their UE8M0 scales at
@@ -1288,6 +1301,14 @@ def gluon_mm_a16w16_medium_gfx950(
             mask=c_mask,
             other=0.0,
         )
+    if RELU2:
+        gl.static_assert(
+            not ADD3 and not GATE and not QUANT_OUT,
+            "squared-ReLU GEMM takes none of ADD3, GATE or QUANT_OUT",
+        )
+        acc_store = _relu2_of_rounded(acc_store, c_ptr.dtype.element_ty)
+        if TAIL_M > 0:
+            acc_t = _relu2_of_rounded(acc_t, c_ptr.dtype.element_ty)
     if GATE:
         gl.static_assert(
             not ADD3 and not QUANT_OUT, "gated GEMM takes neither ADD3 nor QUANT_OUT"
@@ -2364,13 +2385,15 @@ def _launch_decode_config(
     counters: torch.Tensor | None,
     config: tuple[int, int, int, int, int, int, int, int],
     weight_nt: bool,
+    relu2: bool,
     warm: bool,
 ) -> None:
     """Launch the decode GEMM ``C = A @ B.T`` with one config.
 
     ``weight_nt`` copies the weight non-temporally (see ``_decode_weight_nt``).
-    With ``warm`` it only compiles that config's binary, and ``counters`` is
-    unused.
+    ``relu2`` stores ``relu(C) ** 2`` of the rounded product instead (the
+    kernel's ``RELU2`` epilogue). With ``warm`` it only compiles that config's
+    binary, and ``counters`` is unused.
     """
     M, K = A.shape
     N = B.shape[0]
@@ -2431,6 +2454,7 @@ def _launch_decode_config(
         NUM_XCDS=num_xcds,
         WEIGHT_NT=weight_nt,
         COUNTER_STRIDE=SPLITK_COUNTER_STRIDE,
+        RELU2=relu2,
         num_warps=warps_m * warps_n,
         **extern_compile_options(),
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
@@ -2449,6 +2473,7 @@ def launch_gluon_mm_a16w16_decode_gfx950(
     out_dtype: torch.dtype,
     *,
     counters: torch.Tensor,
+    relu2: bool,
     out: torch.Tensor | None = None,
     warm_variants: bool = False,
 ) -> torch.Tensor:
@@ -2465,6 +2490,10 @@ def launch_gluon_mm_a16w16_decode_gfx950(
         counters: Zeroed int32 split-K arrival counters, at least
             ``gluon_mm_a16w16_decode_num_counters_gfx950(M, N, K)`` of them;
             the launch leaves them zeroed (see ``splitk.py``).
+        relu2: Store ``relu(A @ B.T) ** 2`` instead, bitwise the GEMM followed
+            by ``activation.relu2``: the product rounded to ``out_dtype``, its
+            positive part squared in FP32 and rounded once. The tiling and
+            summation order are the plain GEMM's.
         out: Optional ``[M, N]`` destination with unit inner stride.
         warm_variants: Also compile the configs (measured or derived) of
             every other configured row bucket for this ``(N, K)``, for
@@ -2509,8 +2538,10 @@ def launch_gluon_mm_a16w16_decode_gfx950(
     if warm_variants:
         for other, other_nt in _decode_variants(N, K):
             if (other, other_nt) != (config, weight_nt):
-                _launch_decode_config(A, B, C, None, other, other_nt, warm=True)
-    _launch_decode_config(A, B, C, counters, config, weight_nt, warm=False)
+                _launch_decode_config(
+                    A, B, C, None, other, other_nt, relu2=relu2, warm=True
+                )
+    _launch_decode_config(A, B, C, counters, config, weight_nt, relu2=relu2, warm=False)
     return C
 
 
@@ -2518,13 +2549,14 @@ def compile_gluon_mm_a16w16_decode_gfx950(B: torch.Tensor) -> None:
     """Compile, without launching, every decode GEMM binary for a weight.
 
     That is one binary per distinct config (and weight cache hint) of the
-    weight's ``[N, K]``, for an output in the weight's dtype. The binaries do
-    not depend on the row count (``M`` is not specialized), but Triton still
-    keys them on the 16-byte alignment of the pointers and strides. They are
-    compiled from fresh contiguous tensors, so they serve any row count of
-    launches whose operands and output rows are 16-byte aligned, as contiguous
-    row slices of these weights' shapes are; a launch with other alignment
-    compiles its own.
+    weight's ``[N, K]``, for an output in the weight's dtype without the
+    ``relu2`` epilogue (a ``relu2`` launch with ``warm_variants`` compiles
+    its own). The binaries do not depend on the row count (``M`` is not
+    specialized), but Triton still keys them on the 16-byte alignment of the
+    pointers and strides. They are compiled from fresh contiguous tensors, so
+    they serve any row count of launches whose operands and output rows are
+    16-byte aligned, as contiguous row slices of these weights' shapes are; a
+    launch with other alignment compiles its own.
 
     Args:
         B: Contiguous ``[N, K]`` fp16/bf16 weight on a GPU with a measured
@@ -2544,7 +2576,7 @@ def compile_gluon_mm_a16w16_decode_gfx950(B: torch.Tensor) -> None:
     A = torch.empty((DECODE_MIN_M, K), dtype=B.dtype, device=B.device)
     C = torch.empty((DECODE_MIN_M, N), dtype=B.dtype, device=B.device)
     for config, weight_nt in variants:
-        _launch_decode_config(A, B, C, None, config, weight_nt, warm=True)
+        _launch_decode_config(A, B, C, None, config, weight_nt, relu2=False, warm=True)
 
 
 def supports_gluon_mm_a16w16_decode_weight_gfx950(N: int, K: int) -> bool:

@@ -422,6 +422,21 @@ retain their semantics; small-M BF16 keeps its existing bound.
 streaming the weight once. Its module docstring records the split-K fold, which
 keeps a row's result independent of the batch, and its PDL order.
 
+## Output activation epilogue
+
+`mm(..., activation="relu2")` (and `mv`) returns `relu(x @ w.T) ** 2` with
+the rounding of the GEMM followed by `activation.relu2`: the product rounded
+to the output dtype, its positive part squared in FP32 and rounded once.
+Selection does not change: `mm` picks the same GEMM it picks without the
+activation. A selected `gemm.mv` kernel with the `relu2_epilogue` feature (the
+gfx950 decode and skinny BF16 GEMMs) squares in its epilogue, one launch;
+any other selection runs `relu2` in place after the GEMM, as `bias` is added
+after kernels without a fused bias. Ergo's shared expert and dense MLP use it
+for their up projection; on gfx950 its TP8 shared up launches once at 5-160
+and 257-512 rows (161-256 rows keep hipBLASLt). Scales, bias and quantized
+operands are rejected, since they would add rounding points the two forms do
+not share.
+
 ## Block-FP8 DeepGEMM
 
 `solution="deepgemm"` selects the appropriate block-FP8 kernel for the GPU.

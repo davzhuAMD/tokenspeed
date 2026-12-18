@@ -25,7 +25,6 @@ from collections.abc import Iterable
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from tokenspeed_kernel.ops.activation import relu2
 from tokenspeed_kernel.ops.attention.prologue import HeadNorm
 from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.residual import rms_norm_gated_residual
@@ -338,12 +337,16 @@ class ErgoMLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        projected, _ = self.up(x)
-        # One launch squares the positive part in FP32 and rounds it to BF16
-        # once, as relu().square() does.
-        activated = relu2(projected, projected, fp8_scale=None)
+        activated = self.up_relu2(x)
         out = _reduction_output(self.down, x.shape[0], activated)
         return self.down(activated, out=out)[0]
+
+    def up_relu2(self, x: torch.Tensor) -> torch.Tensor:
+        """``relu(up(x)) ** 2`` in BF16: the projection rounded to BF16, its
+        positive part squared in FP32 and rounded once, as relu().square()
+        does. Where the selected GEMM has the epilogue (gfx950 decode rows)
+        this is one launch; otherwise ``relu2`` follows the GEMM."""
+        return mm(x, self.up.weight, activation="relu2")
 
 
 class ErgoMoE(nn.Module):
@@ -404,8 +407,7 @@ class ErgoMoE(nn.Module):
             dtype=torch.float32,
             device=x.device,
         )
-        projected, _ = self.shared.up(x)
-        activated = relu2(projected, projected, fp8_scale=None)
+        activated = self.shared.up_relu2(x)
         # The shared expert is BF16, so its down projection is a plain GEMM.
         mm(activated, self.shared.down.weight, out_dtype=torch.float32, out=partials[0])
         self.routed.local_sum(x, partials[1])
