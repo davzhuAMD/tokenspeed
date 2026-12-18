@@ -91,10 +91,19 @@ def _supports_allocator_setting(setting: str) -> bool:
 
 # Pinned-allocator options that choose how a buffer is page-locked; either
 # spelling of the registration switch counts as an explicit choice.
-_HOST_REGISTRATION_OPTIONS = (
+_HOST_REGISTRATION_SWITCHES = (
     "pinned_use_cuda_host_register",
     "pinned_use_hip_host_register",
+)
+_HOST_REGISTRATION_OPTIONS = (
+    *_HOST_REGISTRATION_SWITCHES,
     "pinned_num_register_threads",
+)
+# PyTorch reads the first of these variables that is defined.
+_ALLOCATOR_CONFIG_VARIABLES = (
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "PYTORCH_HIP_ALLOC_CONF",
+    "PYTORCH_ALLOC_CONF",
 )
 # hipHostMalloc page-locks a large buffer serially; malloc plus parallel
 # hipHostRegister is faster, most of all on cloud VMs behind a virtualizing
@@ -111,6 +120,12 @@ ROCM_HOST_REGISTRATION_DEFAULT = (
 # memory is a shared mapping that NUMA balancing skips, so ROCm keeps it while
 # balancing is on.
 NUMA_BALANCING_SYSCTL = "/proc/sys/kernel/numa_balancing"
+# --pinned-host-memory values: who owns the pages behind pinned host buffers.
+PINNED_HOST_MEMORY_OWNERS = ("driver",)
+# ROCr reads this when it initializes. Unset or nonzero, hipHostMalloc maps
+# ordinary pages and registers them with the GPU driver; 0 makes the driver
+# allocate the pages itself (GTT memory).
+ROCR_PAGED_USERPTR_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
 
 
 def numa_balancing_enabled(sysctl_path: str) -> bool:
@@ -211,6 +226,67 @@ def set_process_memory_policy(policy: str) -> None:
         )
 
 
+def set_pinned_host_memory_owner(owner: str) -> None:
+    """Make the GPU driver own the pages of worker processes' pinned buffers.
+
+    On ROCm, ``hipHostMalloc`` (PyTorch's pinned memory, so the retraction
+    snapshot pool and Host L2 too, and communication libraries' host
+    buffers) maps ordinary pages and registers them with the GPU driver.
+    Linux may migrate such pages, for NUMA balancing or when it compacts
+    memory for huge pages, and each migration makes the driver suspend all
+    of the process's GPU queues while it revalidates the range (see
+    ``NUMA_BALANCING_SYSCTL``). Pages the driver allocates itself (GTT
+    memory) never move. They count against the driver's GTT size (about half
+    of system memory by default), come from the GPU's NUMA node whatever the
+    process's memory policy, and cannot be registered for RDMA.
+
+    Processes started afterwards inherit the choice through
+    ``ROCR_PAGED_USERPTR_ENV``. PyTorch must keep allocating pinned buffers
+    with ``hipHostMalloc``: its malloc plus ``hipHostRegister`` path
+    registers ordinary pages again, so ``set_pinned_allocator_default`` adds
+    no registration default afterwards, and an explicit one is refused.
+
+    Args:
+        owner: One of ``PINNED_HOST_MEMORY_OWNERS``.
+
+    Raises:
+        ValueError: For an unknown owner, a PyTorch build without ROCm (CUDA
+            pinned memory always belongs to the driver), a conflicting
+            ``ROCR_PAGED_USERPTR_ENV`` value, or PyTorch host registration
+            switched on in the allocator configuration.
+    """
+    import torch
+
+    if owner not in PINNED_HOST_MEMORY_OWNERS:
+        raise ValueError(
+            f"pinned host memory owner must be one of "
+            f"{list(PINNED_HOST_MEMORY_OWNERS)}, got {owner!r}"
+        )
+    if not torch.version.hip:
+        raise ValueError(
+            "--pinned-host-memory applies to ROCm only: CUDA pinned memory "
+            "always belongs to the driver"
+        )
+    prior = os.environ.get(ROCR_PAGED_USERPTR_ENV)
+    if prior not in (None, "0"):
+        raise ValueError(
+            f"--pinned-host-memory {owner} needs {ROCR_PAGED_USERPTR_ENV}=0, "
+            f"got {prior!r}"
+        )
+    key = next(
+        (name for name in _ALLOCATOR_CONFIG_VARIABLES if name in os.environ), None
+    )
+    if key is not None:
+        for option in os.environ[key].split(","):
+            name, _, value = option.strip().partition(":")
+            if name in _HOST_REGISTRATION_SWITCHES and value.strip() == "True":
+                raise ValueError(
+                    f"--pinned-host-memory {owner} conflicts with {key}'s "
+                    f"{option.strip()}: registered pages can move"
+                )
+    os.environ[ROCR_PAGED_USERPTR_ENV] = "0"
+
+
 def set_pinned_allocator_default() -> None:
     """Default the pinned host allocator for fresh worker processes.
 
@@ -220,22 +296,15 @@ def set_pinned_allocator_default() -> None:
     grammar fill) can hold its ``cudaEventQuery`` for tens of milliseconds.
     On ROCm, buffers are also page-locked by parallel registration
     (``ROCM_HOST_REGISTRATION_DEFAULT``) unless any registration option is
-    set or kernel NUMA balancing is on (see ``NUMA_BALANCING_SYSCTL``). Each
+    set, kernel NUMA balancing is on (see ``NUMA_BALANCING_SYSCTL``), or the
+    GPU driver owns pinned pages (``ROCR_PAGED_USERPTR_ENV`` is 0, see
+    ``set_pinned_host_memory_owner``), which registration would undo. Each
     setting applies only where the native allocator parses it.
     """
     import torch
 
-    # PyTorch reads the first defined variable in this order.
     key = next(
-        (
-            name
-            for name in (
-                "PYTORCH_CUDA_ALLOC_CONF",
-                "PYTORCH_HIP_ALLOC_CONF",
-                "PYTORCH_ALLOC_CONF",
-            )
-            if name in os.environ
-        ),
+        (name for name in _ALLOCATOR_CONFIG_VARIABLES if name in os.environ),
         "PYTORCH_ALLOC_CONF",
     )
     config = os.environ.get(key, "").strip().rstrip(",")
@@ -253,6 +322,7 @@ def set_pinned_allocator_default() -> None:
         torch.version.hip
         and not any(option in config for option in _HOST_REGISTRATION_OPTIONS)
         and not numa_balancing_enabled(NUMA_BALANCING_SYSCTL)
+        and os.environ.get(ROCR_PAGED_USERPTR_ENV) != "0"
         and _supports_allocator_setting(ROCM_HOST_REGISTRATION_DEFAULT[0])
     ):
         config = ",".join(filter(None, (config, *ROCM_HOST_REGISTRATION_DEFAULT)))

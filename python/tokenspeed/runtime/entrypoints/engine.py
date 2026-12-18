@@ -68,10 +68,12 @@ from tokenspeed.runtime.utils import (
     set_ulimit,
 )
 from tokenspeed.runtime.utils.launcher import (
+    ROCR_PAGED_USERPTR_ENV,
     allowed_numa_nodes,
     interface_for_host,
     prepare_worker_start_context,
     set_pinned_allocator_default,
+    set_pinned_host_memory_owner,
     set_process_memory_policy,
     set_rocm_tool_registration_default,
 )
@@ -129,6 +131,14 @@ def _set_envs_and_config(server_args: ServerArgs):
         logger.info(
             f"Host memory policy {server_args.host_memory_policy} over NUMA nodes "
             f"{allowed_numa_nodes('/proc/self/status')} for the engine processes"
+        )
+    if server_args.pinned_host_memory is not None:
+        # Before the pinned allocator default, which then adds no host
+        # registration: registered pages could move again.
+        set_pinned_host_memory_owner(server_args.pinned_host_memory)
+        logger.info(
+            f"Pinned host memory owned by the GPU driver for the engine "
+            f"processes ({ROCR_PAGED_USERPTR_ENV}=0)"
         )
     # Set global environments
     if server_args.device == "cuda":

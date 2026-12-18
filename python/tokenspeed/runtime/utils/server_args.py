@@ -70,6 +70,7 @@ from tokenspeed.runtime.utils import (
 )
 from tokenspeed.runtime.utils.launcher import (
     HOST_MEMORY_POLICIES,
+    PINNED_HOST_MEMORY_OWNERS,
     check_dist_init_port,
     detect_topology,
 )
@@ -565,6 +566,10 @@ class ServerArgs:
     # which inherit it (launcher.HOST_MEMORY_POLICIES); None keeps the policy
     # the launcher inherited.
     host_memory_policy: str | None = None
+    # Who owns the pages of pinned host buffers on ROCm
+    # (launcher.PINNED_HOST_MEMORY_OWNERS); None keeps ROCm's default, ordinary
+    # pages registered with the GPU driver.
+    pinned_host_memory: str | None = None
     chunked_prefill_size: int | None = None
     max_prefill_tokens: int = 8192
     # Optional bound on summed per-request KV pages in a local prefill batch.
@@ -4086,6 +4091,12 @@ class ServerArgs:
             _require_choice(
                 "--host-memory-policy", self.host_memory_policy, HOST_MEMORY_POLICIES
             )
+        if self.pinned_host_memory is not None:
+            _require_choice(
+                "--pinned-host-memory",
+                self.pinned_host_memory,
+                PINNED_HOST_MEMORY_OWNERS,
+            )
         self.validate_forward_reload()
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
@@ -4570,6 +4581,21 @@ class ServerArgs:
             "suspends the rank's queues while the driver revalidates it, which "
             "pauses decoding. Unset (the default) keeps the inherited policy. "
             "See docs/configuration/scheduler-memory.md.",
+        )
+        parser.add_argument(
+            "--pinned-host-memory",
+            choices=PINNED_HOST_MEMORY_OWNERS,
+            default=ServerArgs.pinned_host_memory,
+            help="ROCm only: who owns the pages of pinned host buffers "
+            "(hipHostMalloc, PyTorch pinned memory such as the retraction "
+            "snapshot pool and Host L2). By default ROCm registers ordinary "
+            "pages with the GPU driver; Linux may migrate them, for NUMA "
+            "balancing or memory compaction, and each migration suspends the "
+            "rank's queues while the driver revalidates them, which stalls "
+            "serving. driver makes the GPU driver allocate the pages itself "
+            "(GTT memory), which never move; they count against the driver's "
+            "GTT size (about half of system memory by default) and cannot be "
+            "registered for RDMA. See docs/configuration/scheduler-memory.md.",
         )
         parser.add_argument(
             "--chunked-prefill-size",

@@ -324,7 +324,11 @@ the server configuration's "Scheduler and memory" section). The opt-in
 balancing as a whole instead of per allocation: the launcher sets the policy
 before the ranks start, so every private mapping a rank makes, registered or
 not, carries an explicit policy that balancing does not scan. Bound pools keep
-their own `mbind` policy either way.
+their own `mbind` policy either way. Memory compaction still migrates
+registered pages under any policy; the opt-in `--pinned-host-memory driver`
+has the GPU driver allocate the pages behind ROCm pinned buffers instead, so no
+migration reaches the snapshot pool or Host L2, which then count against the
+driver's GTT size.
 
 With the PyTorch allocator, L2 retains a 4 KiB-aligned tensor view when
 the Disk tier requires direct I/O alignment or when NVIDIA CUDA uses the
