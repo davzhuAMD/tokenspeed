@@ -2325,7 +2325,8 @@ def tile_relu2_moe_scales(scale: torch.Tensor, tile: tuple[int, int]) -> torch.T
 
     A permutation of bytes: each expert's ``[N, K / 32]`` scales are stored as
     ``[N / TN, K / TK, TN, TK / 32]`` blocks, in the same tensor shape. It runs
-    on ``scale``'s device and allocates only the result.
+    on ``scale``'s device (weight loading passes host tensors) and returns a
+    new tensor.
 
     Args:
         scale: E8M0 bytes ``[E, N, K / 32]`` in checkpoint order.

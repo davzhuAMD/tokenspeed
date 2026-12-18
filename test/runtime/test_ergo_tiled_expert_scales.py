@@ -35,9 +35,9 @@ from tokenspeed.runtime.models.ergo_moe import ErgoRoutedExperts
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
-# The smallest widths the tiled scales' kernel takes: whole 64x512 (up) and
-# 128x256 (down) scale blocks.
-HIDDEN, INTER, EXPERTS = 512, 256, 4
+# Two 64x512 (up) and two 128x256 (down) scale blocks along each row, so the
+# tiled order differs from the checkpoint's (one block per row would not).
+HIDDEN, INTER, EXPERTS = 1024, 512, 4
 
 
 def _config(expert_scale_tiles: bool) -> ErgoConfig:
