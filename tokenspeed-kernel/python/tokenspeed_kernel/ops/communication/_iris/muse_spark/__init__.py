@@ -1953,11 +1953,12 @@ class MuseIrisState:
             max_seqlen_q=8,
             window_left=window_left,
             softmax_scale=softmax_scale,
+            # The tail fuses the last-arriver merge.
+            long_window_split_grid=False,
         )
         # The tail runs the 4-wave, one-row-block sliding split with the merge.
         if (
             not config.is_sliding
-            or not config.last_split_merges
             or config.num_row_blocks != 1
             or config.num_warps != 4
             or config.num_kv_splits < 2

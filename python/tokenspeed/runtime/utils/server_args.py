@@ -923,6 +923,12 @@ class ServerArgs:
     # batch-invariant GEMM plan. Off: the draft keeps the adaptive leaf and the
     # library GEMM.
     enable_draft_forward_batch_invariant: bool = False
+    # The draft's decode attention runs sliding windows of more than 64 pages
+    # (the DSpark drafter's 32K window) on many key splits merged by a reduce.
+    # Its partials merge in another order than the default kernel's, so the
+    # drafted tokens can change (acceptance only; verification decides the
+    # output). Off: the default split kernel.
+    drafter_attention_split_grid: bool = False
     # Verify rule, named as vLLM's rejection_sample_method. "standard" is the
     # existing token-wise rule; "block" is block verification of a sampled
     # DSpark or EAGLE3 topk=1 chain; "synthetic" forces benchmark acceptance
@@ -2821,6 +2827,16 @@ class ServerArgs:
             raise ValueError(
                 "--enable-draft-forward-batch-invariant applies to --speculative-algorithm "
                 f"DFLASH, not {self.speculative_algorithm!r}"
+            )
+        if (
+            self.drafter_attention_split_grid
+            and self.enable_draft_forward_batch_invariant
+        ):
+            # The invariant leaf has no key split to widen.
+            raise ValueError(
+                "--drafter-attention-split-grid and "
+                "--enable-draft-forward-batch-invariant select different draft "
+                "decode kernels; pass at most one"
             )
         if (
             self.enable_draft_forward_batch_invariant
@@ -6091,6 +6107,17 @@ class ServerArgs:
             "role of a disaggregated deployment. Every drafter but a DFlash2 "
             "draft costs a per-request fp32 draft distribution buffer; see "
             "docs/configuration/server.md.",
+        )
+        parser.add_argument(
+            "--drafter-attention-split-grid",
+            action="store_true",
+            default=ServerArgs.drafter_attention_split_grid,
+            help="Run the draft's decode attention over sliding windows of more "
+            "than 64 pages (a DSpark drafter's 32K window) on many key splits "
+            "merged by a reduce kernel (gfx950 Gluon): 79 -> 19 us a layer at "
+            "64K on MI350X. The partials merge in another order than the "
+            "default kernel's, so drafted tokens, and with them acceptance, can "
+            "change; verification keeps the output. Off by default.",
         )
         parser.add_argument(
             "--enable-draft-forward-batch-invariant",

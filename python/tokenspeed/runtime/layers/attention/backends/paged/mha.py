@@ -181,6 +181,12 @@ class MHAAttnBackend(PagedAttentionBackend):
             bool(config.is_draft)
             and global_server_args_dict["enable_draft_forward_batch_invariant"]
         )
+        # --drafter-attention-split-grid: the draft's decode runs long sliding
+        # windows on the split grid (another merge order); the target never.
+        self.long_window_split_grid = (
+            bool(config.is_draft)
+            and global_server_args_dict["drafter_attention_split_grid"]
+        )
         # Map the selected backend to the corresponding kernel solution string.
         backend_name = spec.backend_name or "mha"
         self.kernel_solution = _KERNEL_SOLUTION_BY_BACKEND[backend_name]
@@ -655,6 +661,7 @@ class MHAAttnBackend(PagedAttentionBackend):
             # A draft block's positions share their request's page-table row
             # and length (refresh_decode_metadata): one key read per block.
             uniform_row_groups=self.block_decode_expansion,
+            long_window_split_grid=self.long_window_split_grid,
             solution=self.kernel_solution,
             batch_invariant=self.batch_invariant,
             **scale_kwargs,

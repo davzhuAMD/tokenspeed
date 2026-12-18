@@ -83,13 +83,15 @@ _SHORT_WINDOW_PAGES = 16
 # Sliding windows of more than this many pages are long (the DSpark drafter's
 # 32K-token window has 512). The last arriving split's merge reads every
 # split's partial rows on one CU, which holds it to a few splits that each
-# stream a long run of pages. Long windows take the split grid instead, as
-# full attention does: up to _FULL_DECODE_MAX_SPLITS splits of at least
-# _LONG_WINDOW_SPLIT_PAGES window pages, merged by the reduce kernel, one wave
-# per query row and head, and about one work-group per CU: at 64 splits a
-# work-group pipelines its pages through 128 KB of LDS, so two cannot share a
-# CU (8 requests at 64K: 48.6 us with 64 splits, 38.4 us with 32, MI350X).
-# The count is a power of two, so batch sizes share a few compiled variants.
+# stream a long run of pages. With long_window_split_grid (opt-in: more
+# splits merge the partials in a different order), long windows take the
+# split grid instead, as full attention does: up to _FULL_DECODE_MAX_SPLITS
+# splits of at least _LONG_WINDOW_SPLIT_PAGES window pages, merged by the
+# reduce kernel, one wave per query row and head, and about one work-group per
+# CU: at 64 splits a work-group pipelines its pages through 128 KB of LDS, so
+# two cannot share a CU (8 requests at 64K: 48.6 us with 64 splits, 38.4 us
+# with 32, MI350X). The count is a power of two, so batch sizes share a few
+# compiled variants. The drafter's attention at 64K: 79.1 -> 19.4 us.
 _LONG_WINDOW_PAGES = 64
 _LONG_WINDOW_SPLIT_PAGES = 8
 _SLIDING_SPLIT_COUNTERS: dict[tuple[int, int, int, int], torch.Tensor] = {}
@@ -1897,6 +1899,7 @@ def get_config(
     max_seqlen_q: int,
     window_left: int,
     softmax_scale: float | None,
+    long_window_split_grid: bool,
 ) -> LaunchConfig:
     head_dim = q.shape[2]
     page_size = k_cache.shape[1]
@@ -1911,7 +1914,9 @@ def get_config(
     effective_seqlen_k = min(max_seqlen_k, window_left) if is_sliding else max_seqlen_k
     num_pages = (effective_seqlen_k + page_size - 1) // page_size
     short_window = is_sliding and num_pages <= _SHORT_WINDOW_PAGES
-    long_window = is_sliding and num_pages > _LONG_WINDOW_PAGES
+    long_window = (
+        long_window_split_grid and is_sliding and num_pages > _LONG_WINDOW_PAGES
+    )
     if short_window:
         # A short window (or a shorter context) gives a four-wave work-group
         # too few pages to share, so the rows take one-wave work-groups of 16
@@ -2038,8 +2043,15 @@ def launch_gluon_mha_decode_gfx950(
     output_gate: torch.Tensor | None = None,
     output_gate_eps: float | None = None,
     uniform_row_groups: int = 1,
+    *,
+    long_window_split_grid: bool,
 ) -> torch.Tensor:
     """Run paged MHA decode on the split grid.
+
+    ``long_window_split_grid`` True runs sliding windows of more than
+    _LONG_WINDOW_PAGES pages on the split grid with the reduce kernel (more
+    splits, so the partials merge in a different order); False keeps them on
+    the last-arriver split kernel.
 
     ``uniform_row_groups`` G > 1 says the call lists one request per query
     row (``max_seqlen_q`` 1) and that each run of G consecutive rows shares
@@ -2078,6 +2090,7 @@ def launch_gluon_mha_decode_gfx950(
         max_seqlen_q=max_seqlen_q,
         window_left=window_left,
         softmax_scale=softmax_scale,
+        long_window_split_grid=long_window_split_grid,
     )
     if uniform_rows:
         # Keep the split count of the one-row requests the call lists: splits
@@ -2089,6 +2102,7 @@ def launch_gluon_mha_decode_gfx950(
             max_seqlen_q=1,
             window_left=window_left,
             softmax_scale=softmax_scale,
+            long_window_split_grid=long_window_split_grid,
         ).num_kv_splits
         config = config._replace(
             num_kv_splits=num_kv_splits,
