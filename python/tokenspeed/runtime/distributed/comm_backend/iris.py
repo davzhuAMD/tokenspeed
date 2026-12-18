@@ -372,6 +372,36 @@ class IrisBackend(CommBackend):
         self._get_or_create(group, dtype)
         return True
 
+    def reserve_all_reduce_buffers(
+        self,
+        group: Group,
+        *,
+        staged_max_numel: int,
+        producer_direct_max_numel: int,
+        dtype: torch.dtype,
+    ) -> None:
+        """Reserve the Iris heap a state of these capacities takes.
+
+        The heap does not grow once created, and its creator sizes it for its
+        own state only, within a floor the later states share. A group whose
+        state exists reserves nothing. Call before the heap exists.
+        """
+        if len(group) <= 1 or not current_platform().is_amd:
+            return
+        if self.state(group, dtype) is not None:
+            return
+        from tokenspeed_kernel.ops.communication.iris import (
+            IrisAllReduce,
+            reserve_iris_heap,
+        )
+
+        capacities = (staged_max_numel, producer_direct_max_numel, len(group), dtype)
+        reserve_iris_heap(
+            f"all_reduce{tuple(group)}x{dtype}",
+            IrisAllReduce.heap_bytes(*capacities)
+            + IrisAllReduce.lamport_heap_bytes(*capacities),
+        )
+
     def prepare_all_reduce_buffers(
         self,
         group: Group,

@@ -632,6 +632,23 @@ class AutoBackend(CommBackend):
             or self._trtllm_ar.has_trtllm_ar(group)
         )
 
+    def reserve_all_reduce_buffers(
+        self,
+        group: Group,
+        *,
+        staged_max_numel: int,
+        producer_direct_max_numel: int,
+        dtype: torch.dtype,
+    ) -> None:
+        if not self.can_prepare_all_reduce_buffers(group, dtype):
+            return
+        self._iris.reserve_all_reduce_buffers(
+            group,
+            staged_max_numel=staged_max_numel,
+            producer_direct_max_numel=producer_direct_max_numel,
+            dtype=dtype,
+        )
+
     def prepare_all_reduce_buffers(
         self,
         group: Group,

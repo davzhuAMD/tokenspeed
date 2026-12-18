@@ -58,7 +58,7 @@ def _require_iris():
     ("world_size", "dtype", "min_bytes"),
     [
         pytest.param(4, torch.bfloat16, 160 << 10, id="4-bf16"),
-        pytest.param(8, torch.float32, 96 << 10, id="8-fp32"),
+        pytest.param(8, torch.bfloat16, 96 << 10, id="8-bf16"),
     ],
 )
 def test_producer_direct_two_stage_threshold(world_size, dtype, min_bytes):
@@ -72,6 +72,27 @@ def test_producer_direct_two_stage_threshold(world_size, dtype, min_bytes):
     assert not _use_two_stage_producer_direct(world_size, min_numel - alignment, dtype)
     assert not _use_two_stage_producer_direct(world_size, min_numel + 1, dtype)
     assert not _use_two_stage_producer_direct(2, min_numel, dtype)
+
+
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_fp32_producer_direct_takes_the_two_stage_at_every_size(world_size):
+    """FP32 producer-direct sums keep the staged FP32 path's two-shot order.
+
+    The staged FP32 reduction runs the two-shot for every partitionable
+    payload, so the producer-direct one does too, down to one word per rank:
+    Ergo's joint MoE sum of one row (64 KB at 8 ranks) is below the 16-bit
+    one-shot floor."""
+    from tokenspeed_kernel.ops.communication.iris import (
+        _use_two_stage_plain,
+        _use_two_stage_producer_direct,
+    )
+
+    aligned = world_size * 2
+    for numel in (aligned, 2 * 8192, 16 * 8192, 2 * 448 * 8192):
+        assert _use_two_stage_producer_direct(world_size, numel, torch.float32)
+        assert _use_two_stage_plain(world_size, numel, torch.float32)
+    assert not _use_two_stage_producer_direct(world_size, aligned + 1, torch.float32)
+    assert not _use_two_stage_producer_direct(2, aligned, torch.float32)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])

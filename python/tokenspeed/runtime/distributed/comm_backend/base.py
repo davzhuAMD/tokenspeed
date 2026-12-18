@@ -434,6 +434,18 @@ class CommBackend(ABC):
 
         return False
 
+    def reserve_all_reduce_buffers(
+        self,
+        group: Group,
+        *,
+        staged_max_numel: int,
+        producer_direct_max_numel: int,
+        dtype: torch.dtype,
+    ) -> None:
+        """Reserve the memory :meth:`prepare_all_reduce_buffers` takes for
+        ``group`` with these capacities, before the backend's shared buffers
+        exist. Nothing where the backend prepares none."""
+
     def prepare_all_reduce_buffers(
         self,
         group: Group,

@@ -38,6 +38,12 @@ defaults elsewhere. That keeps decode verify rows and prefill chunks up to
 2048 rows of 4096 on Iris. The state stays inside the heap's minimum size, so
 the window costs no device memory; larger payloads take RCCL.
 
+FP32 states (a model prepares them, such as Ergo's MoE sums) reduce every
+partitionable payload with the two-shot pull, staged or producer-direct, so an
+FP32 sum has the same bits whichever memory its producer wrote. 16-bit
+producer-direct payloads below the group's floor (96 KiB at TP8, 160 KiB at
+TP4) take the one-shot pull, which sums in rank order.
+
 A model can also install its prepared `ProducerAllReduce` as a group's ordinary
 all-reduce. The backend then reduces caller-owned BF16 tensors in place through
 `reduce_ordinary`: Lamport windows directly, the TP4 push window with a copy

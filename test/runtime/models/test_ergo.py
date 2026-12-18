@@ -717,6 +717,65 @@ def test_tp_down_projection_writes_into_all_reduce_memory(monkeypatch):
     torch.testing.assert_close(outputs[1], outputs[0], atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_joint_moe_partials_write_into_all_reduce_memory(monkeypatch):
+    from tokenspeed.runtime.distributed.comm_backend import registry
+    from tokenspeed.runtime.distributed.comm_backend.emulated import (
+        EmulatedRankBackend,
+    )
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+    from tokenspeed.runtime.models.ergo import ErgoMoE
+
+    class Rank(EmulatedRankBackend):
+        """Rank zero of a TP/EP pair; records what its all-reduces read."""
+
+        def __init__(self, producer_direct: bool):
+            super().__init__(rank=0)
+            self.producer_direct = producer_direct
+            self.memory: torch.Tensor | None = None
+            self.reduced: list[torch.Tensor] = []
+
+        def acquire_all_reduce_outputs(self, shapes, like, group, op=None):
+            if not self.producer_direct:
+                return super().acquire_all_reduce_outputs(shapes, like, group, op=op)
+            # Stands in for the symmetric memory peers read in place.
+            ((partials, rows, width),) = shapes
+            self.memory = torch.empty(
+                partials * rows * width, dtype=like.dtype, device=like.device
+            )
+            return (self.memory.view(partials, rows, width),)
+
+        def all_reduce(self, tensor, group, op=None):
+            self.reduced.append(tensor)
+            return super().all_reduce(tensor, group, op=op)
+
+    mapping = Mapping(
+        rank=0, world_size=2, attn_tp_size=2, dense_tp_size=2, moe_ep_size=2
+    )
+    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+        moe = ErgoMoE(_config(), mapping, "ffn", mxfp4=False)
+    assert moe.joint_group == mapping.moe.tp_ep_group
+    rng = torch.Generator(device="cuda").manual_seed(11)
+    for parameter in moe.parameters():
+        parameter.data.copy_(
+            torch.randn(parameter.shape, generator=rng, device="cuda") / 8
+        )
+    x = torch.randn(7, 256, generator=rng, device="cuda").bfloat16()
+    outputs = []
+    for rank in (Rank(producer_direct=False), Rank(producer_direct=True)):
+        monkeypatch.setattr(registry, "_global_backend", rank)
+        with torch.inference_mode():
+            outputs.append(moe(x))
+        (partials,) = rank.reduced
+        assert partials.shape == (2, 7, 256) and partials.dtype == torch.float32
+        if rank.producer_direct:
+            # Both producers wrote their FP32 partials where the sum reads.
+            assert partials.data_ptr() == rank.memory.data_ptr()
+    for got, want in zip(outputs[1], outputs[0], strict=True):
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
 def test_prepares_fp32_capacity_for_the_moe_all_reduce(monkeypatch):
     from tokenspeed.runtime.distributed.comm_backend import registry
     from tokenspeed.runtime.distributed.comm_backend.emulated import (
@@ -727,14 +786,18 @@ def test_prepares_fp32_capacity_for_the_moe_all_reduce(monkeypatch):
     from tokenspeed.runtime.models.ergo import ErgoForCausalLM
 
     class Rank(EmulatedRankBackend):
-        """Rank zero of an EP pair; records the buffers the model prepares."""
+        """Rank zero of an EP pair; records what the model reserves and
+        prepares, in order."""
 
         def __init__(self):
             super().__init__(rank=0)
-            self.prepared = []
+            self.calls = []
+
+        def reserve_all_reduce_buffers(self, group, **capacities):
+            self.calls.append(("reserve", group, capacities))
 
         def prepare_all_reduce_buffers(self, group, **capacities):
-            self.prepared.append((group, capacities))
+            self.calls.append(("prepare", group, capacities))
             return True
 
     config = _config()
@@ -746,16 +809,17 @@ def test_prepares_fp32_capacity_for_the_moe_all_reduce(monkeypatch):
     rank = Rank()
     monkeypatch.setattr(registry, "_global_backend", rank)
     assert model.prepare_communication_runtime(max_num_tokens=64)
-    assert rank.prepared == [
-        (
-            mapping.moe.tp_ep_group,
-            dict(
-                # ErgoMoE's joint reduction sums two [rows, hidden] partials.
-                staged_max_numel=2 * 64 * config.hidden_size,
-                producer_direct_max_numel=0,
-                dtype=torch.float32,
-            ),
-        )
+    # ErgoMoE's joint reduction sums two [rows, hidden] partials, which its
+    # producers write into the reduction's own memory; the heap that this
+    # preparation creates is reserved for them first.
+    capacities = dict(
+        staged_max_numel=2 * 64 * config.hidden_size,
+        producer_direct_max_numel=2 * 64 * config.hidden_size,
+        dtype=torch.float32,
+    )
+    assert rank.calls == [
+        ("reserve", mapping.moe.tp_ep_group, capacities),
+        ("prepare", mapping.moe.tp_ep_group, capacities),
     ]
 
 
