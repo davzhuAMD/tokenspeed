@@ -690,9 +690,21 @@ def _draft_inputs(lengths: list[int], seed: int) -> dict:
 def test_long_window_splits_fill_the_grid_in_power_of_two_buckets() -> None:
     """A window of more than 64 pages takes the split grid with about one
     work-group per CU, in powers of two (512 pages: 64 splits up to 4
-    requests, 32 up to 8), so one warm-up per bucket covers every batch size
-    and nothing compiles while serving."""
-    for requests, splits in ((1, 64), (4, 64), (5, 32), (8, 32), (9, 16)):
+    requests, 32 up to 8, down to 4 at 33-64), so one warm-up per bucket
+    covers every batch size and nothing compiles while serving."""
+    buckets = (
+        (1, 64),
+        (4, 64),
+        (5, 32),
+        (8, 32),
+        (9, 16),
+        (16, 16),
+        (17, 8),
+        (32, 8),
+        (33, 4),
+        (64, 4),
+    )
+    for requests, splits in buckets:
         config = decode.get_config(
             q=torch.empty(requests * DRAFT_POSITIONS, DRAFT_Q_HEADS, 128),
             k_cache=torch.empty(1, PAGE_SIZE, 1, 128, dtype=torch.bfloat16),
@@ -748,6 +760,24 @@ def test_long_window_draft_matches_reference_and_replays() -> None:
     graph.replay()
     torch.cuda.synchronize()
     _check_verify(replayed, expected)
+
+
+@pytest.mark.parametrize("requests", [12, 24, 48], ids=lambda r: f"{r}-requests")
+def test_long_window_draft_matches_reference_at_fewer_splits(requests: int) -> None:
+    """Batches of 9-64 drafter requests split a 32K window 16, 8 or 4 ways,
+    so each split streams 32-128 pages; every bucket matches the reference
+    for the lengths of the test above."""
+    lengths = [DRAFT_POSITIONS, 4096, 4097, 32768 + DRAFT_POSITIONS, 40000 + 13]
+    inputs = _draft_inputs(
+        [lengths[r % len(lengths)] + r // len(lengths) for r in range(requests)],
+        requests,
+    )
+    actual = gluon_mha_decode_gfx950(
+        **inputs,
+        window_left=DRAFT_WINDOW_LEFT,
+        long_window_split_grid=True,
+    )
+    _check_verify(actual, _verify_reference(inputs, DRAFT_WINDOW_LEFT, None))
 
 
 @pytest.mark.parametrize("split_grid", [False, True], ids=["default", "split-grid"])
