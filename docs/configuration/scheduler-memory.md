@@ -47,6 +47,26 @@ private pages, registered buffers included; pages are spread over the nodes
 instead of staying on the node that touched them first. Memory a component
 binds itself with `mbind`, such as the NUMA-bound Host L2 pools below, keeps its
 own policy. The option is off by default and changes nothing else.
+
+A memory policy does not stop the other kernel mechanism that moves pages:
+memory compaction, which migrates movable pages to assemble huge pages. On a
+host with fragmented memory (a large page cache, frequent huge-page
+allocations) compaction can migrate registered pinned pages for seconds at a
+time, suspending a rank's queues on every migration and stalling a whole
+forward pass, prefill bursts and CUDA-graph capture most visibly. On ROCm,
+`--pinned-host-memory driver` takes pinned buffers out of reach of both
+mechanisms: the launcher sets `HSA_USERPTR_FOR_PAGED_MEM=0` for the ranks, so
+ROCm asks the GPU driver to allocate the pages behind every `hipHostMalloc`
+(PyTorch's pinned memory, including the retraction snapshot pool and Host L2,
+and other libraries' pinned buffers) instead of registering ordinary pages,
+and Linux never migrates driver-allocated (GTT) pages. They count against the
+driver's GTT size (`/sys/class/drm/card*/device/mem_info_gtt_total`, about
+half of system memory by default), come from the GPU's NUMA node whatever the
+memory policy, and cannot be registered for RDMA. The option also drops the
+parallel-registration default above, whose registered pages could move again,
+and refuses an explicit `pinned_use_hip_host_register:True`. It is off by
+default and applies to ROCm only; CUDA pinned memory always belongs to the
+driver.
 To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
 startup:
 

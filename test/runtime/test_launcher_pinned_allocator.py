@@ -57,7 +57,7 @@ def _set_numa_balancing(monkeypatch, tmp_path, mode):
 
 @pytest.fixture(autouse=True)
 def allocator_environment(monkeypatch, tmp_path):
-    for key in KEYS:
+    for key in (*KEYS, launcher.ROCR_PAGED_USERPTR_ENV):
         monkeypatch.delenv(key, raising=False)
     # In-process calls see NUMA balancing off unless a test sets a mode.
     _set_numa_balancing(monkeypatch, tmp_path, 0)
@@ -194,6 +194,17 @@ def test_numa_balancing_keeps_rocm_default_allocation(
     # each migration suspends the process's GPU queues, so ROCm keeps
     # hipHostMalloc. Both balancing modes migrate pages.
     _set_numa_balancing(monkeypatch, tmp_path, mode)
+    launcher.set_pinned_allocator_default()
+    added = (f",{SETTING}" if native_supports_threshold else "") + background_suffix
+    assert os.environ.get("PYTORCH_ALLOC_CONF") == (added.lstrip(",") or None)
+
+
+def test_driver_owned_pages_keep_rocm_default_allocation(
+    monkeypatch, native_supports_threshold, background_suffix
+):
+    # With the GPU driver owning pinned pages (--pinned-host-memory driver),
+    # registering ordinary pages would bring back pages Linux can migrate.
+    monkeypatch.setenv(launcher.ROCR_PAGED_USERPTR_ENV, "0")
     launcher.set_pinned_allocator_default()
     added = (f",{SETTING}" if native_supports_threshold else "") + background_suffix
     assert os.environ.get("PYTORCH_ALLOC_CONF") == (added.lstrip(",") or None)
