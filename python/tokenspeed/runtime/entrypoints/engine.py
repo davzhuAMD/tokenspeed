@@ -68,9 +68,11 @@ from tokenspeed.runtime.utils import (
     set_ulimit,
 )
 from tokenspeed.runtime.utils.launcher import (
+    allowed_numa_nodes,
     interface_for_host,
     prepare_worker_start_context,
     set_pinned_allocator_default,
+    set_process_memory_policy,
     set_rocm_tool_registration_default,
 )
 from tokenspeed.runtime.utils.network import split_host_port
@@ -121,6 +123,13 @@ def _force_env(owner: str, key: str, value: str) -> None:
 
 def _set_envs_and_config(server_args: ServerArgs):
     """Configure the launcher while preserving explicit CUDA allocator and loading choices."""
+    if server_args.host_memory_policy is not None:
+        # Before any rank starts: every process started from here inherits it.
+        set_process_memory_policy(server_args.host_memory_policy)
+        logger.info(
+            f"Host memory policy {server_args.host_memory_policy} over NUMA nodes "
+            f"{allowed_numa_nodes('/proc/self/status')} for the engine processes"
+        )
     # Set global environments
     if server_args.device == "cuda":
         set_pinned_allocator_default()

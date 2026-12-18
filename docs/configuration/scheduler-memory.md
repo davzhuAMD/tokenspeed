@@ -37,6 +37,16 @@ while it revalidates the registered range, which stalls decoding requests;
 parallel registration on such a host, disable NUMA balancing
 (`sysctl kernel.numa_balancing=0`); setting the registration options explicitly
 on a host that keeps NUMA balancing brings the stalls back.
+
+To keep NUMA balancing away from the engine's memory without changing the host,
+launch with `--host-memory-policy interleave`. The launcher sets an interleaved
+Linux memory policy over the NUMA nodes it may use (`Mems_allowed_list`) before
+it starts the ranks, which inherit it. NUMA balancing only scans memory under
+the default, migrate-on-fault policy, so it then migrates none of the ranks'
+private pages, registered buffers included; pages are spread over the nodes
+instead of staying on the node that touched them first. Memory a component
+binds itself with `mbind`, such as the NUMA-bound Host L2 pools below, keeps its
+own policy. The option is off by default and changes nothing else.
 To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
 startup:
 
