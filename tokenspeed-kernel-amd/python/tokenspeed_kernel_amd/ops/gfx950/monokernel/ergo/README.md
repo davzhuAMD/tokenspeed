@@ -4,7 +4,9 @@ These kernels run the post-attention half of one Ergo MoE decoder layer as one
 persistent launch per rank of a TP8 group (attention TP8, routed experts EP8,
 shared expert TP8), for the rows of a decode step: one decode row each, or
 the consecutive tokens of a DSpark verify (`Plan.chain`). The row count is a
-compile-time parameter up to two requests' rows (16). Attention runs on the
+compile-time parameter: up to 56 rows for the split's launches (eight
+DSpark-6 verifies, `MAX_ROWS`), 16 for the single launch, whose in-launch
+expert stages serve no more (`LAYER_MAX_ROWS`). Attention runs on the
 regular path before the launch. They use the building blocks in
 [`../README.md`](../README.md), which also gives the launch contract and the
 rules for writing a stage.
@@ -51,7 +53,16 @@ In plan order; each module's docstring gives the details.
 | xcopy, rcopy, rsum | `handoff` | The split's hand-offs: the FFN input and the top-8 out to tensors (front); the routed local sum of the regular experts' routes (`expert_norm_combine`'s, bit for bit) into the owners' `red2` kind 1 (back). |
 
 `red` and `red2` are declared once in the plan. Every value passes from stage
-to stage through mailbox puts and polls.
+to stage through mailbox puts and polls. The split's plans hold no regions of
+the in-launch experts.
+
+**Rows past 16.** A row computes the same bits at any row count. The GEMV
+stages (oproj, router, shu, shd) multiply 16-row MFMA blocks of the rows on
+the same weight tiles, in the same K order (`bf16.gemv`); their activation
+rows take `2 KiB` of LDS each (130 KiB at 56 rows). The stages of 8 tasks a
+row (bnd, fb, xcopy, xout, rsum) run in rounds past 32 rows: a CTA runs
+tasks `task + i * 256` one after another, and a task waits only on tasks of
+its own round or an earlier stage.
 
 ## Contract
 
@@ -87,10 +98,14 @@ with the most local routes.
 - `tokenspeed-kernel/test/amd/gfx950/ops/monokernel/test_ergo_layer_gfx950.py`
   runs on 8 ranks and checks each stage against the regular path:
   - the single launch with the parity check and stuck records, the served
-    split through the ops, and the vendor split;
+    split through the ops, and the vendor split, up to 56 rows for the split;
   - back-to-back launches, bit for bit;
-  - a rank with no routes.
+  - a rank with no routes, at 7 and 56 rows;
+  - the served op at 1 to 56 rows after one compile each: no compile, and
+    every row bit for bit the 56-row launch's.
 - `tokenspeed-kernel/benchmarks/amd/gfx950/ergo/monokernel/layer_bench.py`
   times the single launch, the split and the regular chain on 8 ranks with
   cold weights. `--routing FILE --sample k` replays recorded production
-  routing.
+  routing; `--from-rows N` takes the first rows of recorded steps of `N`
+  rows. `split_trace.py` prints the split's stage timeline from the
+  launches' trace stamps.

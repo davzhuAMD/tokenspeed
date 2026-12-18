@@ -38,7 +38,7 @@ from tokenspeed_kernel.ops.model.ergo.monokernel import (  # noqa: E402
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import layer  # noqa: E402
 
-WORLD, HIDDEN, TOP_K, LOCAL, INTER, MAX_ROWS = 8, 8192, 8, 32, 4096, 16
+WORLD, HIDDEN, TOP_K, LOCAL, INTER, MAX_ROWS = 8, 8192, 8, 32, 4096, 56
 
 
 def test_the_ops_allocate_buffers_for_the_packing_rows():
@@ -59,7 +59,7 @@ def test_the_ops_allocate_buffers_for_the_packing_rows():
     assert buffers.routes.device.type == "cuda"
 
 
-@pytest.mark.parametrize("rows", [1, 7, 14, 16])
+@pytest.mark.parametrize("rows", [1, 7, 14, 16, 28, 32, 56])
 def test_a_launch_takes_views_of_the_first_rows(rows: int):
     whole = layer.split_buffers(MAX_ROWS, torch.device("cuda"))
     before = torch.cuda.memory_allocated()

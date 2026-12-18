@@ -50,8 +50,8 @@ V4.1's launches take their attention sublayer's output.
 * ``ErgoModel.forward`` calls ``start_step()`` before its layers and
   ``finish_step()`` after them.
 
-**Rows.** A step serves one or two requests of equal rows, at most 16 rows:
-a token row each, or a DSpark verify of 7 rows each. Other steps keep the
+**Rows.** A step serves 1 to 8 requests of equal rows, at most 56 rows: a
+token row each, or a DSpark verify of 7 rows each. Other steps keep the
 regular path. Whether a step launches depends only on its mode and rows, so
 every packed layer launches or none does.
 
@@ -84,12 +84,13 @@ from tokenspeed.runtime.models.monokernel import (
     unserved_error,
 )
 
-# Token rows of one launch: one or two requests' decode rows or verifies, at
-# most CHAIN_ROWS rows a request and MAX_ROWS in all (the stages' 16-row
-# MFMA tiles). A step of more requests or rows keeps the regular path.
-MAX_REQUESTS = 2
+# Token rows of one launch: 1 to MAX_REQUESTS requests' decode rows or
+# verifies, at most CHAIN_ROWS rows a request and MAX_ROWS in all (the split
+# launches' rows: eight DSpark-6 verifies of 7 rows). A step of more requests
+# or rows keeps the regular path.
+MAX_REQUESTS = 8
 CHAIN_ROWS = 8
-MAX_ROWS = MAX_REQUESTS * CHAIN_ROWS
+MAX_ROWS = 56
 WORLD = 8
 # The kernels' model dimensions and constants (tokenspeed_kernel_amd's
 # ergo/dims.py). A checkpoint with other values keeps the regular path.

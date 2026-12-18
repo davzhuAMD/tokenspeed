@@ -97,9 +97,9 @@ def prepare_ergo_layer(
     monokernel.
 
     Args:
-        max_rows: The most token rows a launch will serve: up to two
-            requests' rows, each 1 (decode) or ``k + 1`` (a speculative
-            verify of ``k`` draft tokens). The scratch is sized for it.
+        max_rows: The most token rows a launch will serve (up to 56 on
+            gfx950): requests of 1 row (decode) or ``k + 1`` (a speculative
+            verify of ``k`` draft tokens) each. The scratch is sized for it.
         tensors: The rank's tensors by role, as the regular modules hold them
             (no copies): ``o_proj``, ``post_attn_gain``, ``attn_branch``,
             ``attn_stream``, ``ffn_gain``, ``router``, ``router_bias``,

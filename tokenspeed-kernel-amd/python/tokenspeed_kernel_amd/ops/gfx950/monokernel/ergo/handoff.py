@@ -226,8 +226,9 @@ def rsum_stage(
     # of expert_norm_combine's row load (a 4-wave program), so each sum takes
     # that kernel's reduction tree. Routes of other ranks' experts load
     # nothing.
-    # Route offsets stay int32: a plan holds at most 16 rows, so ``routes``
-    # holds at most 2^20 values.
+    # Route offsets stay int32: a split plan holds at most 56 rows
+    # (layer.MAX_ROWS), so ``routes`` holds at most 56 * 8 * 8192 < 2^22
+    # values.
     rl: gl.constexpr = gl.BlockedLayout([1, 8], [1, 64], [nw // 4, 4], [1, 0])
     k = gl.arange(0, TOP_K, gl.SliceLayout(1, rl))
     expert = gl.load(topk_ids + row * TOP_K + k) - RANK * LOCAL_EXPERTS

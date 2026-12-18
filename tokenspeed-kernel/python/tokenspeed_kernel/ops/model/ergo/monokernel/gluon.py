@@ -41,8 +41,9 @@ if _ergo_layer is not None:
         max_arch_version=ArchVersion(9, 5),
         vendors=frozenset({"amd"}),
     )
-    # The rows of a launch, a compile-time row count, and the group size the
-    # stages are written for (attention TP8, routed experts EP8).
+    # The rows of the split's launches (the served op), a compile-time row
+    # count, and the group size the stages are written for (attention TP8,
+    # routed experts EP8).
     _ERGO_TRAITS = {
         "rows": frozenset(range(1, _ergo_layer.MAX_ROWS + 1)),
         "world": frozenset({8}),
@@ -90,10 +91,10 @@ if _ergo_layer is not None:
             ffn_branch=t["ffn_branch"],
             ffn_stream=t["ffn_stream"],
         )
-        # One scratch serves launches of every row count up to max_rows. Its
-        # size depends on the rows, not on how they chain.
+        # One scratch serves the split's launches of every row count up to
+        # max_rows. Its size depends on the rows, not on how they chain.
         scratch_pairs = max(
-            _ergo_layer.layer_plan(rows=rows, chain=1, check_parity=False).scratch_pairs
+            _ergo_layer.front_plan(rows=rows, chain=1, check_parity=False).scratch_pairs
             for rows in range(1, max_rows + 1)
         )
         return weights, scratch_pairs

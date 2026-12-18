@@ -50,7 +50,14 @@ parity check and the stuck-poll records, checked the same way. The split
 runs the half as two launches around the regular path's EP8 expert
 projections, checked the same way; its routed partials must equal
 ``expert_norm_combine`` of ``relu2_moe_routes`` bit for bit, and the front
-launch's route table the regular plan's.
+launch's route table the regular plan's. The split serves up to 56 rows
+(the single launch 16): past 32 rows its stages of 8 tasks a row run in
+rounds, and past 16 its GEMV stages multiply 16-row MFMA blocks.
+
+A sweep runs the served op at every tested row count from 1 to 56, after
+compiling each once: no launch may compile again, and every row's outputs
+must equal the 56-row launch's bit for bit (a row computes the same at any
+row count).
 """
 
 from __future__ import annotations
@@ -89,9 +96,13 @@ from tokenspeed_kernel.ops.residual import rms_norm_gated_residual  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.moe import (  # noqa: E402
     plan_relu2_routes_gfx950,
 )
+from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (  # noqa: E402
+    gluon_relu2_moe_routes_gfx950,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import layer  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
+from utils import assert_no_triton_compile  # noqa: E402
 
 WORLD, HIDDEN, OWNED, ATTN, EPS = 8, 8192, 1024, 1024, 1e-12
 EXPERTS, LOCAL, TOP_K, INTER, SHARED_OWNED = 256, 32, 8, 4096, 1024
@@ -100,7 +111,12 @@ SCALING = 2 * 2**0.5
 # copy (layer & 1) alternates from one launch to the next.
 LAUNCHES = ((7, 0), (7, 1), (8, 0), (8, 1))
 ZERO_RANK = 5
-MAX_ROWS = 16
+# The served op's row bound: the split serves up to 56 rows.
+MAX_ROWS = 56
+# The sweep's row counts: decode rows and DSpark-6 verifies (7 a request) of
+# 1 to 8 requests, around the GEMV stages' 16-row MFMA blocks and the 32 rows
+# past which the stages of 8 tasks a row run in rounds.
+SWEEP_ROWS = (1, 7, 14, 16, 28, 32, 56)
 
 
 class Weights:
@@ -469,8 +485,10 @@ def _worker(
         device = torch.device(f"cuda:{me}")
         ctx = get_or_create_context(heap_size=1 << 30)
         group = IrisGroup(ctx, dist.group.WORLD, me, device)
-        # The served binary has no parity check, so no parity region.
-        plan = layer.layer_plan(rows=rows, chain=chain, check_parity=not served)
+        # The served binary has no parity check, so no parity region. The
+        # split's launches lay the scratch out as the front plan does.
+        plan_of = layer.layer_plan if mode == "test" else layer.front_plan
+        plan = plan_of(rows=rows, chain=chain, check_parity=not served)
         weights = [Weights(i, me, no_route_rank, device) for i in range(2)]
         fused = [
             prepare_ergo_layer(MAX_ROWS, layer_tensors(w), WORLD, me) for w in weights
@@ -664,3 +682,126 @@ def test_layer_with_a_rank_without_routes(mode: str):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     mp.spawn(_worker, args=(_port(), 7, 7, ZERO_RANK, mode), nprocs=WORLD, join=True)
+
+
+# Past 16 rows: the GEMV stages' 16-row MFMA blocks (28, 32), the stages of
+# 8 tasks a row in two rounds (56), as DSpark-6 verifies of 4 and 8 requests
+# and as decode rows.
+@pytest.mark.parametrize("rows,chain", [(28, 7), (32, 1), (56, 7), (56, 1)])
+def test_split_layer_past_16_rows_on_8_ranks(rows: int, chain: int):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(
+        _worker, args=(_port(), rows, chain, None, "split"), nprocs=WORLD, join=True
+    )
+
+
+@pytest.mark.parametrize("rows,chain", [(28, 7), (56, 7)])
+def test_served_layer_past_16_rows_on_8_ranks(rows: int, chain: int):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(
+        _worker, args=(_port(), rows, chain, None, "served"), nprocs=WORLD, join=True
+    )
+
+
+def test_split_layer_with_a_rank_without_routes_at_56_rows():
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(
+        _worker, args=(_port(), 56, 7, ZERO_RANK, "split"), nprocs=WORLD, join=True
+    )
+
+
+def _sweep_worker(me: int, port: int) -> None:
+    """The served op at every ``SWEEP_ROWS`` row count, two layers a step,
+    after compiling each row count once (see the module docstring)."""
+    torch.cuda.set_device(me)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://localhost:{port}",
+        rank=me,
+        world_size=WORLD,
+        timeout=timedelta(seconds=600),
+    )
+    try:
+        device = torch.device(f"cuda:{me}")
+        ctx = get_or_create_context(heap_size=1 << 30)
+        group = IrisGroup(ctx, dist.group.WORLD, me, device)
+        weights = [Weights(i, me, None, device) for i in range(2)]
+        fused = [
+            prepare_ergo_layer(MAX_ROWS, layer_tensors(w), WORLD, me) for w in weights
+        ]
+        scratch = ctx.zeros((fused[0].scratch_pairs,), dtype=torch.int64)
+        group.finish_prepare()
+        own = slice(me * OWNED, (me + 1) * OWNED)
+        buffers = ergo_layer_buffers(fused[0], MAX_ROWS, device)
+        g = torch.Generator().manual_seed(1000 * me + 7)
+        z = [
+            torch.randn(MAX_ROWS, ATTN, generator=g).bfloat16().to(device)
+            for _ in fused
+        ]
+        h0 = (
+            torch.randn(MAX_ROWS, HIDDEN, generator=torch.Generator().manual_seed(7))
+            * 4
+        )
+        h0 = h0[:, own].contiguous().to(device)
+        step_t = torch.zeros(1, dtype=torch.int32, device=device)
+
+        def run(rows: int, step: int, compile_only: bool):
+            """Layers 0 and 1 of one step on the first ``rows`` rows."""
+            chain = 7 if rows % 7 == 0 else 1
+            step_t.fill_(step)
+            h_in, outs = h0[:rows], []
+            for lay in range(2):
+                h_out = torch.empty(rows, OWNED, device=device)
+                a_out = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=device)
+                op = ergo_layer_compile if compile_only else ergo_layer_decode
+                op(
+                    fused[lay],
+                    z=z[lay][:rows],
+                    h=h_in,
+                    h_out=h_out,
+                    a_out=a_out,
+                    next_gain=weights[1 - lay].input_gain[own].contiguous(),
+                    scratch=scratch,
+                    step=step_t,
+                    bases=group.bases,
+                    layer_index=lay,
+                    chain=chain,
+                    buffers=buffers,
+                )
+                outs += [h_out, a_out]
+                h_in = h_out
+            return outs
+
+        # Compile every row count on every rank before any launches.
+        for rows in SWEEP_ROWS:
+            run(rows, 0, compile_only=True)
+        torch.cuda.synchronize()
+        dist.barrier()
+        whole = run(MAX_ROWS, 1, compile_only=False)
+        torch.cuda.synchronize()
+        dist.barrier()
+        # Row counts out of order, as serving's steps change them.
+        order = (7, 56, 1, 28, 14, 32, 16, 7, 56)
+        with assert_no_triton_compile(
+            layer.gluon_ergo_layer_gfx950, gluon_relu2_moe_routes_gfx950
+        ):
+            for i, rows in enumerate(order):
+                outs = run(rows, 2 + i, compile_only=False)
+                torch.cuda.synchronize()
+                dist.barrier()
+                for k, (got, want) in enumerate(zip(outs, whole)):
+                    assert torch.equal(
+                        got, want[:rows]
+                    ), f"{rows} rows: output {k} differs from the 56-row launch's"
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_served_layer_sweeps_row_counts_without_compiling_on_8_ranks():
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(_sweep_worker, args=(_port(),), nprocs=WORLD, join=True)
