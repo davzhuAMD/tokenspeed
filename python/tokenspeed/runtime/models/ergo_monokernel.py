@@ -83,6 +83,7 @@ writer) and attends, instead of running its projection and prologue
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 import torch
@@ -95,6 +96,8 @@ from tokenspeed.runtime.models.monokernel import (
     MonokernelState,
     unserved_error,
 )
+
+logger = logging.getLogger(__name__)
 
 # Token rows of one launch: 1 to MAX_REQUESTS requests' decode rows or
 # verifies, at most CHAIN_ROWS rows a request and MAX_ROWS in all (the split
@@ -574,6 +577,17 @@ def prepare_monokernel_state(
     for index in fused:
         model.layers[index].monokernel_state = state
     model.monokernel_state = state
+    folding = sorted(i for i, layer in fused.items() if layer.front_rows)
+    rows = sorted(set().union(*(fused[i].front_rows for i in folding)))
+    logger.info(
+        f"Ergo decode monokernels: {len(fused)} launching layers; "
+        + (
+            f"layers {folding[0]}-{folding[-1]} fold the next layer's attention "
+            f"front at {rows[0]}-{rows[-1]} rows while attention reads BF16 queries"
+            if folding
+            else "none folds the next layer's attention front"
+        )
+    )
 
 
 __all__ = [
