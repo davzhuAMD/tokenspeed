@@ -71,17 +71,31 @@ def test_joint_reduction_sums_both_fp32_partials_in_one_all_reduce(monkeypatch):
         moe = ErgoMoE(config, mapping, "m", mxfp4=False)
     for param in moe.parameters():
         param.data.copy_(torch.randn_like(param) * 0.1)
-    # One process stands for eight ranks holding the same partials.
+    # One process stands for eight ranks holding the same partials, so both
+    # collectives are stubbed: the all-reduce's output buffer is an ordinary
+    # allocation (what a backend without producer-direct memory lends), and
+    # the all-reduce multiplies by the group size.
+    acquired = []
+
+    def acquire_all_reduce_outputs(shapes, like, group):
+        acquired.append((shapes, like.dtype, group))
+        return tuple(like.new_empty(shape) for shape in shapes)
+
     calls = []
 
     def all_reduce(tensor, group):
         calls.append((tensor.clone(), group))
         return tensor * len(group)
 
+    monkeypatch.setattr(ergo, "acquire_all_reduce_outputs", acquire_all_reduce_outputs)
     monkeypatch.setattr(ergo, "all_reduce", all_reduce)
     x = torch.randn(7, config.hidden_size, device="cuda").bfloat16()
     routed, shared = moe(x)
 
+    # Both partials are written into one acquired buffer and reduced once.
+    assert acquired == [
+        (((2, 7, config.hidden_size),), torch.float32, mapping.moe.tp_ep_group)
+    ]
     assert len(calls) == 1
     partials, group = calls[0]
     assert group == mapping.moe.tp_ep_group
