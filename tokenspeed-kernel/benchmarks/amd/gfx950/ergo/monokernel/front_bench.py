@@ -40,7 +40,8 @@ left out.
   fronts' cost is read against.
 
 ``--experts-in-launch`` runs every arm's routed experts in the back launch
-(V1b-lite, MFMA-block weights) instead of the split's expert launches.
+(V1b-lite, MFMA-block weights) instead of the split's expert launches;
+``--fused`` runs the half as one launch with the experts in it (R9-H035).
 
 ``--kv-dtype fp8`` gives the next layer a unit-scale FP8 (E4M3) cache, whose
 decode reads FP8 queries: ``regular`` runs the prologue with an FP8 query,
@@ -64,7 +65,7 @@ and layer did (``layer_bench``). The GPUs must be otherwise idle.
 
 Run from ``tokenspeed-kernel/`` on 8 GPUs:
 ``python3 benchmarks/amd/gfx950/ergo/monokernel/front_bench.py --scale-layout
-{rows,tiles} [--arms A,B] [--experts-in-launch] [--kv-dtype {bf16,fp8}]
+{rows,tiles} [--arms A,B] [--experts-in-launch | --fused] [--kv-dtype {bf16,fp8}]
 [--routing FILE] [--rounds N] [--stress N] [--stress-replays R] [rows ...]``.
 """
 
@@ -149,6 +150,7 @@ def _worker(
     scale_layout: str,
     arms: tuple[str, str],
     experts_in_launch: bool,
+    fused: bool,
     kv_dtype: torch.dtype,
     stress: int,
     stress_replays: int,
@@ -298,28 +300,43 @@ def _worker(
                         check_parity=False,
                         compile_only=compile_only,
                     )
-                    layer.launch_gluon_ergo_layer_front_gfx950(
-                        packed, z=z[i], h=hs[i], buffers=bufs, **shared_args
+                    front_outputs = (
+                        fronts[i]
+                        if arm == "folded"
+                        else kv_fronts[i] if arm == "kv" else None
                     )
-                    if compile_only:
-                        # An empty route table: the projections compile only.
-                        bufs.expert_starts.zero_()
-                        bufs.tile_ends.zero_()
-                    if not packed.experts_in_launch:
-                        layer.launch_split_experts_gfx950(packed, bufs)
-                    layer.launch_gluon_ergo_layer_back_gfx950(
-                        packed,
-                        buffers=bufs,
-                        h_out=h_outs[i],
-                        a_out=a_out[i],
-                        next_gain=nxt[i].input_gain[own].contiguous(),
-                        front_outputs=(
-                            fronts[i]
-                            if arm == "folded"
-                            else kv_fronts[i] if arm == "kv" else None
-                        ),
-                        **shared_args,
-                    )
+                    if fused:
+                        # The half as one launch, the experts in it (R9-H035).
+                        layer.launch_gluon_ergo_layer_fused_gfx950(
+                            packed,
+                            z=z[i],
+                            h=hs[i],
+                            h_out=h_outs[i],
+                            a_out=a_out[i],
+                            next_gain=nxt[i].input_gain[own].contiguous(),
+                            buffers=bufs,
+                            front_outputs=front_outputs,
+                            **shared_args,
+                        )
+                    else:
+                        layer.launch_gluon_ergo_layer_front_gfx950(
+                            packed, z=z[i], h=hs[i], buffers=bufs, **shared_args
+                        )
+                        if compile_only:
+                            # An empty route table: the projections compile only.
+                            bufs.expert_starts.zero_()
+                            bufs.tile_ends.zero_()
+                        if not packed.experts_in_launch:
+                            layer.launch_split_experts_gfx950(packed, bufs)
+                        layer.launch_gluon_ergo_layer_back_gfx950(
+                            packed,
+                            buffers=bufs,
+                            h_out=h_outs[i],
+                            a_out=a_out[i],
+                            next_gain=nxt[i].input_gain[own].contiguous(),
+                            front_outputs=front_outputs,
+                            **shared_args,
+                        )
                     if compile_only:
                         return queries
                     if arm == "regular":
@@ -533,6 +550,12 @@ def main() -> None:
         help="the back launch runs the routed experts (V1b-lite)",
     )
     parser.add_argument(
+        "--fused",
+        action="store_true",
+        help="the half as one launch with the experts in it (R9-H035; implies "
+        "--experts-in-launch)",
+    )
+    parser.add_argument(
         "--kv-dtype",
         choices=("bf16", "fp8"),
         default="bf16",
@@ -552,6 +575,7 @@ def main() -> None:
     )
     parser.add_argument("rows", type=int, nargs="*", default=[7, 14])
     args = parser.parse_args()
+    args.experts_in_launch = args.experts_in_launch or args.fused
     if args.experts_in_launch and args.scale_layout != "tiles":
         raise SystemExit("--experts-in-launch reads tiled scales: --scale-layout tiles")
     arms = tuple(args.arms.split(","))
@@ -567,7 +591,9 @@ def main() -> None:
                 f"in {min(layer.FRONT_FOLD_ROWS)}-{max(layer.FRONT_FOLD_ROWS)} rows"
             )
     routing = "random" if args.routing is None else f"{os.path.basename(args.routing)}"
-    if args.experts_in_launch:
+    if args.fused:
+        routing += ", one launch with the experts in it"
+    elif args.experts_in_launch:
         routing += ", experts in the back launch"
     routing += f", {args.kv_dtype} KV cache and query"
     with mp.Manager() as manager:
@@ -582,6 +608,7 @@ def main() -> None:
                 args.scale_layout,
                 arms,
                 args.experts_in_launch,
+                args.fused,
                 kv_dtype,
                 args.stress,
                 args.stress_replays,
