@@ -42,6 +42,11 @@ left out.
 ``--experts-in-launch`` runs every arm's routed experts in the back launch
 (V1b-lite, MFMA-block weights) instead of the split's expert launches.
 
+``--kv-dtype fp8`` gives the next layer a unit-scale FP8 (E4M3) cache, whose
+decode reads FP8 queries: ``regular`` runs the prologue with an FP8 query,
+``kv`` folds into an FP8 query and cache (R9-H045). ``folded`` has no FP8 form
+(``store_prepared`` would convert the BF16 k and v rows a second time).
+
 ``--arms A,B`` picks the pair (default ``regular,folded``); a round times
 ``A, B, split, split, B, A``; each figure is the median replay per layer of
 ``REPLAYS`` replays, max over the ranks. The delta of a round is the mean of
@@ -59,8 +64,8 @@ and layer did (``layer_bench``). The GPUs must be otherwise idle.
 
 Run from ``tokenspeed-kernel/`` on 8 GPUs:
 ``python3 benchmarks/amd/gfx950/ergo/monokernel/front_bench.py --scale-layout
-{rows,tiles} [--arms A,B] [--experts-in-launch] [--routing FILE] [--rounds N]
-[--stress N] [--stress-replays R] [rows ...]``.
+{rows,tiles} [--arms A,B] [--experts-in-launch] [--kv-dtype {bf16,fp8}]
+[--routing FILE] [--rounds N] [--stress N] [--stress-replays R] [rows ...]``.
 """
 
 from __future__ import annotations
@@ -144,6 +149,7 @@ def _worker(
     scale_layout: str,
     arms: tuple[str, str],
     experts_in_launch: bool,
+    kv_dtype: torch.dtype,
     stress: int,
     stress_replays: int,
     results,
@@ -223,7 +229,8 @@ def _worker(
             fronts = [
                 layer.FrontOutputs(
                     positions=positions,
-                    q=torch.empty(rows, ATTN, dtype=torch.bfloat16, device=device),
+                    # The query in the dtype the next layer's attention reads.
+                    q=torch.empty(rows, ATTN, dtype=kv_dtype, device=device),
                     k=torch.empty(rows, HEAD_DIM, dtype=torch.bfloat16, device=device),
                     v=torch.empty(rows, HEAD_DIM, dtype=torch.bfloat16, device=device),
                     cache=None,
@@ -234,10 +241,10 @@ def _worker(
             caches = [
                 HeadKVCache(
                     k_cache=torch.zeros(
-                        CACHE_SLOTS, 1, HEAD_DIM, dtype=torch.bfloat16, device=device
+                        CACHE_SLOTS, 1, HEAD_DIM, dtype=kv_dtype, device=device
                     ),
                     v_cache=torch.zeros(
-                        CACHE_SLOTS, 1, HEAD_DIM, dtype=torch.bfloat16, device=device
+                        CACHE_SLOTS, 1, HEAD_DIM, dtype=kv_dtype, device=device
                     ),
                     scales=None,
                     slots=slots,
@@ -335,7 +342,7 @@ def _worker(
                         norm=norm,
                         rotary=rotary,
                         cache=caches[i],
-                        query_dtype=torch.bfloat16,
+                        query_dtype=kv_dtype,
                         return_kv=False,
                         solution=None,
                         override=None,
@@ -344,14 +351,20 @@ def _worker(
                 step.add_(1)
                 return queries
 
+            def as_compared(t: torch.Tensor) -> torch.Tensor:
+                # FP8 values as their bytes, which indexing and torch.equal take.
+                return t.view(torch.uint8) if t.element_size() == 1 else t
+
             def written(queries: list[torch.Tensor]) -> list[torch.Tensor]:
                 """The prepared queries and the K/V cache rows, ``[rows, -1]``."""
                 rows_kv = [
-                    t[slots].reshape(rows, -1).clone()
+                    as_compared(t)[slots].reshape(rows, -1).clone()
                     for c in caches
                     for t in (c.k_cache, c.v_cache)
                 ]
-                return [q.reshape(rows, -1).clone() for q in queries] + rows_kv
+                return [
+                    as_compared(q).reshape(rows, -1).clone() for q in queries
+                ] + rows_kv
 
             for arm in (*arms, "split"):
                 forward(arm, True)
@@ -520,6 +533,12 @@ def main() -> None:
         help="the back launch runs the routed experts (V1b-lite)",
     )
     parser.add_argument(
+        "--kv-dtype",
+        choices=("bf16", "fp8"),
+        default="bf16",
+        help="the next layer's KV cache (fp8: unit-scale E4M3 with FP8 queries)",
+    )
+    parser.add_argument(
         "--stress",
         type=int,
         default=0,
@@ -538,6 +557,9 @@ def main() -> None:
     arms = tuple(args.arms.split(","))
     if len(arms) != 2 or arms[0] == arms[1] or not set(arms) <= set(FRONTS):
         raise SystemExit(f"--arms: two different fronts of {FRONTS}, got {args.arms}")
+    kv_dtype = {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}[args.kv_dtype]
+    if kv_dtype != torch.bfloat16 and "folded" in arms:
+        raise SystemExit("--kv-dtype fp8: the folded front has no FP8 form; use kv")
     for rows in args.rows:
         if rows not in layer.FRONT_FOLD_ROWS or rows % VERIFY_ROWS:
             raise SystemExit(
@@ -547,6 +569,7 @@ def main() -> None:
     routing = "random" if args.routing is None else f"{os.path.basename(args.routing)}"
     if args.experts_in_launch:
         routing += ", experts in the back launch"
+    routing += f", {args.kv_dtype} KV cache and query"
     with mp.Manager() as manager:
         results = manager.dict()
         mp.spawn(
@@ -559,6 +582,7 @@ def main() -> None:
                 args.scale_layout,
                 arms,
                 args.experts_in_launch,
+                kv_dtype,
                 args.stress,
                 args.stress_replays,
                 results,
