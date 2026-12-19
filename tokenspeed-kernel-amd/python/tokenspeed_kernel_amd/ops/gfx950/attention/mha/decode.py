@@ -63,6 +63,10 @@ _FULL_DECODE_STAGES = 4
 # workgroups): each split streams several pages, each a full load round trip
 # when single-buffered.
 _SLIDING_DECODE_STAGES = 2
+# Pipeline depth of an unsplit short window: one page in flight while one is
+# consumed, the most a one-wave block's BF16 head dim 128 copies (32 a page)
+# leave within vmcnt.
+_UNSPLIT_WINDOW_STAGES = 2
 # s_waitcnt vmcnt(N) takes a 6-bit count: a wave can wait for all but at most
 # 63 of its outstanding vector memory loads.
 _GFX950_MAX_VMCNT = 63
@@ -1513,6 +1517,7 @@ def gluon_mha_decode_sliding_gfx950(
     UNIFORM_ROWS: gl.constexpr,
     GATE_EPS: gl.constexpr,
     HAS_GATE: gl.constexpr,
+    NUM_STAGES: gl.constexpr,
 ):
     cfg = AttentionConfig(
         SM_SCALE,
@@ -1548,32 +1553,30 @@ def gluon_mha_decode_sliding_gfx950(
         gl.program_id(2),
         cache_seqlens_ptr,
     )
-    k_smem = gl.allocate_shared_memory(
-        k_cache_ptr.dtype.element_ty, [cfg.BLOCK_N, cfg.HEAD_DIM], cfg.k_smem_layout
-    )
-    v_smem = gl.allocate_shared_memory(
-        v_cache_ptr.dtype.element_ty, [cfg.BLOCK_N, cfg.HEAD_DIM], cfg.v_smem_layout
-    )
-
     q = program.load_q()
     m_i, l_i, acc, sink_log2 = program.init_state(sink_ptr, HAS_SINK)
     gate = gate_ptr
     if HAS_GATE:
         gate = program.load_output_gate(gate_ptr, gate_stride)
 
-    for start_n in range(program.split_start, program.split_end, cfg.BLOCK_N):
-        physical_page = program.load_page(start_n)
-        program.issue_load_k(physical_page, k_smem)
-        program.issue_load_v(physical_page, v_smem)
-        async_copy.wait_group(1)
-        k = program.shared_load_k(k_smem)
-        qk = program.compute_qk(q, k)
-        qk = program.apply_kv_mask(qk, start_n)
-        p, m_i, l_i, acc = program.softmax(qk, m_i, l_i, acc)
-
-        async_copy.wait_group(0)
-        v = program.shared_load_v(v_smem)
-        acc = program.compute_pv(p, v, acc)
+    # One block streams the whole window: through the pipeline when its
+    # copies fit (see _short_window_stages), else one page at a time with the
+    # next page's index loaded ahead. Both round each page as one iteration of
+    # a single loop, so the rows keep their bits.
+    if NUM_STAGES == 1:
+        k_smem = gl.allocate_shared_memory(
+            k_cache_ptr.dtype.element_ty, [cfg.BLOCK_N, cfg.HEAD_DIM], cfg.k_smem_layout
+        )
+        v_smem = gl.allocate_shared_memory(
+            v_cache_ptr.dtype.element_ty, [cfg.BLOCK_N, cfg.HEAD_DIM], cfg.v_smem_layout
+        )
+        m_i, l_i, acc = stream_split_single_buffer(
+            program, q, m_i, l_i, acc, k_smem, v_smem
+        )
+    else:
+        m_i, l_i, acc = stream_split_pipelined(
+            program, q, m_i, l_i, acc, k_cache_ptr, v_cache_ptr, NUM_STAGES
+        )
 
     l_i = program.apply_sinks(l_i, m_i, sink_log2, HAS_SINK)
     program.store_output(acc, l_i, gate, GATE_EPS, HAS_GATE)
@@ -1915,6 +1918,28 @@ def _split_grid_stages(
     )
 
 
+def _short_window_stages(
+    num_kv_splits: int,
+    page_size: int,
+    head_dim: int,
+    element_size: int,
+    num_warps: int,
+) -> int:
+    """K/V page load stages of a short window (at most _SHORT_WINDOW_PAGES).
+
+    Split, it stays single-buffered: its one-wave blocks fill the grid, so
+    other waves cover each page's load, and a split of two pages leaves no
+    load to overlap. Unsplit (past 4 requests the splits are divided by the
+    row blocks, often down to one), each block streams the whole window
+    alone, so it pipelines _UNSPLIT_WINDOW_STAGES deep when the copies fit.
+    """
+    if num_kv_splits > 1:
+        return 1
+    return _pipeline_stages(
+        _UNSPLIT_WINDOW_STAGES, page_size, head_dim, element_size, num_warps
+    )
+
+
 def _num_requests(q: torch.Tensor, max_seqlen_q: int, kernel: str) -> int:
     """Requests of a decode call whose q holds max_seqlen_q rows per request.
 
@@ -2013,10 +2038,10 @@ def get_config(
         head_dim=head_dim,
         page_size=page_size,
         num_kv_splits=num_kv_splits,
-        # Short windows stay single-buffered: their one-wave blocks fill
-        # the grid, so other waves cover each page's load.
         num_stages=(
-            1
+            _short_window_stages(
+                num_kv_splits, page_size, head_dim, k_cache.element_size(), num_warps
+            )
             if short_window
             else (
                 _SLIDING_DECODE_STAGES
@@ -2146,7 +2171,7 @@ def launch_gluon_mha_decode_gfx950(
     if uniform_rows:
         # Keep the split count of the one-row requests the call lists: splits
         # set the order partials merge in, so the same count keeps their bits.
-        num_kv_splits = get_config(
+        one_row = get_config(
             q=q,
             k_cache=k_cache,
             max_seqlen_k=max_seqlen_k,
@@ -2154,11 +2179,15 @@ def launch_gluon_mha_decode_gfx950(
             window_left=window_left,
             softmax_scale=softmax_scale,
             long_window_split_grid=long_window_split_grid,
-        ).num_kv_splits
+        )
+        num_kv_splits = one_row.num_kv_splits
         config = config._replace(
             num_kv_splits=num_kv_splits,
             num_stages=(
-                config.num_stages
+                # The last-arriver kernels' stages follow the window and the
+                # split count alone (a short window's blocks are one wave in
+                # both shapes).
+                one_row.num_stages
                 if config.last_split_merges
                 else _split_grid_stages(
                     config.is_sliding,
@@ -2217,7 +2246,12 @@ def launch_gluon_mha_decode_gfx950(
             uniform_rows,
             gate_eps,
             has_gate,
+            config.num_stages,
             num_warps=config.num_warps,
+            # The pipelined loop calls arithmetic_fence from these libraries;
+            # without them the kernel keeps an unresolved symbol and does not
+            # load (HIP error 209).
+            **extern_compile_options(),
         )
     elif config.last_split_merges:
         mid_o = torch.empty(

@@ -647,6 +647,59 @@ def test_pipelined_sliding_verify_is_bitwise_single_buffered(
     assert torch.equal(pipelined.view(torch.int16), single.view(torch.int16))
 
 
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_unsplit_short_window_pipeline_is_bitwise_single_buffered(
+    fp8: bool, monkeypatch
+) -> None:
+    """Past 4 requests a 511-token window runs unsplit, each one-wave block
+    streaming the whole window, 8-9 pages, through a 2-deep pipeline. That is
+    a schedule, not new math: the rows equal the single-buffered loop's bit
+    for bit. Ergo's target sliding layer on one TP8 rank: 7 verify rows of 8
+    query heads over one KV head of 128. Lengths cover one page, a window
+    starting mid-page, and windows far into the context. The pipelined loop
+    calls intrinsics from the extern libraries, so this also guards that the
+    unsplit kernel launches with them (without them it does not load)."""
+    rows, q_heads, kv_heads, dim, window_left = 7, 8, 1, 128, 511
+    inputs = _verify_inputs(
+        [
+            rows,
+            PAGE_SIZE,
+            window_left + rows,
+            9 * PAGE_SIZE + 37,
+            300 * PAGE_SIZE + 5,
+            40000 + 13,
+        ],
+        rows,
+        q_heads,
+        kv_heads,
+        dim,
+        20261219,
+    )
+    config = decode.get_config(
+        q=inputs["q"],
+        k_cache=inputs["k_cache"],
+        max_seqlen_k=inputs["max_seqlen_k"],
+        max_seqlen_q=rows,
+        window_left=window_left,
+        softmax_scale=None,
+        long_window_split_grid=False,
+    )
+    assert (config.num_kv_splits, config.num_warps, config.num_stages) == (1, 1, 2)
+    if fp8:
+        for name in ("q", "k_cache", "v_cache"):
+            inputs[name] = inputs[name].to(torch.float8_e4m3fn)
+    pipelined = gluon_mha_decode_gfx950(
+        **inputs, window_left=window_left, long_window_split_grid=False
+    )
+    if not fp8:
+        _check_verify(pipelined, _verify_reference(inputs, window_left, None))
+    monkeypatch.setattr(decode, "_UNSPLIT_WINDOW_STAGES", 1)
+    single = gluon_mha_decode_gfx950(
+        **inputs, window_left=window_left, long_window_split_grid=False
+    )
+    assert torch.equal(pipelined.view(torch.int16), single.view(torch.int16))
+
+
 def test_short_window_verify_compiles_once_per_request_bucket() -> None:
     """A short window's split count changes with the request count only
     between at most 4 and more requests, so one warm-up on each side covers
