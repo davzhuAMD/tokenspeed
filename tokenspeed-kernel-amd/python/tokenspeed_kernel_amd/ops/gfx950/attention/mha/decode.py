@@ -949,12 +949,17 @@ class AttentionProgram:
         gate,
         GATE_EPS: gl.constexpr,
         HAS_GATE: gl.constexpr,
+        MERGE_AHEAD: gl.constexpr,
     ):
         """Let the last arriving split merge this row block and reset its
         counter; with HAS_GATE it stores ``store_rmsnorm_gated`` of the rows
-        with ``gate`` (``load_output_gate``)."""
+        with ``gate`` (``load_output_gate``). MERGE_AHEAD selects
+        ``merge_splits_ahead`` over ``merge_splits`` (same rows)."""
         if self.arrive(counters_ptr) == self.cfg.NUM_KV_SPLITS - 1:
-            output = self.merge_splits(sink_ptr, has_sink)
+            if MERGE_AHEAD:
+                output = self.merge_splits_ahead(sink_ptr, has_sink)
+            else:
+                output = self.merge_splits(sink_ptr, has_sink)
             cfg = self.cfg
             offs_m = gl.arange(
                 0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.store_layout)
@@ -1026,10 +1031,10 @@ class AttentionProgram:
         return old
 
     @gluon.jit
-    def merge_splits(self, sink_ptr, has_sink: gl.constexpr):
-        """Merge the row block's split partials (and the sink) into its FP32
-        output rows, ``[BLOCK_M, HEAD_DIM]`` in ``cfg.store_layout``. Only the
-        last arriver (see ``arrive``) may call it."""
+    def merge_splits_ahead(self, sink_ptr, has_sink: gl.constexpr):
+        """``merge_splits``'s rows, with the partials loaded unmasked ahead of
+        the merge and an empty last split skipped (see ``_merges_ahead``).
+        Only the last arriver (see ``arrive``) may call it."""
         cfg = self.cfg
         offs_m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.store_layout))
         offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.store_layout))
@@ -1145,6 +1150,89 @@ class AttentionProgram:
             self.mid_o_ptr, o_offsets + split * self.cfg.HEAD_DIM
         )
         return gl.where(valid, part_lse, -float("inf")), part_o
+
+    @gluon.jit
+    def merge_splits(self, sink_ptr, has_sink: gl.constexpr):
+        """Merge the row block's split partials (and the sink) into its FP32
+        output rows, ``[BLOCK_M, HEAD_DIM]`` in ``cfg.store_layout``. Only the
+        last arriver (see ``arrive``) may call it."""
+        cfg = self.cfg
+        offs_m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.store_layout))
+        offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.store_layout))
+        tokens = self.row_tokens(offs_m)
+        q_heads = self.row_heads(offs_m)
+        valid = self.row_valid(offs_m)
+        final_m = gl.full(
+            [cfg.BLOCK_M],
+            value=-float("inf"),
+            dtype=gl.float32,
+            layout=gl.SliceLayout(1, cfg.store_layout),
+        )
+        final_l = gl.zeros(
+            [cfg.BLOCK_M],
+            dtype=gl.float32,
+            layout=gl.SliceLayout(1, cfg.store_layout),
+        )
+        final_acc = gl.zeros(
+            [cfg.BLOCK_M, cfg.HEAD_DIM],
+            dtype=gl.float32,
+            layout=cfg.store_layout,
+        )
+        # Each split's waves stored their partials before its acq_rel
+        # increment, so this split's increment orders the partial loads
+        # after all of them, and the loads can be ordinary cached loads;
+        # volatile loads would bypass the caches and slow the merge. Only
+        # the incrementing wave acquires, but its BUFFER_INV invalidates
+        # the CU's whole vector L1 cache, which all of the work-group's
+        # waves share, and the L2's non-coherently cached lines (CDNA4
+        # ISA 9.1.10.2, Table 52), and the barrier that
+        # broadcasts the old count orders their loads after it.
+        # Unrolled, so every split's partial loads issue before the merge
+        # waits on the first: a loop waits out one load round trip per
+        # split. The merge order, and so every bit, stays the same.
+        for split in gl.static_range(cfg.NUM_KV_SPLITS):
+            base = (
+                (tokens[:, None] * cfg.NUM_Q_HEADS + q_heads[:, None])
+                * cfg.NUM_KV_SPLITS
+                + split
+            ) * cfg.HEAD_DIM + offs_d[None, :]
+            part_o = gl.load(
+                self.mid_o_ptr + base,
+                mask=valid[:, None],
+                other=0.0,
+            ).to(gl.float32)
+            lse_offset = (
+                tokens * cfg.NUM_Q_HEADS + q_heads
+            ) * cfg.NUM_KV_SPLITS + split
+            part_lse = gl.load(
+                self.mid_lse_ptr + lse_offset,
+                mask=valid,
+                other=-float("inf"),
+            ).to(gl.float32)
+            next_m = maximum(final_m, part_lse)
+            if cfg.CAUSAL_ROWS:
+                # A later query position's first splits can all precede
+                # its window, leaving -inf - -inf.
+                next_m_safe = gl.where(next_m == -float("inf"), 0.0, next_m)
+                alpha = gl.exp2(final_m - next_m_safe)
+                beta = gl.exp2(part_lse - next_m_safe)
+            else:
+                alpha = gl.exp2(final_m - next_m)
+                beta = gl.exp2(part_lse - next_m)
+            final_acc = final_acc * alpha[:, None] + part_o * beta[:, None]
+            final_l = final_l * alpha + beta
+            final_m = next_m
+        if has_sink:
+            sink_log2 = (
+                gl.load(sink_ptr + q_heads, mask=valid, other=0.0).to(gl.float32)
+                * _INV_LN2
+            )
+            next_m = maximum(final_m, sink_log2)
+            alpha = gl.exp2(final_m - next_m)
+            beta = gl.exp2(sink_log2 - next_m)
+            final_acc *= alpha[:, None]
+            final_l = final_l * alpha + beta
+        return final_acc / final_l[:, None]
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1681,6 +1769,7 @@ def _mha_decode_sliding_split_atomic(
     NUM_STAGES: gl.constexpr,
     GATE_EPS: gl.constexpr,
     HAS_GATE: gl.constexpr,
+    MERGE_AHEAD: gl.constexpr,
 ):
     cfg = AttentionConfig(
         SM_SCALE,
@@ -1739,7 +1828,7 @@ def _mha_decode_sliding_split_atomic(
 
     program.store_split(acc, l_i, m_i)
     program.finalize_splits(
-        out_ptr, sink_ptr, counters_ptr, HAS_SINK, gate, GATE_EPS, HAS_GATE
+        out_ptr, sink_ptr, counters_ptr, HAS_SINK, gate, GATE_EPS, HAS_GATE, MERGE_AHEAD
     )
 
 
@@ -1980,6 +2069,16 @@ def _split_grid_stages(
     return _full_decode_stages(
         num_kv_splits, page_size, head_dim, element_size, num_warps
     )
+
+
+def _merges_ahead(num_warps: int, num_row_blocks: int) -> bool:
+    """Whether a sliding split's last arriver merges with the partials'
+    unmasked loads issued ahead of the merge (``merge_splits_ahead``) instead
+    of masked loads in the merge loop (``merge_splits``), the same rows. Ahead pays where the loads' masks would be runtime branches: one-wave
+    blocks of a request's several row blocks (a 511-token window under a
+    7-row verify: 0.91-0.92x, MI350X). One row block (plain decode) and
+    four-wave blocks measured 1.00-1.08x, so they keep the loop."""
+    return num_warps == 1 and num_row_blocks > 1
 
 
 def _short_window_stages(
@@ -2364,6 +2463,7 @@ def launch_gluon_mha_decode_gfx950(
             config.num_stages,
             gate_eps,
             has_gate,
+            _merges_ahead(config.num_warps, config.num_row_blocks),
             num_warps=config.num_warps,
             **extern_compile_options(),
         )

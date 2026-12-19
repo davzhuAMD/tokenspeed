@@ -130,9 +130,10 @@ def _mha_decode_sliding_split():
         gate_ptr="*bf16",
         gate_stride="i32",
     )
+    # Four-wave blocks merge in the loop (_merges_ahead).
     constexprs = dict(
         _ATTENTION, NUM_KV_SPLITS=8, WINDOW_LEFT=2047, HAS_SINK=False, GATE_EPS=1e-6,
-        HAS_GATE=True, UNIFORM_ROWS=False,
+        HAS_GATE=True, UNIFORM_ROWS=False, MERGE_AHEAD=False,
     )  # fmt: skip
     return _compile_gfx950(fn, types, constexprs, 4, options=_sched_options())
 

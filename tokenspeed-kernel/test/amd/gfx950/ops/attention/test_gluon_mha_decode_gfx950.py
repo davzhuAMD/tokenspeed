@@ -766,6 +766,50 @@ def test_short_window_merge_skips_empty_last_split_bitwise(
         assert torch.equal(four.view(torch.int16), three.view(torch.int16))
 
 
+@pytest.mark.parametrize(
+    "max_seqlen_q,q_heads,kv_heads,head_dim,window_left,ahead",
+    [
+        # Ergo's target window under a 7-row verify: 4 one-wave row blocks.
+        pytest.param(7, 8, 1, 128, 511, True, id="ergo-window-verify"),
+        # Plain decode: one row block.
+        pytest.param(1, 32, 4, 64, 511, False, id="decode-one-row-block"),
+        # A 2047-token window: four-wave blocks.
+        pytest.param(7, 16, 2, 64, 2047, False, id="window-2047-d64"),
+        pytest.param(7, 8, 1, 128, 2047, False, id="window-2047-d128"),
+        pytest.param(7, 24, 4, 256, 2047, False, id="window-2047-d256"),
+    ],
+)
+def test_sliding_merge_loads_ahead_only_for_one_wave_row_blocks(
+    max_seqlen_q: int,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    window_left: int,
+    ahead: bool,
+) -> None:
+    """The last arriving split merges with the partials' loads issued ahead
+    only where that measured faster: one-wave blocks of a request's several
+    row blocks, whose masked loads would branch. Plain decode and four-wave
+    blocks keep the masked loads in the merge loop."""
+    q = torch.empty(
+        (max_seqlen_q, q_heads, head_dim), dtype=torch.bfloat16, device="cuda"
+    )
+    k_cache = torch.empty(
+        (1, PAGE_SIZE, kv_heads, head_dim), dtype=torch.bfloat16, device="cuda"
+    )
+    config = decode.get_config(
+        q=q,
+        k_cache=k_cache,
+        max_seqlen_k=FULL_MAX_SEQLEN_K,
+        max_seqlen_q=max_seqlen_q,
+        window_left=window_left,
+        softmax_scale=None,
+        long_window_split_grid=False,
+    )
+    assert config.last_split_merges and config.num_kv_splits > 1
+    assert decode._merges_ahead(config.num_warps, config.num_row_blocks) is ahead
+
+
 def test_short_window_verify_compiles_once_per_request_bucket() -> None:
     """A short window's split count changes with the request count only
     between at most 4 and more requests, so one warm-up on each side covers
@@ -1070,6 +1114,7 @@ def test_sliding_split_stores_reach_l2_before_arrival(uniform_rows) -> None:
         "NUM_STAGES": 2,
         "GATE_EPS": 1e-6,
         "HAS_GATE": True,
+        "MERGE_AHEAD": decode._merges_ahead(num_warps=4, num_row_blocks=1),
     }
     signature = dict(pointers, **{name: "constexpr" for name in constexprs})
     signature = {name: signature[name] for name in fn.arg_names}
