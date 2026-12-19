@@ -178,7 +178,7 @@ def _regions(check_parity: bool, experts_stages: bool) -> tuple[tuple[str, int],
         + expert_regions
         + ffn_boundary.regions()
         + front.regions()
-        + (() if experts_stages else xroutes.regions(GRID))
+        + (() if experts_stages else handoff.regions() + xroutes.regions(GRID))
         + ((("parity", 1),) if check_parity else ())
     )
 
@@ -280,10 +280,11 @@ def front_plan(
 ) -> Plan:
     """The split's front launch (see :func:`launch_gluon_ergo_layer_front_gfx950`):
     the stages up to the shared expert's up projection, then the FFN input
-    and the top-8 copied out for the regular path's experts. The shared
-    expert's down projection waits for the back launch: there it streams its
-    weight beside rsum, here it would hold the front launch's end. Arguments
-    as :func:`layer_plan`'s."""
+    copied out and the route table for the regular path's experts (a back
+    launch that runs the projections itself reads the FFN input from
+    ``xin``). The shared expert's down projection waits for the back launch:
+    there it streams its weight beside rsum, here it would hold the front
+    launch's end. Arguments as :func:`layer_plan`'s."""
     up_stages = tuple(
         s for s in shared.stages(BASES["shared"], rows) if s.name != "shd"
     )
@@ -337,10 +338,13 @@ def back_plan(
         shd = dataclasses.replace(shd, writes=shd.writes + ("shdf",))
     (rsum,) = handoff.back_stages(BASES["rsum"], rows)
     experts_stages = ()
+    external = ("hp", "sh", "route")
     if experts_in_launch:
         experts_stages = xroutes.stages(GRID)
         # rsum waits for every CTA's down projections.
         rsum = dataclasses.replace(rsum, reads=rsum.reads + ("xdnd",))
+        # xup's flags come from the front launch (the same tag).
+        external += ("xflag", "rplf")
     stages = (
         experts_stages
         + (shd, rsum)
@@ -353,9 +357,62 @@ def back_plan(
         chain,
         check_parity,
         False,
-        ("hp", "sh"),
+        external,
         poll_check,
         poll_timeout_shift,
+    )
+
+
+@functools.cache
+def fused_plan(
+    *,
+    rows: int,
+    chain: int,
+    check_parity: bool,
+    fold_front: bool,
+    poll_check: int = DEFAULT_POLL_CHECK,
+    poll_timeout_shift: int = DEFAULT_POLL_TIMEOUT_SHIFT,
+) -> Plan:
+    """The half as one launch with the rank's expert projections in it
+    (see :func:`launch_gluon_ergo_layer_fused_gfx950`): the front launch's
+    stages up to the shared expert's up projection and rplan's route table,
+    the projections (:mod:`xroutes`, which wait for the FFN input in ``xin``
+    and for the table), then the back launch's stages. It lays the scratch
+    out as the split's plans do. Arguments as :func:`back_plan`'s."""
+    if fold_front and rows not in FRONT_FOLD_ROWS:
+        raise ValueError(
+            f"the launch folds the next layer's front at "
+            f"{min(FRONT_FOLD_ROWS)}-{max(FRONT_FOLD_ROWS)} rows, not {rows}"
+        )
+    up_stages = tuple(
+        s for s in shared.stages(BASES["shared"], rows) if s.name != "shd"
+    )
+    (rplan,) = tuple(
+        s
+        for s in handoff.front_stages(BASES["copy"], BASES["rplan"], rows, 1)
+        if s.name == "rplan"
+    )
+    tail = (
+        front.stages(BASES["qkv"])
+        if fold_front
+        else ffn_boundary.xout_stages(BASES["xout"], rows, _blocks(rows))
+    )
+    (shd,) = shared.down_stages(BASES["shd"])
+    if fold_front:
+        shd = dataclasses.replace(shd, writes=shd.writes + ("shdf",))
+    (rsum,) = handoff.back_stages(BASES["rsum"], rows)
+    rsum = dataclasses.replace(rsum, reads=rsum.reads + ("xdnd",))
+    stages = (
+        _attn_stages(rows)
+        + up_stages
+        + (rplan,)
+        + xroutes.stages(GRID)
+        + (shd, rsum)
+        + ffn_boundary.stages({"fb": BASES["fb"]}, rows, _blocks(rows))
+        + tail
+    )
+    return _plan(
+        stages, rows, chain, check_parity, False, (), poll_check, poll_timeout_shift
     )
 
 
@@ -400,9 +457,9 @@ def gluon_ergo_layer_gfx950(
     ``ffn_ops``: (residual output ``h_out``, shared-norm gain, post-FFN gain,
     the gate's branch and stream coefficients, next input gain, ``a_out``).
     Every gain and coefficient holds the rank's owned columns.
-    ``split_ops``: the split's hand-offs (``x_out``, ``topk_ids``,
-    ``topk_weights``, ``routes``, ``sorted_routes``, ``expert_starts``,
-    ``tile_ends``, ``activated``; :mod:`handoff`, :mod:`xroutes`). The
+    ``split_ops``: the split's hand-offs (``x_out``, ``routes``,
+    ``sorted_routes``, ``expert_starts``, ``tile_ends``, ``activated``;
+    :mod:`handoff`, :mod:`xroutes`). The
     in-launch projections (:mod:`xroutes`) read ``expert_ops``' weights in
     ``Relu2WeightLayout.BLOCKS`` order and scales in TILES order.
     ``front_ops``: the next layer's front (:func:`front.qkv_stage`), read
@@ -439,16 +496,7 @@ def gluon_ergo_layer_gfx950(
     w_o, z, h, post_gain, branch_coef, stream_coef, ffn_gain = attn_ops
     w_up, w_down = shared_ops
     w_up_e, s_up_e, w_down_e, s_down_e, expert_gain = expert_ops
-    (
-        x_out,
-        topk_ids,
-        topk_weights,
-        routes,
-        sorted_routes,
-        expert_starts,
-        tile_ends,
-        activated,
-    ) = split_ops
+    x_out, routes, sorted_routes, expert_starts, tile_ends, activated = split_ops
     if schedule.has_stage(PLAN, "oproj"):
         task, active = schedule.stage_task(PLAN, "oproj")
         if active:
@@ -486,13 +534,28 @@ def gluon_ergo_layer_gfx950(
         task, active = schedule.stage_task(PLAN, "sha")
         if active:
             shared.sha_stage(mb, task, "sha")
+    if schedule.has_stage(PLAN, "xcopy"):
+        task, active = schedule.stage_task(PLAN, "xcopy")
+        if active:
+            handoff.xcopy_stage(mb, task, x_out, "xcopy")
+    if schedule.has_stage(PLAN, "rplan"):
+        _, active = schedule.stage_task(PLAN, "rplan")
+        if active:
+            handoff.rplan_stage(
+                mb,
+                sorted_routes,
+                expert_starts,
+                tile_ends,
+                RANK,
+                ROUTE_BLOCK_ROWS,
+                "rplan",
+            )
     if schedule.has_stage(PLAN, "xup"):
         # Every CTA runs its share of the up, then of the down projections.
         xroutes.up_stage(
             mb,
             w_up_e,
             s_up_e,
-            x_out,
             sorted_routes,
             expert_starts,
             tile_ends,
@@ -519,24 +582,6 @@ def gluon_ergo_layer_gfx950(
         experts.up_stage(mb, w_up_e, s_up_e, RANK, EXPERT_SCALE_TILES)
         experts.down_stage(mb, w_down_e, s_down_e, RANK, EXPERT_SCALE_TILES)
         experts.combine_stage(mb, expert_gain, RANK)
-    if schedule.has_stage(PLAN, "xcopy"):
-        task, active = schedule.stage_task(PLAN, "xcopy")
-        if active:
-            handoff.xcopy_stage(mb, task, x_out, "xcopy")
-        task, active = schedule.stage_task(PLAN, "rcopy")
-        if active:
-            handoff.rcopy_stage(mb, task, topk_ids, topk_weights, "rcopy")
-        _, active = schedule.stage_task(PLAN, "rplan")
-        if active:
-            handoff.rplan_stage(
-                mb,
-                sorted_routes,
-                expert_starts,
-                tile_ends,
-                RANK,
-                ROUTE_BLOCK_ROWS,
-                "rplan",
-            )
     if schedule.has_stage(PLAN, "rsum"):
         task, rounds = schedule.stage_rounds(PLAN, "rsum")
         for i in range(rounds):
@@ -544,8 +589,6 @@ def gluon_ergo_layer_gfx950(
                 mb,
                 task + i * G,
                 routes,
-                topk_ids,
-                topk_weights,
                 expert_gain,
                 RANK,
                 "rsum",
@@ -1021,7 +1064,7 @@ def launch_gluon_ergo_layer_gfx950(
         _attn_ops(weights, z, h),
         _ffn_ops(weights, h_out, a_out, next_gain),
         # No hand-offs in one launch: placeholders.
-        (a_out, z, h, a_out, z, z, z, a_out),
+        (a_out, a_out, z, z, z, a_out),
         None,
         scratch,
         step,
@@ -1042,9 +1085,6 @@ class SplitBuffers:
 
     Attributes:
         x: BF16 ``[rows, 8192]``: the FFN input, whole rows (xcopy).
-        topk_ids: int64 ``[rows, 8]``: each row's top-8 expert ids (rcopy).
-        topk_weights: FP32 ``[rows, 8]``: their routing weights (BF16
-            values, with the routed scaling; rcopy).
         sorted_routes, expert_starts, tile_ends: int32 ``[rows * 8]``,
             ``[33]`` and ``[32]``: the route table of the rank's experts
             (rplan), for ``ROUTE_BLOCK_ROWS``-row tiles.
@@ -1055,8 +1095,6 @@ class SplitBuffers:
     """
 
     x: torch.Tensor
-    topk_ids: torch.Tensor
-    topk_weights: torch.Tensor
     sorted_routes: torch.Tensor
     expert_starts: torch.Tensor
     tile_ends: torch.Tensor
@@ -1070,8 +1108,6 @@ class SplitBuffers:
         routes = rows * int(TOP_K)
         return SplitBuffers(
             x=self.x[:rows],
-            topk_ids=self.topk_ids[:rows],
-            topk_weights=self.topk_weights[:rows],
             sorted_routes=self.sorted_routes[:routes],
             expert_starts=self.expert_starts,
             tile_ends=self.tile_ends,
@@ -1090,10 +1126,6 @@ def split_buffers(max_rows: int, device: torch.device) -> SplitBuffers:
     routes, hidden, local = max_rows * int(TOP_K), int(HIDDEN), int(LOCAL_EXPERTS)
     return SplitBuffers(
         x=torch.empty(max_rows, hidden, dtype=torch.bfloat16, device=device),
-        topk_ids=torch.empty(max_rows, int(TOP_K), dtype=torch.int64, device=device),
-        topk_weights=torch.empty(
-            max_rows, int(TOP_K), dtype=torch.float32, device=device
-        ),
         sorted_routes=torch.empty(routes, dtype=torch.int32, device=device),
         expert_starts=torch.empty(local + 1, dtype=torch.int32, device=device),
         tile_ends=torch.empty(local, dtype=torch.int32, device=device),
@@ -1106,10 +1138,8 @@ def split_buffers(max_rows: int, device: torch.device) -> SplitBuffers:
 
 def _split_ops(buffers: SplitBuffers, rows: int) -> tuple:
     b = buffers
-    top_k, routes = int(TOP_K), rows * int(TOP_K)
+    routes = rows * int(TOP_K)
     _check("x", b.x, torch.bfloat16, (rows, int(HIDDEN)))
-    _check("topk_ids", b.topk_ids, torch.int64, (rows, top_k))
-    _check("topk_weights", b.topk_weights, torch.float32, (rows, top_k))
     _check("sorted_routes", b.sorted_routes, torch.int32, (routes,))
     _check("expert_starts", b.expert_starts, torch.int32, (int(LOCAL_EXPERTS) + 1,))
     _check("tile_ends", b.tile_ends, torch.int32, (int(LOCAL_EXPERTS),))
@@ -1117,8 +1147,6 @@ def _split_ops(buffers: SplitBuffers, rows: int) -> tuple:
     _check("activated", b.activated, torch.bfloat16, (routes, int(EXPERT_INTER)))
     return (
         b.x,
-        b.topk_ids,
-        b.topk_weights,
         b.routes,
         b.sorted_routes,
         b.expert_starts,
@@ -1298,6 +1326,71 @@ def launch_gluon_ergo_layer_back_gfx950(
     )
 
 
+def launch_gluon_ergo_layer_fused_gfx950(
+    weights: LayerWeights,
+    *,
+    z: torch.Tensor,
+    h: torch.Tensor,
+    h_out: torch.Tensor,
+    a_out: torch.Tensor,
+    next_gain: torch.Tensor,
+    buffers: SplitBuffers,
+    front_outputs: FrontOutputs | None,
+    scratch: torch.Tensor,
+    step: torch.Tensor,
+    peer_bases: torch.Tensor,
+    layer: int,
+    chain: int,
+    trace_buf,
+    stuck_rec,
+    check_parity: bool,
+    compile_only: bool,
+) -> None:
+    """The post-attention half of one decode step of a layer packed with
+    ``experts_in_launch``, as one launch: the split's two launches and the
+    rank's expert projections between them (:func:`fused_plan`). The route
+    table, the activations and the routes go through ``buffers`` inside the
+    launch (written through and read past the caches); the FFN input comes
+    from ``xin``.
+
+    Args:
+        weights: From :func:`pack_layer` with ``experts_in_launch``.
+        buffers: :class:`SplitBuffers` of the launch's rows (``x`` unused).
+        front_outputs: As :func:`launch_gluon_ergo_layer_back_gfx950`'s.
+        The other arguments are :func:`launch_gluon_ergo_layer_gfx950`'s.
+    """
+    if not weights.experts_in_launch:
+        raise ValueError("the fused launch runs layers packed with experts_in_launch")
+    _check_in_launch_layouts(weights.expert_weight_layout, weights.expert_scale_layout)
+    if int(ROUTE_BLOCK_ROWS) != int(xroutes.BLOCK_M):
+        raise ValueError("rplan's row tiles differ from the in-launch tiles")
+    if h.data_ptr() == h_out.data_ptr():
+        raise ValueError("h and h_out: two buffers (the launch reads h)")
+    rows = z.shape[0]
+    plan = fused_plan(
+        rows=rows,
+        chain=chain,
+        check_parity=check_parity,
+        fold_front=front_outputs is not None,
+    )
+    _launch(
+        weights,
+        plan,
+        _attn_ops(weights, z, h),
+        _ffn_ops(weights, h_out, a_out, next_gain),
+        _split_ops(buffers, rows),
+        front_outputs,
+        scratch,
+        step,
+        peer_bases,
+        layer,
+        trace_buf,
+        stuck_rec,
+        check_parity,
+        compile_only,
+    )
+
+
 __all__ = [
     "BASES",
     "FRONT_FOLD_ROWS",
@@ -1312,9 +1405,11 @@ __all__ = [
     "WAVES",
     "back_plan",
     "front_plan",
+    "fused_plan",
     "gluon_ergo_layer_gfx950",
     "launch_gluon_ergo_layer_back_gfx950",
     "launch_gluon_ergo_layer_front_gfx950",
+    "launch_gluon_ergo_layer_fused_gfx950",
     "launch_gluon_ergo_layer_gfx950",
     "launch_split_experts_gfx950",
     "layer_plan",

@@ -883,9 +883,10 @@ class ServerArgs:
     # (Ergo: 2 requests, 16 rows). Only models whose seam reads it accept it
     # (Ergo).
     decode_monokernel_max_rows: int | None = None
-    # Run Ergo's routed-expert projections inside the decode monokernel's
-    # back launch instead of as two launches between its two launches (the
-    # same bits, two launches a layer fewer). Needs decode_monokernel and
+    # Run each Ergo MoE layer's post-attention half as one decode
+    # monokernel launch with the routed-expert projections in it, instead of
+    # two launches around two projection launches (the same bits, three
+    # launches a layer fewer). Needs decode_monokernel and
     # ergo_expert_weight_blocks. Off by default.
     decode_monokernel_experts_in_launch: bool = False
     # A directory for each rank's decode monokernel stuck-poll record file
@@ -5943,11 +5944,12 @@ class ServerArgs:
             action=argparse.BooleanOptionalAction,
             default=ServerArgs.decode_monokernel_experts_in_launch,
             help=(
-                "With --decode-monokernel: run Ergo's routed-expert "
-                "projections inside each layer's second monokernel launch "
-                "instead of as two launches between its two launches "
-                "(bit-identical outputs; two launches a layer fewer). Needs "
-                "--ergo-expert-weight-blocks. Ergo only."
+                "With --decode-monokernel: run each Ergo MoE layer's "
+                "post-attention half as one monokernel launch with the "
+                "routed-expert projections in it, instead of two launches "
+                "around two projection launches (bit-identical outputs; three "
+                "launches a layer fewer). Needs --ergo-expert-weight-blocks. "
+                "Ergo only."
             ),
         )
         parser.add_argument(

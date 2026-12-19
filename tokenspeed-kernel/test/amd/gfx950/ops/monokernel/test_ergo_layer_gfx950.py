@@ -379,8 +379,9 @@ def _check_launch(
     partials are the regular ops' bit for bit (the split), not the in-launch
     experts' (within rounding). ``folded``: the launch folded the next
     layer's front and wrote no ``a_out``; the next input is checked as it
-    published it. Returns the whole stream after the layer and the published
-    next input (BF16 whole rows, on the CPU)."""
+    published it. Returns the whole stream after the layer, the published
+    next input (BF16 whole rows) and the launch's top-8 ids (int64
+    ``[rows, 8]``), on the CPU."""
     device = z.device
     rows = z.shape[0]
     tag, copy = launch_tag(step, lay), lay & 1
@@ -571,7 +572,7 @@ def _check_launch(
     bound = 2**-7 * want_next.float().abs() + carried * bound
     assert torch.all((nxt.float() - want_next.float()).abs() <= bound), "a_out"
     assert torch.equal(nxt.view(torch.int32), published), "a_out holds xnext"
-    return stream, nxt
+    return stream, nxt, ids
 
 
 def _check_front(nxt, next_w, table, positions, front):
@@ -606,11 +607,11 @@ def _check_front(nxt, next_w, table, positions, front):
         )
 
 
-def _check_route_table(buffers, expert_start: int) -> None:
+def _check_route_table(buffers, ids: torch.Tensor, expert_start: int) -> None:
     """The front launch's route table (rplan) equals the regular plan's of
-    its top-8, bit for bit."""
+    its top-8 ``ids`` (the launch's route pairs), bit for bit."""
     _, sorted_routes, starts, tile_ends = plan_relu2_routes_gfx950(
-        buffers.topk_ids,
+        ids.to(buffers.expert_starts.device),
         expert_start,
         LOCAL,
         int(layer.ROUTE_BLOCK_ROWS),
@@ -636,13 +637,22 @@ def _worker(
     records), "served" (through the kernel-boundary ops), "split" (two
     launches around the regular experts), "fold" / "served_fold" (the
     split / served op ending each back launch with the next layer's front),
-    or "xsplit" / "xfold" / "served_x" / "served_xfold" (the split, fold or
-    served op with the experts in the back launch, on MFMA-block weights).
-    ``scale_layout``: the experts' scale order the launches read
-    (Weights)."""
+    "xsplit" / "xfold" / "served_x" / "served_xfold" (the split, fold or
+    served op with the experts in the back launch, on MFMA-block weights),
+    or "fused" / "fused_fold" (the half in one launch with the experts in it,
+    with the parity check and stuck records). ``scale_layout``: the experts'
+    scale order the launches read (Weights)."""
     served = mode in ("served", "served_fold", "served_x", "served_xfold")
-    fold = mode in ("fold", "served_fold", "xfold", "served_xfold")
-    in_launch = mode in ("xsplit", "xfold", "served_x", "served_xfold")
+    fused_launch = mode in ("fused", "fused_fold")
+    fold = mode in ("fold", "served_fold", "xfold", "served_xfold", "fused_fold")
+    in_launch = mode in (
+        "xsplit",
+        "xfold",
+        "served_x",
+        "served_xfold",
+        "fused",
+        "fused_fold",
+    )
     vendor_split = mode in ("split", "fold", "xsplit", "xfold")
     torch.cuda.set_device(me)
     dist.init_process_group(
@@ -799,6 +809,25 @@ def _worker(
                     **operands,
                 )
                 return
+            if fused_launch:
+                f = fronts_out[i]
+                layer.launch_gluon_ergo_layer_fused_gfx950(
+                    packed[lay],
+                    buffers=split_bufs[i],
+                    front_outputs=(
+                        layer.FrontOutputs(positions=f.positions, q=f.q, k=f.k, v=f.v)
+                        if fold
+                        else None
+                    ),
+                    peer_bases=group.bases,
+                    layer=lay,
+                    trace_buf=None,
+                    stuck_rec=rec.tensor,
+                    check_parity=True,
+                    compile_only=compile_only,
+                    **operands,
+                )
+                return
             layer.launch_gluon_ergo_layer_gfx950(
                 weights[lay].packed,
                 peer_bases=group.bases,
@@ -831,7 +860,7 @@ def _worker(
             torch.cuda.synchronize()
             dist.barrier()
             w = weights[lay]
-            h_whole, nxt = _check_launch(
+            h_whole, nxt, ids = _check_launch(
                 me,
                 plan,
                 scratch,
@@ -848,8 +877,8 @@ def _worker(
             )
             if fold:
                 _check_front(nxt, weights[1 - lay], table, positions[i], front_out[i])
-            if vendor_split:
-                _check_route_table(split_bufs[i], w.expert_start)
+            if vendor_split or fused_launch:
+                _check_route_table(split_bufs[i], ids, w.expert_start)
             dist.barrier()
             h_in = hs[i]
         # Back to back on a cleared scratch: the same bits.
@@ -1051,6 +1080,32 @@ def test_served_layer_runs_the_experts_in_its_back_launch_on_8_ranks(
     mp.spawn(
         _worker,
         args=(_port(), rows, chain, None, mode, "tiles"),
+        nprocs=WORLD,
+        join=True,
+    )
+
+
+# The half in one launch, the experts in it: decode and verify rows, past 16
+# rows, folded at 7 and 14 rows, and a rank that no row routes to.
+@pytest.mark.parametrize(
+    "rows,chain,mode,no_route_rank",
+    [
+        (1, 1, "fused", None),
+        (16, 1, "fused", None),
+        (56, 7, "fused", None),
+        (7, 7, "fused_fold", None),
+        (14, 7, "fused_fold", None),
+        (7, 7, "fused", ZERO_RANK),
+    ],
+)
+def test_the_half_runs_as_one_launch_on_8_ranks(
+    rows: int, chain: int, mode: str, no_route_rank
+):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(
+        _worker,
+        args=(_port(), rows, chain, no_route_rank, mode, "tiles"),
         nprocs=WORLD,
         join=True,
     )

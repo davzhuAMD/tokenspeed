@@ -35,13 +35,23 @@ and the back launch folding the next layer's attention front.
 * ``inlaunch``: the front launch, then the back launch running the
   projections itself on the same MFMA-block weights, with the same K loop:
   two launches.
+* ``fused``: the half in one launch (``fused_plan``): the front stages,
+  the projections, the back stages.
 
 So ``splitb - split`` is the projections' kernel, ``inlaunch - splitb`` the
-launch structure. A round times ``split, splitb, inlaunch, inlaunch, splitb,
-split``; each figure is the median replay per layer of ``REPLAYS`` replays,
-max over the ranks. A delta of a round is the difference of the two arms'
+launch structure, ``fused - inlaunch`` the last launch boundary. A round
+times ``split, splitb, inlaunch, fused`` and back; each figure is the median
+replay per layer of ``REPLAYS`` replays, max over the ranks. A delta of a round is the difference of the two arms'
 means in it. Before timing, one eager pass of each arm must leave the same
-residual and next-layer q, k and v, bit for bit.
+residual and next-layer q, k and v, bit for bit, and each arm must leave its
+eager bits again after the timed replays.
+
+``--stress N`` then runs N rounds that each move every row's routing to
+another row (a seeded permutation of the rows' one-hot inputs, the same on
+every rank) and replay each arm's graph ``--stress-replays`` times back to
+back, the step and so every tag advancing each replay and the ranks drifting
+apart between replays; after each round every arm must hold the split's
+bits.
 
 ``--routing FILE`` routes each launch's rows as a recorded production step
 and layer did (``layer_bench``). The GPUs must be otherwise idle.
@@ -83,12 +93,21 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import layer  # noqa: E402
 
 WORLD, HIDDEN, OWNED, ATTN, HEAD_DIM = 8, 8192, 1024, 1024, 128
-ARMS = ("split", "splitb", "inlaunch")
-ORDER = ("split", "splitb", "inlaunch", "inlaunch", "splitb", "split")
-LAUNCHES = {"split": 4, "splitb": 4, "inlaunch": 2}
+ARMS = ("split", "splitb", "inlaunch", "fused")
+ORDER = ARMS + ARMS[::-1]
+LAUNCHES = {"split": 4, "splitb": 4, "inlaunch": 2, "fused": 1}
 
 
-def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> None:
+def _worker(
+    me: int,
+    port: int,
+    rows_list,
+    routing,
+    rounds: int,
+    stress: int,
+    stress_replays: int,
+    results,
+) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -155,6 +174,7 @@ def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> Non
                     dataclasses.replace(p, experts_in_launch=False) for p in blocks
                 ],
                 "inlaunch": blocks,
+                "fused": blocks,
             }
             positions = torch.randint(
                 0, POSITIONS, (rows,), generator=torch.Generator().manual_seed(rows)
@@ -194,6 +214,21 @@ def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> Non
                         check_parity=False,
                         compile_only=compile_only,
                     )
+                    if arm == "fused":
+                        layer.launch_gluon_ergo_layer_fused_gfx950(
+                            w,
+                            z=z[i],
+                            h=hs[i],
+                            h_out=h_outs[arm][i],
+                            a_out=a_out,
+                            next_gain=nxt[i].input_gain[own].contiguous(),
+                            buffers=bufs,
+                            front_outputs=fronts[arm][i],
+                            **shared_args,
+                        )
+                        if compile_only:
+                            return
+                        continue
                     layer.launch_gluon_ergo_layer_front_gfx950(
                         w, z=z[i], h=hs[i], buffers=bufs, **shared_args
                     )
@@ -233,9 +268,10 @@ def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> Non
                 dist.barrier()
             bits = all(
                 torch.equal(a, b)
-                for other in ("splitb", "inlaunch")
+                for other in ARMS[1:]
                 for a, b in zip(written("split"), written(other))
             )
+            eager = {a: [t.clone() for t in written(a)] for a in ARMS}
             graphs = {}
             for arm in ARMS:
                 graph = torch.cuda.CUDAGraph()
@@ -248,16 +284,52 @@ def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> Non
             for _ in range(rounds):
                 for arm in ORDER:
                     times.append(_median_us(graphs[arm]))
+            # The timed replays leave each arm's eager bits.
+            replayed = all(
+                torch.equal(a, b)
+                for arm in ARMS
+                for a, b in zip(written(arm), eager[arm])
+            )
+            # Rounds in which each arm but the split differs from the split.
+            stressed = [0] * (len(ARMS) - 1)
+            base = [h.clone() for h in hs]
+            for k in range(stress):
+                perm = torch.randperm(
+                    rows, generator=torch.Generator().manual_seed(rows * 1000 + k)
+                ).to(device)
+                for h, b in zip(hs, base):
+                    h.copy_(b[perm])
+                for arm in ORDER[: len(ARMS)]:
+                    for _ in range(stress_replays):
+                        graphs[arm].replay()
+                    torch.cuda.synchronize()
+                dist.barrier()
+                for j, other in enumerate(ARMS[1:]):
+                    stressed[j] += int(
+                        not all(
+                            torch.equal(a, b)
+                            for a, b in zip(written("split"), written(other))
+                        )
+                    )
+            for h, b in zip(hs, base):
+                h.copy_(b)
             gathered = [
                 torch.empty(len(times), dtype=torch.float64) for _ in range(WORLD)
             ]
             dist.all_gather(gathered, torch.tensor(times, dtype=torch.float64))
-            ok = [torch.empty(1, dtype=torch.int32) for _ in range(WORLD)]
-            dist.all_gather(ok, torch.tensor([int(bits)], dtype=torch.int32))
+            ok = [
+                torch.empty(2 + len(stressed), dtype=torch.int32) for _ in range(WORLD)
+            ]
+            dist.all_gather(
+                ok,
+                torch.tensor([int(bits), int(replayed), *stressed], dtype=torch.int32),
+            )
             if me == 0:
                 results[rows] = (
                     torch.stack(gathered).max(dim=0).values.tolist(),
-                    all(int(o) for o in ok),
+                    all(int(o[0]) for o in ok),
+                    all(int(o[1]) for o in ok),
+                    [max(int(o[2 + j]) for o in ok) for j in range(len(stressed))],
                 )
             del graphs
     finally:
@@ -270,7 +342,16 @@ def _port() -> int:
         return sock.getsockname()[1]
 
 
-def _report(rows: int, routing: str, times: list[float], bits: bool) -> None:
+def _report(
+    rows: int,
+    routing: str,
+    times: list[float],
+    bits: bool,
+    replayed: bool,
+    stressed: list[int],
+    stress: int,
+    stress_replays: int,
+) -> None:
     """Print one row count's figures (``times``: the max over the ranks of
     every measurement, in ``ORDER`` per round)."""
     per = len(ORDER)
@@ -301,12 +382,17 @@ def _report(rows: int, routing: str, times: list[float], bits: bool) -> None:
         + "; ".join(
             compare(a, b)
             for a, b in (
+                ("fused", "split"),
                 ("inlaunch", "split"),
+                ("fused", "inlaunch"),
                 ("inlaunch", "splitb"),
                 ("splitb", "split"),
             )
         )
-        + f"; bits equal: {bits}",
+        + f"; bits equal: {bits}, after the timed replays: {replayed}; stress "
+        f"{stress} rounds x {stress_replays} replays an arm, rounds with bits "
+        f"differing from the split's (max over ranks): "
+        + ", ".join(f"{a} {n}" for a, n in zip(ARMS[1:], stressed)),
         flush=True,
     )
 
@@ -316,6 +402,18 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--routing", default=None, help="a recorded routing .pt")
     parser.add_argument("--rounds", type=int, default=10, help="ABBA rounds")
+    parser.add_argument(
+        "--stress",
+        type=int,
+        default=0,
+        help="rounds of row-permuted routing after the timing (0: none)",
+    )
+    parser.add_argument(
+        "--stress-replays",
+        type=int,
+        default=25,
+        help="back-to-back graph replays an arm in a stress round",
+    )
     parser.add_argument("rows", type=int, nargs="*", default=[7, 14])
     args = parser.parse_args()
     for rows in args.rows:
@@ -329,13 +427,30 @@ def main() -> None:
         results = manager.dict()
         mp.spawn(
             _worker,
-            args=(_port(), args.rows, args.routing, args.rounds, results),
+            args=(
+                _port(),
+                args.rows,
+                args.routing,
+                args.rounds,
+                args.stress,
+                args.stress_replays,
+                results,
+            ),
             nprocs=WORLD,
             join=True,
         )
         for rows in args.rows:
-            times, bits = results[rows]
-            _report(rows, routing, times, bits)
+            times, bits, replayed, stressed = results[rows]
+            _report(
+                rows,
+                routing,
+                times,
+                bits,
+                replayed,
+                stressed,
+                args.stress,
+                args.stress_replays,
+            )
 
 
 if __name__ == "__main__":

@@ -173,13 +173,13 @@ if _ergo_layer is not None:
         front: Any,
         compile_only: bool,
     ) -> None:
-        # Serving runs the half as two launches (layer.py: the split). The
-        # front launch writes the expert projections' inputs and route table
-        # into the persistent buffers. The regular path's projections then
-        # run as their own launches, which outpace the single launch's
-        # expert stages at every measured row count but one row; or, packed
-        # with experts_in_launch, the back launch runs them itself. The back
-        # launch reads their routes.
+        # Serving runs the half as two launches (layer.py: the split) around
+        # the regular path's expert projections, which outpace the single
+        # launch's expert stages at every measured row count but one row: the
+        # front launch writes the projections' inputs and route table into
+        # the persistent buffers and the back launch reads their routes. A
+        # layer packed with experts_in_launch runs as one launch with the
+        # projections in it (layer.fused_plan).
         rows = z.shape[0]
         hand_off = buffers.head(rows)
         common = dict(
@@ -196,29 +196,42 @@ if _ergo_layer is not None:
             check_parity=False,
             compile_only=compile_only,
         )
+        front_outputs = (
+            None
+            if front is None
+            else _ergo_layer.FrontOutputs(
+                positions=front.positions, q=front.q, k=front.k, v=front.v
+            )
+        )
+        if weights.experts_in_launch:
+            _ergo_layer.launch_gluon_ergo_layer_fused_gfx950(
+                weights,
+                z=z,
+                h=h,
+                h_out=h_out,
+                a_out=a_out,
+                next_gain=next_gain,
+                buffers=hand_off,
+                front_outputs=front_outputs,
+                **common,
+            )
+            return
         _ergo_layer.launch_gluon_ergo_layer_front_gfx950(
             weights, z=z, h=h, buffers=hand_off, **common
         )
-        if not weights.experts_in_launch:
-            if compile_only:
-                # Compile the expert projections too, so no rank compiles
-                # them between its two launches while its peers poll. An
-                # empty route table gives them no tile.
-                hand_off.expert_starts.zero_()
-                hand_off.tile_ends.zero_()
-            _ergo_layer.launch_split_experts_gfx950(weights, hand_off)
+        if compile_only:
+            # Compile the expert projections too, so no rank compiles them
+            # between its two launches while its peers poll. An empty route
+            # table gives them no tile.
+            hand_off.expert_starts.zero_()
+            hand_off.tile_ends.zero_()
+        _ergo_layer.launch_split_experts_gfx950(weights, hand_off)
         _ergo_layer.launch_gluon_ergo_layer_back_gfx950(
             weights,
             buffers=hand_off,
             h_out=h_out,
             a_out=a_out,
             next_gain=next_gain,
-            front_outputs=(
-                None
-                if front is None
-                else _ergo_layer.FrontOutputs(
-                    positions=front.positions, q=front.q, k=front.k, v=front.v
-                )
-            ),
+            front_outputs=front_outputs,
             **common,
         )
