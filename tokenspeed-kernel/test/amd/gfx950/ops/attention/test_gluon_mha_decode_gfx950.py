@@ -1054,6 +1054,23 @@ def test_balanced_rows_match_reference_and_replay(
     _check_verify(replayed, _verify_reference(inputs, -1, sinks))
 
 
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+def test_balanced_one_request_layout_is_bitwise_row_order(
+    head_dim: int, monkeypatch
+) -> None:
+    """At one request the balanced kernel's K/V page tiles take the
+    conflict-free LDS layout. Only where the data sits in LDS changes, so the
+    rows equal the row-order layout's bit for bit. Shapes: Ergo's global layer
+    on one TP8 rank (7 verify rows of 8 query heads over one KV head) at each
+    head dim the layout covers, over many splits that end mid-page."""
+    inputs = _verify_inputs([2000 * PAGE_SIZE + 37], 7, 8, 1, head_dim, 20261219)
+    conflict_free = _balanced(inputs)
+    _check_verify(conflict_free, _verify_reference(inputs, -1, None))
+    monkeypatch.setattr(decode, "_balanced_kv_conflict_free", lambda requests: False)
+    row_order = _balanced(inputs)
+    assert torch.equal(conflict_free.view(torch.int16), row_order.view(torch.int16))
+
+
 @pytest.mark.parametrize("max_seqlen_q", [1, VERIFY_TOKENS], ids=["decode", "verify"])
 def test_balanced_stale_schedule_covers_grown_lengths(max_seqlen_q: int) -> None:
     """A drafter's steps grow the lengths after the step's schedule was
