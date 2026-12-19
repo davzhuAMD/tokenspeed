@@ -303,10 +303,10 @@ def takes_monokernels(rows: int, ctx: ForwardContext, gate: RowGate) -> bool:
 
 
 def experts_in_launch_switch() -> bool:
-    """Whether each layer's second launch runs the routed experts'
-    projections itself (``--decode-monokernel-experts-in-launch``; the
-    weights then load in the MFMA-block order) instead of the split's two
-    projection launches between its launches."""
+    """Whether each layer's half runs as one launch with the routed
+    experts' projections in it (``--decode-monokernel-experts-in-launch``;
+    the weights then load in the MFMA-block order) instead of the split's two
+    launches around two projection launches."""
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     return bool(global_server_args_dict["decode_monokernel_experts_in_launch"])
@@ -633,7 +633,7 @@ def prepare_monokernel_state(
             else "none folds the next layer's attention front"
         )
         + (
-            "; the routed experts run in each layer's second launch"
+            "; each layer's half runs as one launch, the routed experts in it"
             if experts_in_launch_switch()
             else "; the routed experts run as two launches between a layer's two"
         )

@@ -47,7 +47,8 @@ launch reads what the front launch wrote.
 
 A layer packed with `experts_in_launch` (served with
 `--decode-monokernel-experts-in-launch`, which needs the MFMA-block weights)
-runs the projections in its back launch instead (`xroutes.py`): the same
+serves as one launch with the projections in it instead (`fused_plan`;
+`xroutes.py`): the same
 16-row tiles, MFMA chains and K order as `gluon_relu2_moe_routes_gfx950`, so
 the routes are its bits. It reads the weights in `Relu2WeightLayout.BLOCKS`
 order straight into the MFMA operand registers (the K loop of
