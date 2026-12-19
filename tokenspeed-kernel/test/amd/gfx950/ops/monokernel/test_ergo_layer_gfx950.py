@@ -1136,6 +1136,7 @@ def _sweep_worker(me: int, port: int) -> None:
                     layer_index=lay,
                     chain=chain,
                     buffers=buffers,
+                    front=None,
                 )
                 outs += [h_out, a_out]
                 h_in = h_out
