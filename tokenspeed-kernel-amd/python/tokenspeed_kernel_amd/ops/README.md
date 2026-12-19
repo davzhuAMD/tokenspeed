@@ -4170,6 +4170,20 @@ its successor's copies before or after reading its own stage from LDS
 waits on memory, so the 16-row up projection starts the copies first, as
 the Triton kernel does; the deeper down projection reads first.
 
+`project_relu2_moe_routes_gfx950` takes the weight copies' cache policy
+(`Relu2WeightCopies`) explicitly; every mode gives the same bits, and
+serving passes `relu2_routes_weight_copies(block_rows)`, the measured mode
+of the tile height (`CACHED` for every height today). `CACHED` allocates
+the weights in L2, so the row tiles of one expert, which run side by side on
+one XCD (programs `N / BLOCK_N` apart, a multiple of 8), can share them
+there. `NONTEMPORAL` sets the `nt` bit on the weight copies (`.cg`).
+`LONE_NONTEMPORAL` streams an expert with one row tile non-temporally and
+keeps an expert with several cached, as vLLM's Ergo expert kernel does; it
+runs the K loop in one of two copies picked per program, which costs the
+epilogue's layout-conversion scratch in LDS (2-8 KB: the 16-row down tile
+then fits one CTA a CU instead of two). Scales and inputs stay cached in
+every mode.
+
 The combine runs one program per token over its `top_k` slots in order:
 BF16 rounding, the RMS reduction in Triton's per-lane layout, the gain, BF16
 rounding and the weighted FP32 sum, with `enable_fp_fusion=False`. Unlike
