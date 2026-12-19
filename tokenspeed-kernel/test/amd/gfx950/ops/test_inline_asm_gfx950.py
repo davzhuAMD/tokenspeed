@@ -160,8 +160,10 @@ def _mha_decode_balanced():
     )
 
     types = dict(_ATTENTION_POINTERS, num_requests="i32", schedule_ptr="*i32")
+    # The K/V layout at one or two requests (_balanced_kv_conflict_free).
+    constexprs = dict(_ATTENTION, CONFLICT_FREE_KV=True)
     return _compile_gfx950(
-        fn, types, dict(_ATTENTION), 4, ("num_requests",), _sched_options()
+        fn, types, constexprs, 4, ("num_requests",), _sched_options()
     )
 
 
