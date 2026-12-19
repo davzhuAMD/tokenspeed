@@ -96,7 +96,51 @@ if current_platform().is_amd:
         },
     )
     def gluon_mha_decode_gfx950(*args, enable_pdl: bool = False, **kwargs):
-        return _decode_impl(*args, **kwargs)
+        return _decode_impl(*args, long_window_split_grid=False, **kwargs)
+
+    # The same decode with sliding windows of more than 64 pages on the split
+    # grid and the reduce kernel; selected only by callers that request the
+    # long_window_split_grid feature (its partials merge in another order).
+    @register_kernel(
+        "attention",
+        "mha_decode_with_kvcache",
+        name="gluon_mha_decode_long_window_gfx950",
+        solution="gluon",
+        features={
+            "rmsnorm_output_gate",
+            "uniform_row_groups",
+            "long_window_split_grid",
+        },
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures(
+            ("q", "k_cache", "v_cache"),
+            "dense",
+            {
+                torch.float16,
+                torch.bfloat16,
+                torch.float8_e4m3fn,
+                torch.float8_e5m2,
+            },
+        ),
+        # Below gluon_mha_decode_gfx950: calls that do not request the feature
+        # keep that leaf.
+        priority=Priority.SPECIALIZED,
+        traits={
+            "head_dim": frozenset({64, 128, 256}),
+            "page_size": frozenset({64}),
+            "window_sink": frozenset({False}),
+            "logit_cap": frozenset({False}),
+            "return_lse": frozenset({False}),
+            "sinks": frozenset({False, True}),
+            "sliding_window": frozenset({False, True}),
+        },
+    )
+    def gluon_mha_decode_long_window_gfx950(*args, enable_pdl: bool = False, **kwargs):
+        return _decode_impl(*args, long_window_split_grid=True, **kwargs)
 
     # The balanced-schedule decode: full attention split by a schedule that
     # mha_decode_schedule computes from the lengths once per step. It reads

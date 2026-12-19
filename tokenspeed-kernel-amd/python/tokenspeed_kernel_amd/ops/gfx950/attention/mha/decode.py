@@ -80,6 +80,20 @@ _DECODE_MAX_BLOCK_M = 64
 # Sliding windows, or contexts, of at most this many pages are short: their
 # rows take one-wave work-groups, and their split counts follow the pages.
 _SHORT_WINDOW_PAGES = 16
+# Sliding windows of more than this many pages are long (the DSpark drafter's
+# 32K-token window has 512). The last arriving split's merge reads every
+# split's partial rows on one CU, which holds it to a few splits that each
+# stream a long run of pages. With long_window_split_grid (opt-in: more
+# splits merge the partials in a different order), long windows take the
+# split grid instead, as full attention does: up to _FULL_DECODE_MAX_SPLITS
+# splits of at least _LONG_WINDOW_SPLIT_PAGES window pages, merged by the
+# reduce kernel, one wave per query row and head, and about one work-group per
+# CU: at 64 splits a work-group pipelines its pages through 128 KB of LDS, so
+# two cannot share a CU (8 requests at 64K: 48.6 us with 64 splits, 38.4 us
+# with 32, MI350X). The count is a power of two, so batch sizes share a few
+# compiled variants. The drafter's attention at 64K: 79.1 -> 19.4 us.
+_LONG_WINDOW_PAGES = 64
+_LONG_WINDOW_SPLIT_PAGES = 8
 _SLIDING_SPLIT_COUNTERS: dict[tuple[int, int, int, int], torch.Tensor] = {}
 
 
@@ -114,7 +128,9 @@ _SLIDING_SPLIT_COUNTERS: dict[tuple[int, int, int, int], torch.Tensor] = {}
 # are not its limit (Ergo's 512-token window ran 2% slower), and full
 # attention's verify ran 14-19% faster at one request but 4-12% slower at two
 # or more requests with 32 MB or more of KV from memory, so both keep row
-# order.
+# order. The swizzled copies' lanes fetch 64-byte runs out of address order,
+# which costs the texture addresser more cycles (TA_TA_BUSY 16-70% higher)
+# once a kernel streams near the memory rate.
 
 
 @gluon.constexpr_function
@@ -1780,6 +1796,9 @@ class LaunchConfig(NamedTuple):
     page_size: int
     num_kv_splits: int
     num_stages: int
+    # A sliding window's last arriving split merges the partials (the
+    # atomic-counter kernel); otherwise the reduce kernel does.
+    last_split_merges: bool
     block_m: int
     block_n: int
     num_warps: int
@@ -1880,6 +1899,7 @@ def get_config(
     max_seqlen_q: int,
     window_left: int,
     softmax_scale: float | None,
+    long_window_split_grid: bool,
 ) -> LaunchConfig:
     head_dim = q.shape[2]
     page_size = k_cache.shape[1]
@@ -1894,6 +1914,9 @@ def get_config(
     effective_seqlen_k = min(max_seqlen_k, window_left) if is_sliding else max_seqlen_k
     num_pages = (effective_seqlen_k + page_size - 1) // page_size
     short_window = is_sliding and num_pages <= _SHORT_WINDOW_PAGES
+    long_window = (
+        long_window_split_grid and is_sliding and num_pages > _LONG_WINDOW_PAGES
+    )
     if short_window:
         # A short window (or a shorter context) gives a four-wave work-group
         # too few pages to share, so the rows take one-wave work-groups of 16
@@ -1913,6 +1936,15 @@ def get_config(
         if num_requests > 4:
             num_kv_splits //= num_row_blocks
         num_kv_splits = builtins.max(1, min(8, num_kv_splits))
+    elif long_window:
+        grid_splits = builtins.max(
+            1, _GFX950_SM_COUNT // (num_requests * num_kv_heads * num_row_blocks)
+        )
+        num_kv_splits = min(
+            _FULL_DECODE_MAX_SPLITS,
+            num_pages // _LONG_WINDOW_SPLIT_PAGES,
+            1 << (grid_splits.bit_length() - 1),
+        )
     elif is_sliding:
         target_splits = 8 if num_requests <= 4 else 4
         num_kv_splits = builtins.max(1, min(target_splits, num_pages))
@@ -1938,7 +1970,7 @@ def get_config(
             if short_window
             else (
                 _SLIDING_DECODE_STAGES
-                if is_sliding
+                if is_sliding and not long_window
                 else _full_decode_stages(
                     num_kv_splits,
                     page_size,
@@ -1948,6 +1980,7 @@ def get_config(
                 )
             )
         ),
+        last_split_merges=is_sliding and not long_window,
         block_m=block_m,
         block_n=block_n,
         num_warps=num_warps,
@@ -2010,8 +2043,15 @@ def launch_gluon_mha_decode_gfx950(
     output_gate: torch.Tensor | None = None,
     output_gate_eps: float | None = None,
     uniform_row_groups: int = 1,
+    *,
+    long_window_split_grid: bool,
 ) -> torch.Tensor:
     """Run paged MHA decode on the split grid.
+
+    ``long_window_split_grid`` True runs sliding windows of more than
+    _LONG_WINDOW_PAGES pages on the split grid with the reduce kernel (more
+    splits, so the partials merge in a different order); False keeps them on
+    the last-arriver split kernel.
 
     ``uniform_row_groups`` G > 1 says the call lists one request per query
     row (``max_seqlen_q`` 1) and that each run of G consecutive rows shares
@@ -2050,6 +2090,7 @@ def launch_gluon_mha_decode_gfx950(
         max_seqlen_q=max_seqlen_q,
         window_left=window_left,
         softmax_scale=softmax_scale,
+        long_window_split_grid=long_window_split_grid,
     )
     if uniform_rows:
         # Keep the split count of the one-row requests the call lists: splits
@@ -2061,12 +2102,13 @@ def launch_gluon_mha_decode_gfx950(
             max_seqlen_q=1,
             window_left=window_left,
             softmax_scale=softmax_scale,
+            long_window_split_grid=long_window_split_grid,
         ).num_kv_splits
         config = config._replace(
             num_kv_splits=num_kv_splits,
             num_stages=(
                 config.num_stages
-                if config.is_sliding
+                if config.last_split_merges
                 else _full_decode_stages(
                     num_kv_splits,
                     config.page_size,
@@ -2125,7 +2167,7 @@ def launch_gluon_mha_decode_gfx950(
             has_gate,
             num_warps=config.num_warps,
         )
-    elif config.is_sliding:
+    elif config.last_split_merges:
         mid_o = torch.empty(
             (total_q, config.num_q_heads, config.num_kv_splits, config.head_dim),
             device=q.device,
@@ -2176,7 +2218,8 @@ def launch_gluon_mha_decode_gfx950(
             **extern_compile_options(),
         )
     else:
-        # Always use split-k for full attention
+        # Full attention and long windows: the splits store their partials
+        # and the reduce kernel merges them.
         mid_o = torch.empty(
             (total_q, config.num_q_heads, config.num_kv_splits, config.head_dim),
             device=q.device,

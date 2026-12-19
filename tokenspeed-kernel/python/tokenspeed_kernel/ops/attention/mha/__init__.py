@@ -477,6 +477,10 @@ _RMSNORM_OUTPUT_GATE = frozenset({"rmsnorm_output_gate"})
 # Feature of decode kernels that read mha_decode_with_kvcache's
 # uniform_row_groups and run each group of one-row requests as one request.
 _UNIFORM_ROW_GROUPS = frozenset({"uniform_row_groups"})
+# Feature of decode kernels that run sliding windows of more than 64 pages on
+# their split grid with a reduce (mha_decode_with_kvcache's
+# long_window_split_grid).
+_LONG_WINDOW_SPLIT_GRID = frozenset({"long_window_split_grid"})
 # Feature of decode kernels that should take the single-token decode rows of
 # a mixed prefill/decode batch (see mha_plan).
 _MIXED_BATCH_ROWS = frozenset({"mixed_batch_rows"})
@@ -567,6 +571,7 @@ def mha_decode_with_kvcache(
     output_gate: torch.Tensor | None = None,
     output_gate_eps: float | None = None,
     uniform_row_groups: int = 1,
+    long_window_split_grid: bool = False,
 ) -> AttentionResult:
     """MHA decode with paged KV cache.
 
@@ -614,6 +619,14 @@ def mha_decode_with_kvcache(
             with the ``uniform_row_groups`` feature then reads each run's keys
             once for its G rows, with the same bits; any other kernel serves
             the rows as the one-row requests they are. 1 asserts nothing.
+        long_window_split_grid: True requires a kernel with the
+            ``long_window_split_grid`` feature, which runs sliding windows of
+            more than 64 pages on many splits merged by a reduce (the DSpark
+            drafter's 32K window). Its partials merge in a different order
+            than the default kernel's, so it is opt-in
+            (``--drafter-attention-split-grid``); selection fails rather than
+            falling back when no kernel has it. False, like a call without a
+            split ``schedule``, takes the default kernels.
         override: Optional kernel override name.
         solution: Optional kernel solution to force through normal selection.
         block_draft: Select noncausal draft-block attention via its trait.
@@ -656,6 +669,8 @@ def mha_decode_with_kvcache(
     features = _SPLIT_SCHEDULE if schedule is not None else frozenset()
     if batch_invariant:
         features = features | _BATCH_INVARIANT
+    if long_window_split_grid:
+        features = features | _LONG_WINDOW_SPLIT_GRID
     gate_kwargs = {}
     group_kwargs = {}
     kernel = None

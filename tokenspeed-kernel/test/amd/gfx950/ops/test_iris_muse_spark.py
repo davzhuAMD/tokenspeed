@@ -2614,6 +2614,7 @@ def _muse_sliding_attention_tail_worker(rank, world_size, device, first_epoch):
             max_seqlen_q=8,
             window_left=window,
             softmax_scale=0.125,
+            long_window_split_grid=False,
         )
         normed = weightless_rmsnorm_gated_sigmoid(
             attended.view(rows, 1024), qkvg[:rows, 1280:], 16, 64, 1e-6, False

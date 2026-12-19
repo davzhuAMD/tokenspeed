@@ -128,6 +128,7 @@ def _decode(q, k_cache, v_cache, page_table, cache_seqlens, sinks, window_left):
         q_scale=None,
         k_scale=None,
         v_scale=None,
+        long_window_split_grid=False,
     )
 
 
@@ -189,6 +190,7 @@ def test_full_decode_config_keeps_prefetch_within_vmcnt() -> None:
         max_seqlen_q=1,
         window_left=-1,
         softmax_scale=None,
+        long_window_split_grid=False,
     )
     assert (config.num_kv_splits, config.num_stages) == (64, 1)
 
@@ -205,6 +207,7 @@ def test_full_decode_config_keeps_head_dim_256_pipeline_within_lds() -> None:
         max_seqlen_q=8,
         window_left=-1,
         softmax_scale=None,
+        long_window_split_grid=False,
     )
     assert (config.num_kv_splits, config.num_warps, config.num_stages) == (64, 4, 1)
 
@@ -284,6 +287,7 @@ def test_full_decode_ragged_rows_match_reference(
         max_seqlen_q=1,
         window_left=-1,
         softmax_scale=None,
+        long_window_split_grid=False,
     )
     assert config.num_stages == num_stages
 
@@ -295,6 +299,7 @@ def test_full_decode_ragged_rows_match_reference(
             page_table=page_table,
             cache_seqlens=cache_seqlens,
             max_seqlen_k=FULL_MAX_SEQLEN_K,
+            long_window_split_grid=False,
         )
 
     actual = invoke()
@@ -334,6 +339,7 @@ def test_full_decode_ragged_rows_match_reference(
         page_table=far_table,
         cache_seqlens=cache_seqlens,
         max_seqlen_k=FULL_MAX_SEQLEN_K,
+        long_window_split_grid=False,
     )
     torch.cuda.synchronize()
     torch.testing.assert_close(far[nonempty], actual[nonempty], atol=0, rtol=0)
@@ -452,18 +458,22 @@ _VERIFY_SHAPES = {
 }
 _VERIFY_WINDOWS = {
     "full": -1,
+    "window-8191": 8191,
     "window-2047": 2047,
     "window-511": 511,
     "window-255": 255,
     "window-40": 40,
 }
-# Every shape runs full attention and the long (row-tiled) window. The short
+# Every shape runs full attention and the long (row-tiled) window. A window
+# of more than 64 pages (8191) runs on the opt-in long-window split grid and
+# the reduce kernel on the 64-row, head dim 128 and 256 shapes. The short
 # windows (one-wave blocks of 16 rows) run on the shapes where they split
 # (511 and 255 over few row blocks), straddle query positions (96 rows) or
 # change the head dim. Sinks alternate so every window runs with and without.
 _VERIFY_CASES = [
     ("64-rows", "full", False),
     ("64-rows", "window-2047", True),
+    ("64-rows", "window-8191", False),
     ("64-rows", "window-511", False),
     ("64-rows", "window-40", True),
     ("16-rows", "full", True),
@@ -477,6 +487,7 @@ _VERIFY_CASES = [
     ("128-rows", "window-2047", False),
     ("head-dim-128", "full", False),
     ("head-dim-128", "window-2047", True),
+    ("head-dim-128", "window-8191", True),
     ("head-dim-128", "window-255", True),
     ("96-rows", "full", True),
     ("96-rows", "window-2047", False),
@@ -484,6 +495,7 @@ _VERIFY_CASES = [
     ("96-rows", "window-40", False),
     ("head-dim-256-decode", "full", False),
     ("head-dim-256-decode", "window-2047", True),
+    ("head-dim-256-decode", "window-8191", False),
     ("head-dim-256-decode", "window-511", True),
     ("head-dim-256-decode", "window-40", False),
     ("head-dim-256", "full", True),
@@ -493,12 +505,14 @@ _VERIFY_CASES = [
 
 
 @pytest.mark.parametrize(
-    "max_seqlen_q,q_heads,kv_heads,head_dim,window_left,with_sinks",
+    "max_seqlen_q,q_heads,kv_heads,head_dim,window_left,with_sinks,"
+    "long_window_split_grid",
     [
         pytest.param(
             *_VERIFY_SHAPES[shape],
             _VERIFY_WINDOWS[window],
             sinks,
+            window == "window-8191",
             id=f"{shape}-{window}-{'sinks' if sinks else 'no-sinks'}",
         )
         for shape, window, sinks in _VERIFY_CASES
@@ -511,6 +525,7 @@ def test_verify_rows_match_reference_and_replay(
     head_dim: int,
     window_left: int,
     with_sinks: bool,
+    long_window_split_grid: bool,
 ) -> None:
     """Speculative verify: each request's last ``max_seqlen_q`` cached tokens
     are queries, and query ``i`` sees the cache up to and including itself.
@@ -542,7 +557,12 @@ def test_verify_rows_match_reference_and_replay(
     )
 
     def invoke() -> torch.Tensor:
-        return gluon_mha_decode_gfx950(**inputs, window_left=window_left, sinks=sinks)
+        return gluon_mha_decode_gfx950(
+            **inputs,
+            window_left=window_left,
+            sinks=sinks,
+            long_window_split_grid=long_window_split_grid,
+        )
 
     _check_verify(invoke(), _verify_reference(inputs, window_left, sinks))
 
@@ -581,9 +601,17 @@ def test_verify_is_deterministic_across_runs(window_left: int, fp8: bool) -> Non
     if fp8:
         for name in ("q", "k_cache", "v_cache"):
             inputs[name] = inputs[name].to(torch.float8_e4m3fn)
-    first = gluon_mha_decode_gfx950(**inputs, window_left=window_left)
+    first = gluon_mha_decode_gfx950(
+        **inputs,
+        window_left=window_left,
+        long_window_split_grid=False,
+    )
     for _ in range(20):
-        again = gluon_mha_decode_gfx950(**inputs, window_left=window_left)
+        again = gluon_mha_decode_gfx950(
+            **inputs,
+            window_left=window_left,
+            long_window_split_grid=False,
+        )
         assert torch.equal(again.view(torch.int16), first.view(torch.int16))
 
 
@@ -605,9 +633,17 @@ def test_pipelined_sliding_verify_is_bitwise_single_buffered(
     if fp8:
         for name in ("q", "k_cache", "v_cache"):
             inputs[name] = inputs[name].to(torch.float8_e4m3fn)
-    pipelined = gluon_mha_decode_gfx950(**inputs, window_left=2047)
+    pipelined = gluon_mha_decode_gfx950(
+        **inputs,
+        window_left=2047,
+        long_window_split_grid=False,
+    )
     monkeypatch.setattr(decode, "_SLIDING_DECODE_STAGES", 1)
-    single = gluon_mha_decode_gfx950(**inputs, window_left=2047)
+    single = gluon_mha_decode_gfx950(
+        **inputs,
+        window_left=2047,
+        long_window_split_grid=False,
+    )
     assert torch.equal(pipelined.view(torch.int16), single.view(torch.int16))
 
 
@@ -622,7 +658,11 @@ def test_short_window_verify_compiles_once_per_request_bucket() -> None:
         # Distinct lengths of 10 pages each keep the page-table stride fixed.
         lengths = [600 + slot for slot in range(batch)]
         inputs = _verify_inputs(lengths, width, q_heads, kv_heads, dim, batch)
-        gluon_mha_decode_gfx950(**inputs, window_left=window_left)
+        gluon_mha_decode_gfx950(
+            **inputs,
+            window_left=window_left,
+            long_window_split_grid=False,
+        )
 
     run(5)
     run(1)
@@ -632,6 +672,163 @@ def test_short_window_verify_compiles_once_per_request_bucket() -> None:
     ):
         for batch in [*range(6, 17), 2, 3, 4]:
             run(batch)
+
+
+# The DSpark drafter's attention on one TP8 rank of Ergo: 8 query heads over
+# one KV head of 128 and a 32K-token window. Ergo's drafter declares a causal
+# block, so a request's 7 block positions decode as causal query rows, as a
+# verify does, under the served 1M-token max_seqlen_k.
+DRAFT_POSITIONS = 7
+DRAFT_Q_HEADS = 8
+DRAFT_WINDOW_LEFT = 32767
+
+
+def _draft_inputs(lengths: list[int], seed: int) -> dict:
+    return _verify_inputs(lengths, DRAFT_POSITIONS, DRAFT_Q_HEADS, 1, 128, seed)
+
+
+def test_long_window_splits_fill_the_grid_in_power_of_two_buckets() -> None:
+    """A window of more than 64 pages takes the split grid with about one
+    work-group per CU, in powers of two (512 pages: 64 splits up to 4
+    requests, 32 up to 8, down to 4 at 33-64), so one warm-up per bucket
+    covers every batch size and nothing compiles while serving."""
+    buckets = (
+        (1, 64),
+        (4, 64),
+        (5, 32),
+        (8, 32),
+        (9, 16),
+        (16, 16),
+        (17, 8),
+        (32, 8),
+        (33, 4),
+        (64, 4),
+    )
+    for requests, splits in buckets:
+        config = decode.get_config(
+            q=torch.empty(requests * DRAFT_POSITIONS, DRAFT_Q_HEADS, 128),
+            k_cache=torch.empty(1, PAGE_SIZE, 1, 128, dtype=torch.bfloat16),
+            max_seqlen_k=FULL_MAX_SEQLEN_K,
+            max_seqlen_q=DRAFT_POSITIONS,
+            window_left=DRAFT_WINDOW_LEFT,
+            softmax_scale=None,
+            long_window_split_grid=True,
+        )
+        assert (config.num_kv_splits, config.last_split_merges) == (splits, False)
+
+    def run(requests: int) -> None:
+        # Distinct lengths of 10 pages each keep the page-table stride fixed.
+        inputs = _draft_inputs([600 + r for r in range(requests)], requests)
+        gluon_mha_decode_gfx950(
+            **inputs,
+            window_left=DRAFT_WINDOW_LEFT,
+            long_window_split_grid=True,
+        )
+
+    for requests in (1, 5, 9):
+        run(requests)
+    with assert_no_triton_compile(
+        decode.gluon_mha_decode_gfx950, decode.gluon_mha_decode_reduce_gfx950
+    ):
+        for requests in (2, 3, 4, 6, 8, 10, 13, 16):
+            run(requests)
+
+
+def test_long_window_draft_matches_reference_and_replays() -> None:
+    """Block positions over a 32K window: a request of the block alone, ones
+    ending around a page boundary, one whose last position's window starts a
+    key past the first page, and one sliding past many pages. The captured
+    graph replays new lengths and queries."""
+    inputs = _draft_inputs(
+        [DRAFT_POSITIONS, 4096, 4097, 32768 + DRAFT_POSITIONS, 40000 + 13], 23
+    )
+
+    def invoke() -> torch.Tensor:
+        return gluon_mha_decode_gfx950(
+            **inputs,
+            window_left=DRAFT_WINDOW_LEFT,
+            long_window_split_grid=True,
+        )
+
+    _check_verify(invoke(), _verify_reference(inputs, DRAFT_WINDOW_LEFT, None))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = invoke()
+    inputs["cache_seqlens"][1:].sub_(1)
+    inputs["q"].mul_(-0.75)
+    expected = _verify_reference(inputs, DRAFT_WINDOW_LEFT, None)
+    graph.replay()
+    torch.cuda.synchronize()
+    _check_verify(replayed, expected)
+
+
+@pytest.mark.parametrize("requests", [12, 24, 48], ids=lambda r: f"{r}-requests")
+def test_long_window_draft_matches_reference_at_fewer_splits(requests: int) -> None:
+    """Batches of 9-64 drafter requests split a 32K window 16, 8 or 4 ways,
+    so each split streams 32-128 pages; every bucket matches the reference
+    for the lengths of the test above."""
+    lengths = [DRAFT_POSITIONS, 4096, 4097, 32768 + DRAFT_POSITIONS, 40000 + 13]
+    inputs = _draft_inputs(
+        [lengths[r % len(lengths)] + r // len(lengths) for r in range(requests)],
+        requests,
+    )
+    actual = gluon_mha_decode_gfx950(
+        **inputs,
+        window_left=DRAFT_WINDOW_LEFT,
+        long_window_split_grid=True,
+    )
+    _check_verify(actual, _verify_reference(inputs, DRAFT_WINDOW_LEFT, None))
+
+
+@pytest.mark.parametrize("split_grid", [False, True], ids=["default", "split-grid"])
+def test_drafter_long_window_split_grid_is_opt_in(split_grid: bool) -> None:
+    """The public decode keeps the drafter's 32K window on the last-arriver
+    split kernel, with the default path's config (8 splits, 2 stages), unless
+    the caller asks for long_window_split_grid (--drafter-attention-split-grid),
+    which runs the split grid and the reduce kernel instead. Both match the
+    reference, and each gives the bits of the launcher path it selects."""
+    from tokenspeed_kernel.ops.attention.mha import mha_decode_with_kvcache
+    from torch.profiler import ProfilerActivity, profile
+
+    inputs = _draft_inputs(
+        [DRAFT_POSITIONS, 4097, 32768 + DRAFT_POSITIONS, 40000 + 13], 29
+    )
+    config = decode.get_config(
+        q=inputs["q"],
+        k_cache=inputs["k_cache"],
+        max_seqlen_k=FULL_MAX_SEQLEN_K,
+        max_seqlen_q=DRAFT_POSITIONS,
+        window_left=DRAFT_WINDOW_LEFT,
+        softmax_scale=None,
+        long_window_split_grid=split_grid,
+    )
+    if split_grid:
+        assert (config.num_kv_splits, config.last_split_merges) == (64, False)
+    else:
+        assert (config.num_kv_splits, config.num_stages) == (8, 2)
+        assert config.last_split_merges
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        public = mha_decode_with_kvcache(
+            **inputs,
+            window_left=DRAFT_WINDOW_LEFT,
+            solution="gluon",
+            block_draft=False,
+            batch_invariant=False,
+            long_window_split_grid=split_grid,
+        )
+        torch.cuda.synchronize()
+    names = [event.name for event in prof.events()]
+    assert any("_mha_decode_sliding_split_atomic" in name for name in names) != (
+        split_grid
+    )
+    assert any("gluon_mha_decode_reduce_gfx950" in name for name in names) == (
+        split_grid
+    )
+    _check_verify(public, _verify_reference(inputs, DRAFT_WINDOW_LEFT, None))
+    launcher = gluon_mha_decode_gfx950(
+        **inputs, window_left=DRAFT_WINDOW_LEFT, long_window_split_grid=split_grid
+    )
+    assert torch.equal(public.view(torch.int16), launcher.view(torch.int16))
 
 
 def test_verify_long_splits_pipeline_page_loads() -> None:
@@ -649,9 +846,14 @@ def test_verify_long_splits_pipeline_page_loads() -> None:
         max_seqlen_q=VERIFY_TOKENS,
         window_left=-1,
         softmax_scale=None,
+        long_window_split_grid=False,
     )
     assert (config.num_kv_splits, config.num_stages) == (64, 4)
-    actual = gluon_mha_decode_gfx950(**inputs, window_left=-1)
+    actual = gluon_mha_decode_gfx950(
+        **inputs,
+        window_left=-1,
+        long_window_split_grid=False,
+    )
     _check_verify(actual, _verify_reference(inputs, -1, None))
 
 
@@ -679,11 +881,19 @@ def test_pipelined_split_waits_for_prefetches_before_epilogue(monkeypatch) -> No
         max_seqlen_q=1,
         window_left=-1,
         softmax_scale=None,
+        long_window_split_grid=False,
     )
     assert (config.num_kv_splits, config.num_stages) == (64, 2)
     expected = _verify_reference(inputs, -1, None)
     for _ in range(10):
-        _check_verify(gluon_mha_decode_gfx950(**inputs, window_left=-1), expected)
+        _check_verify(
+            gluon_mha_decode_gfx950(
+                **inputs,
+                window_left=-1,
+                long_window_split_grid=False,
+            ),
+            expected,
+        )
 
 
 @pytest.mark.parametrize("uniform_rows", [False, True])

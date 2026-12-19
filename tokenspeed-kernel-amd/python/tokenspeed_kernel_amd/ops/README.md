@@ -3109,6 +3109,21 @@ split through the same pipeline two deep: one page is in flight while another
 is consumed, and every page is masked to the rows' windows. Its rows equal the
 single-buffered loop's bit for bit.
 
+With `long_window_split_grid` (the server's `--drafter-attention-split-grid`,
+off by default), a window of more than 64 pages takes the split grid and the
+reduce instead: the DSpark drafter's 32K window (512 pages) would otherwise
+run 8 splits (4 past 4 requests) of 64 or more pages each, merged on one CU by
+the last split to arrive. The split count holds about one workgroup per CU:
+the largest power of two up to 256 / (requests x KV heads x row blocks), at
+most 64 and at least 8 window pages a split (for the drafter's 7 x 8 rows over
+one KV head: 64 splits up to 4 requests, 32 up to 8, 16 up to 16, 8 up to 32,
+4 up to 64). It follows the static window and the request count, so a captured
+graph compiles one variant per bucket. More splits merge the partials in
+another order, which changes the drafter's bits, hence the opt-in. Stages
+follow full attention's rule: four deep at 64 splits, single-buffered below.
+On MI350X the drafter layer at 64K and one request takes 19.4 us instead of
+79.1 us.
+
 Every split stores its partial and LSE (-inf for rows without keys in it), so
 the reduce does not read cache lengths.
 

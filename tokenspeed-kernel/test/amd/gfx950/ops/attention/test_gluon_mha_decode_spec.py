@@ -47,15 +47,21 @@ class DecodeCase:
 
     @property
     def width(self):
-        return 1 if self.mode == "draft" else 16
+        return 1 if self.is_draft else 16
 
     @property
     def heads(self):
-        return 5 if self.mode == "draft" else 6
+        return 5 if self.is_draft else 6
+
+    @property
+    def is_draft(self):
+        return self.mode in ("draft", "long-draft")
 
     @property
     def window(self):
-        return {"full": -1, "window": 511, "draft": 4095}[self.mode]
+        # A long draft window (more than 64 pages) takes the split grid and
+        # the reduce kernel; the others merge in the last arriving split.
+        return {"full": -1, "window": 511, "draft": 4095, "long-draft": 8191}[self.mode]
 
 
 def make_inputs(case: DecodeCase):
@@ -83,7 +89,7 @@ def make_inputs(case: DecodeCase):
         device="cuda",
         dtype=torch.int32,
     )
-    if case.mode == "draft":
+    if case.is_draft:
         # All 16 block positions see the same block-end length: non-causal
         # attention expressed through the shared one-query metadata contract.
         table = table.repeat_interleave(16, dim=0)
@@ -144,7 +150,7 @@ def check_output(actual, expected):
 
 # One request, the most that keep short-window splits per request, and more.
 @pytest.mark.parametrize("concurrency", [1, 4, 16])
-@pytest.mark.parametrize("mode", ["full", "window", "draft"])
+@pytest.mark.parametrize("mode", ["full", "window", "draft", "long-draft"])
 # One key before the block, one full page, a page and one key, and nearly the
 # page table's width. Requests past the first are 1-3 keys shorter, so 63 and
 # 62 keys run too.
@@ -174,7 +180,7 @@ def test_spec_decode_graph_replay(concurrency, mode, context):
         )
     # A draft's block positions share their request's table row and length:
     # read as uniform groups, they take each request's keys once, bit for bit.
-    groups = 16 if mode == "draft" else 1
+    groups = 16 if case.is_draft else 1
     if groups > 1:
         assert_uniform_groups_bitwise(inputs, groups)
     torch.cuda.synchronize()
@@ -239,6 +245,9 @@ def assert_uniform_groups_bitwise(inputs, groups):
         pytest.param(12, torch.bfloat16, -1, id="12-bf16-full"),
         pytest.param(8, torch.bfloat16, 2047, id="8-bf16-2047"),
         pytest.param(16, torch.float8_e4m3fn, -1, id="16-fp8-full"),
+        # The DSpark drafter's 32K window: the split grid and reduce kernel.
+        pytest.param(12, torch.bfloat16, 32767, id="12-bf16-32767"),
+        pytest.param(12, torch.float8_e4m3fn, 32767, id="12-fp8-32767"),
     ],
 )
 def test_uniform_row_groups_keep_every_bit_at_draft_shapes(running, kv_dtype, window):
@@ -286,7 +295,7 @@ def test_uniform_row_groups_keep_every_bit_at_draft_shapes(running, kv_dtype, wi
 
 
 @pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.bfloat16])
-@pytest.mark.parametrize("window", [2047, -1])
+@pytest.mark.parametrize("window", [2047, 8191, -1])
 def test_uniform_row_groups_with_an_output_gate_keep_every_bit(kv_dtype, window):
     """A grouped block with an output gate (64-wide heads, the gate's range)
     stores what its one-row requests followed by the separate gated norm
