@@ -195,6 +195,19 @@ def front_tensors(model: torch.nn.Module, index: int) -> dict[str, object] | Non
     }
 
 
+def front_attention(
+    model: torch.nn.Module, fused: dict[int, object]
+) -> dict[int, torch.nn.Module]:
+    """The next layer's ``PagedAttention`` of each launching layer packed
+    with its front (``FusedDecodeLayer.front_rows``): a launch folds that
+    front only while that attention reads BF16 queries."""
+    return {
+        index: model.layers[index + 1].attention.attn
+        for index, layer in fused.items()
+        if layer.front_rows
+    }
+
+
 def layer_tensors(model: torch.nn.Module, index: int) -> dict[str, object]:
     """The tensors that layer ``index``'s launch packs (``prepare_ergo_layer``
     roles), as this rank's regular modules hold them: no copies, no tile
@@ -312,6 +325,8 @@ class ErgoMonokernelState(MonokernelState):
         max_rows: The most rows a launch serves (the packing's row gate).
         whole_rows: Layers whose launch returns whole residual rows
             (:func:`whole_rows_layers`).
+        front_attention: The next layer's attention of each layer packed
+            with its front (:func:`front_attention`).
         group, cpu_group: The TP8 device process group and its CPU twin.
         rank: This process's rank in ``group``.
     """
@@ -321,6 +336,7 @@ class ErgoMonokernelState(MonokernelState):
         fused: dict[int, object],
         max_rows: int,
         whole_rows: frozenset,
+        front_attention: dict[int, torch.nn.Module],
         tp_group,
         group: dist.ProcessGroup,
         cpu_group: dist.ProcessGroup,
@@ -362,6 +378,7 @@ class ErgoMonokernelState(MonokernelState):
             )
         self.fused = fused
         self.whole_rows = whole_rows
+        self.front_attention = front_attention
         # The TP8 group (Mapping's rank tuple) that gathers whole rows, and
         # the CPU group where ranks meet after compiling a launch.
         self.tp_group = tp_group
@@ -465,11 +482,14 @@ class ErgoMonokernelLayer(MonokernelLayer):
         else:
             z = self.attention.core(hidden_states, positions, ctx)
         # Fold the next layer's front where this launch reproduces its bits:
-        # at the fold rows, and while attention reads BF16 queries (the
-        # launch rounds q to BF16; an FP8 query would round it twice).
+        # at the fold rows, and while that layer's attention reads BF16
+        # queries (the launch rounds q to BF16; an FP8 query would round it
+        # twice).
         fold = rows in self.fused.front_rows and (
             ctx.attn_backend.query_dtype(
-                self.attention.attn, ctx.forward_mode, torch.bfloat16
+                state.front_attention[self.layer_id],
+                ctx.forward_mode,
+                torch.bfloat16,
             )
             == torch.bfloat16
         )
@@ -569,6 +589,7 @@ def prepare_monokernel_state(
         fused,
         max(model.layers[index].gate.rows for index in fused),
         whole_rows,
+        front_attention(model, fused),
         model.mapping.attn.tp_group,
         group,
         cpu_group,
@@ -596,6 +617,8 @@ __all__ = [
     "ErgoMonokernelLayer",
     "ErgoMonokernelState",
     "enable_decode_monokernels",
+    "front_attention",
+    "front_tensors",
     "layer_reasons",
     "layer_tensors",
     "model_reasons",

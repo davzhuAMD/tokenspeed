@@ -60,6 +60,7 @@ from tokenspeed.runtime.models.ergo_monokernel import (  # noqa: E402
     OTHER_SHAPES,
     RowGate,
     enable_decode_monokernels,
+    front_attention,
     front_tensors,
     model_reasons,
     row_gate,
@@ -298,3 +299,28 @@ def test_a_launch_folds_the_next_layers_front_unless_it_is_a_boundary() -> None:
         else:
             assert front["cos_sin"] is rotary.cos_sin_cache
             assert front["neox"] is rotary.is_neox_style
+
+
+def test_a_launch_folds_by_the_next_layers_attention() -> None:
+    """Whether a launch folds the next layer's front depends on the query
+    dtype of that layer's attention, which may differ from its own (a
+    sliding layer before a global one): the state keeps the next layer's
+    attention of every layer packed with its front, and of no other."""
+    from tokenspeed_kernel.ops.model.ergo.monokernel import FusedDecodeLayer
+
+    model = _tiny_model().model
+
+    def packed(front_rows: frozenset[int]) -> FusedDecodeLayer:
+        return FusedDecodeLayer(
+            decode=None,
+            allocate_buffers=None,
+            weights=None,
+            scratch_pairs=0,
+            front_rows=front_rows,
+        )
+
+    fused = {1: packed(frozenset(range(5, 15))), 2: packed(frozenset())}
+    attention = front_attention(model, fused)
+    assert list(attention) == [1]
+    assert attention[1] is model.layers[2].attention.attn
+    assert attention[1] is not model.layers[1].attention.attn
