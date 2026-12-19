@@ -214,6 +214,7 @@ def gluon_mha_tree_decode_gfx950(
         False,  # UNIFORM_ROWS
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
+        IS_SLIDING,  # CONFLICT_FREE_KV
         TREE_WINDOW,
         TREE_WORDS,
     )

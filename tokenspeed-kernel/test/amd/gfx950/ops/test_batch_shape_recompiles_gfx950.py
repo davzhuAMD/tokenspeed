@@ -479,7 +479,9 @@ def test_attn_res_startup_covers_prefill_and_decode_warp_counts():
 @pytest.mark.parametrize("width", [1, 8], ids=["decode", "verify"])
 def test_mha_decode_balanced_batch_size(dtype, width):
     """The balanced decode's schedule, split and reduce kernels take the batch
-    as runtime values: no batch size compiles a new variant."""
+    as runtime values: past one warm-up at one request (whose split kernel
+    takes its own K/V layout) and one at more, no batch size compiles a new
+    variant."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.mha import decode
 
     heads, kv_heads, dim, page = 16, 2, 64, 64

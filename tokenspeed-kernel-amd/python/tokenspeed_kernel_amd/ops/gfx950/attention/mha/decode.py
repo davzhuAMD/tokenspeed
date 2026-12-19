@@ -125,19 +125,23 @@ _SLIDING_SPLIT_COUNTERS: dict[tuple[int, int, int, int], torch.Tensor] = {}
 # Where it is used follows measurements (MI350X): the four-wave sliding-window
 # work-groups share one LDS and gain the most (the DSpark drafter's 32K
 # window: 25% faster at 64K, 1 to 8 requests). A one-wave work-group's reads
-# are not its limit (Ergo's 512-token window ran 2% slower), and full
-# attention's verify ran 14-19% faster at one request but 4-12% slower at two
-# or more requests with 32 MB or more of KV from memory, so both keep row
-# order. The swizzled copies' lanes fetch 64-byte runs out of address order,
-# which costs the texture addresser more cycles (TA_TA_BUSY 16-70% higher)
-# once a kernel streams near the memory rate.
+# are not its limit (Ergo's 512-token window ran 2% slower), so it keeps row
+# order. The balanced full-attention verify takes the layout at one request,
+# where one round of work-groups streams the KV and each one's LDS reads sit
+# on its critical path: 17-23% faster at 128K-384K. With more requests it
+# keeps row order (about even at two, 2-4% faster at eight at 128K-384K, but
+# 4-12% slower at two or more with 32 MB or more of KV from memory in an
+# earlier measurement): the swizzled copies' lanes fetch 64-byte runs out of
+# address order, which costs the texture addresser more cycles (TA_TA_BUSY
+# 16-70% higher) once a kernel streams near the memory rate.
 
 
 @gluon.constexpr_function
-def _kv_page_swizzle(head_dim, element_bits, num_warps, is_sliding):
+def _kv_page_swizzle(head_dim, element_bits, num_warps, conflict_free):
     """(padding, ((token bit, dim XOR), ...)) of the K and V page tiles in
-    LDS, or None for the padded row order of attention_layouts."""
-    if element_bits != 16 or num_warps == 1 or not is_sliding:
+    LDS for a caller that asks for the conflict-free layout, or None for the
+    padded row order of attention_layouts."""
+    if element_bits != 16 or num_warps == 1 or not conflict_free:
         return None
     return {
         64: (16, ((1, 16), (2, 40))),
@@ -244,6 +248,7 @@ class AttentionConfig:
         UNIFORM_ROWS,
         KV_DTYPE,
         q_strides,
+        CONFLICT_FREE_KV,
         TREE_WINDOW=0,
         TREE_WORDS=0,
     ):
@@ -286,7 +291,9 @@ class AttentionConfig:
         )
         reduce_layout = gl.BlockedLayout([1, HEAD_DIM // 64], [1, 64], [1, 1], [1, 0])
         element_bits = KV_DTYPE.primitive_bitwidth
-        swizzle = _kv_page_swizzle(HEAD_DIM, element_bits, NUM_WARPS, IS_SLIDING)
+        # CONFLICT_FREE_KV: the caller's K/V page tiles take the conflict-free
+        # LDS layout (see _kv_page_swizzle) where it applies.
+        swizzle = _kv_page_swizzle(HEAD_DIM, element_bits, NUM_WARPS, CONFLICT_FREE_KV)
         if swizzle is not None:
             k_smem_layout, load_layout = _kv_page_lds_layouts(
                 BLOCK_N, HEAD_DIM, element_bits, NUM_WARPS, swizzle
@@ -1436,6 +1443,7 @@ def gluon_mha_decode_gfx950(
         UNIFORM_ROWS,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
+        IS_SLIDING,  # CONFLICT_FREE_KV
     )
     program = AttentionProgram.create(
         cfg,
@@ -1520,6 +1528,7 @@ def gluon_mha_decode_sliding_gfx950(
         UNIFORM_ROWS,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
+        IS_SLIDING,  # CONFLICT_FREE_KV
     )
     program = AttentionProgram.create(
         cfg,
@@ -1620,6 +1629,7 @@ def _mha_decode_sliding_split_atomic(
         UNIFORM_ROWS,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
+        True,  # CONFLICT_FREE_KV
     )
     program = AttentionProgram.create(
         cfg,
@@ -1707,6 +1717,7 @@ def gluon_mha_decode_reduce_gfx950(
         UNIFORM_ROWS,
         k_cache_ptr.dtype.element_ty,
         InputStrides(1, 1, 1),
+        False,  # CONFLICT_FREE_KV
     )
     q_index = gl.program_id(0)
     q_head = gl.program_id(1)
@@ -2669,6 +2680,7 @@ def gluon_mha_decode_balanced_gfx950(
     NUM_WARPS: gl.constexpr,
     IS_FP8: gl.constexpr,
     NUM_STAGES: gl.constexpr,
+    CONFLICT_FREE_KV: gl.constexpr,
 ):
     """Full-attention split of one work item of a balanced schedule; the grid
     has one program per possible item, and the ones past the last item
@@ -2691,6 +2703,7 @@ def gluon_mha_decode_balanced_gfx950(
         False,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
+        CONFLICT_FREE_KV,
     )
     layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
     row_blocks: gl.constexpr = NUM_KV_HEADS * cfg.NUM_ROW_BLOCKS
@@ -2844,6 +2857,7 @@ def gluon_mha_decode_balanced_reduce_gfx950(
         False,
         k_cache_ptr.dtype.element_ty,
         InputStrides(1, 1, 1),
+        False,  # CONFLICT_FREE_KV
     )
     q_index = gl.program_id(0)
     q_head = gl.program_id(1)
@@ -2977,6 +2991,13 @@ def _check_schedule(schedule: torch.Tensor, num_requests: int) -> None:
         )
 
 
+def _balanced_kv_conflict_free(num_requests: int) -> bool:
+    """Whether the balanced split kernel's K/V page tiles take the
+    conflict-free LDS layout: at one request only (see _kv_page_swizzle).
+    A captured graph's batch is fixed, so this compiles at most two variants."""
+    return num_requests == 1
+
+
 def launch_gluon_mha_decode_balanced_gfx950(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -3098,6 +3119,7 @@ def launch_gluon_mha_decode_balanced_gfx950(
         num_warps,
         is_fp8,
         _BALANCED_STAGES,
+        _balanced_kv_conflict_free(num_requests),
         num_warps=num_warps,
         **extern_compile_options(),
     )

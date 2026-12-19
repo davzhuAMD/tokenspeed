@@ -1565,6 +1565,7 @@ def iris_fused_sliding_attention_twoshot_muse_attntail(
         False,  # UNIFORM_ROWS: verify rows are causal
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
+        True,  # CONFLICT_FREE_KV: the sliding split's layout
     )
     HEAD_BLOCKS: gl.constexpr = NUM_KV_HEADS * cfg.NUM_ROW_BLOCKS
     ATTENTION: gl.constexpr = NUM_REQUESTS * HEAD_BLOCKS * NUM_KV_SPLITS
