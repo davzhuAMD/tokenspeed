@@ -632,6 +632,11 @@ def prepare_monokernel_state(
             if folding
             else "none folds the next layer's attention front"
         )
+        + (
+            "; the routed experts run in each layer's second launch"
+            if experts_in_launch_switch()
+            else "; the routed experts run as two launches between a layer's two"
+        )
     )
 
 
