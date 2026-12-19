@@ -47,6 +47,7 @@ next, across steps too.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from dataclasses import dataclass
 
@@ -323,8 +324,12 @@ def back_plan(
         if fold_front
         else ffn_boundary.xout_stages(BASES["xout"], rows, _blocks(rows))
     )
+    (shd,) = shared.down_stages(BASES["shd"])
+    if fold_front:
+        # Each shd task raises its done flag for the front's qkv tasks.
+        shd = dataclasses.replace(shd, writes=shd.writes + ("shdf",))
     stages = (
-        shared.down_stages(BASES["shd"])
+        (shd,)
         + handoff.back_stages(BASES["rsum"], rows)
         + ffn_boundary.stages({"fb": BASES["fb"]}, rows, _blocks(rows))
         + tail
@@ -463,6 +468,9 @@ def gluon_ergo_layer_gfx950(
         task, active = schedule.stage_task(PLAN, "shd")
         if active:
             shared.shd_stage(mb, task, w_down, RANK, "shd")
+            if schedule.has_stage(PLAN, "qkv"):
+                # The front's qkv tasks issue their weight loads after it.
+                mb.raise_flag("shdf", task)
     if schedule.has_stage(PLAN, "eup"):
         experts.up_stage(mb, w_up_e, s_up_e, RANK, EXPERT_SCALE_TILES)
         experts.down_stage(mb, w_down_e, s_down_e, RANK, EXPERT_SCALE_TILES)

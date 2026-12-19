@@ -87,15 +87,15 @@ def front_kernel(
 
 
 def front_plan(rows: int) -> Plan:
-    """qkv and heads, the next input ``xnext`` and its flags filled by the
-    host."""
+    """qkv and heads, the next input ``xnext`` and its flags and the shd
+    tasks' done flags ``shdf`` filled by the host."""
     return Plan(
         grid=256,
         stages=front.stages(layer.BASES["qkv"], layer.BASES["heads"]),
         regions=XNEXT_REGIONS + front.regions(),
         rows=rows,
         chain=VERIFY_ROWS if rows % VERIFY_ROWS == 0 else 1,
-        external=("xnext", "nflag"),
+        external=("shdf", "xnext", "nflag"),
         world=WORLD,
         peers=("xnext", "nflag"),
         flags=("nflag",),
@@ -104,7 +104,17 @@ def front_plan(rows: int) -> Plan:
 
 def _fill_xnext(scratch: torch.Tensor, plan: Plan, x: torch.Tensor, step: int):
     """Publish BF16 rows ``x [rows, 8192]`` in ``xnext`` with every owner's
-    flags raised, as the eight ranks' fb3 tasks would at ``step``."""
+    flags raised, as the eight ranks' fb3 tasks would at ``step``, and raise
+    the shd tasks' done flags (row 0's copy), as the shd stage would."""
+    fill(
+        scratch,
+        plan,
+        "shdf",
+        torch.ones(
+            dict(front.regions())["shdf"], dtype=torch.int32, device=scratch.device
+        ),
+        launch_tag(step, 0),
+    )
     copy = step & 1
     flags = torch.ones(
         dict(XNEXT_REGIONS)["nflag"], dtype=torch.int32, device=scratch.device

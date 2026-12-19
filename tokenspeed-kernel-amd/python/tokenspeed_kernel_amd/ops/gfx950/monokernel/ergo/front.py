@@ -30,7 +30,10 @@ TokenSpeed's regular kernels'.
 
 * qkv, 80 tasks: query, key or value head ``h`` (128 weight rows of the
   rank's ``wqkv`` shard ``[1280, 8192]``) over K slice ``s`` of 1024 (task
-  ``8 h + s``). K slice ``s`` is owner ``s``'s columns of the next input,
+  ``8 h + s``). A task issues its weight loads once this rank's shared-expert
+  down projection (shd, which raises a flag a task in ``shdf``) has finished,
+  so the 20 MiB of ``wqkv`` streams during the boundary's exchanges instead of
+  slowing shd and the routed sums; it still lands long before the next input. K slice ``s`` is owner ``s``'s columns of the next input,
   which the FFN boundary puts into every rank's ``xnext``: the task waits
   only for that owner's ``nflag`` flags of every row. One MFMA chain runs
   over the slice's 1024 K in ascending order, the waves splitting the
@@ -56,7 +59,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, schedule, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import route
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import route, shared
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.dims import (
     HEAD_DIM,
     HIDDEN,
@@ -78,23 +81,26 @@ HALF = gl.constexpr(HEAD_DIM // 2)
 
 def regions() -> tuple[tuple[str, int], ...]:
     """The front's regions, per row: the qkv tasks' FP32 partials as plain
-    words ``[slice][column]`` (two words a pair), and their flags (row 0's
-    copy only: a task publishes every row with one flag)."""
+    words ``[slice][column]`` (two words a pair), their flags, and the shd
+    tasks' done flags (flags in row 0's copy only: a task publishes every row
+    with one flag)."""
     return (
         ("qkvp", int(SLICES) * int(QKV) // 2),
         ("qkvf", int(QKV_TASKS)),
+        ("shdf", int(shared.DOWN_TASKS)),
     )
 
 
 def stages(qkv_base: int, heads_base: int) -> tuple[Stage, ...]:
     """qkv and heads, task 0 of each on CTA ``qkv_base`` / ``heads_base``.
-    qkv reads the FFN boundary's peer regions ``xnext`` and ``nflag``."""
+    qkv reads the shd tasks' ``shdf`` flags (the plan's shd stage must write
+    them) and the FFN boundary's peer regions ``xnext`` and ``nflag``."""
     return (
         Stage(
             "qkv",
             int(QKV_TASKS),
             qkv_base,
-            reads=("xnext", "nflag"),
+            reads=("shdf", "xnext", "nflag"),
             writes=("qkvp", "qkvf"),
         ),
         Stage("heads", int(HEADS), heads_base, reads=("qkvp", "qkvf"), writes=()),
@@ -119,8 +125,15 @@ def qkv_stage(mb, task, w, STAGE: gl.constexpr):
     s = task % SLICES
     nw: gl.constexpr = gl.num_warps()
     gl.static_assert(HEAD_DIM == 16 * nw)  # the waves split a head's columns
-    # Issue the task's 256 KiB of weight before the poll: one chain over the
-    # slice (no K split across waves), the waves splitting the head's rows.
+    # Wait for this rank's shd tasks: their weights and the routed sums run
+    # first, and this task's loads stream during the boundary's exchanges.
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
+    mb.poll_flags("shdf", gl.arange(0, shared.DOWN_TASKS, lanes))
+    # No weight load may issue before every wave's poll returned.
+    gl.barrier()
+    # Then issue the task's 256 KiB of weight before polling the next input:
+    # one chain over the slice (no K split across waves), the waves splitting
+    # the head's rows.
     tiles = bf16.load_weight_tiles(
         w,
         nb0=h * HEAD_BLOCKS,
