@@ -383,6 +383,7 @@ def gluon_ergo_layer_gfx950(
     EXPERT_SCALE_TILES: gl.constexpr,
     FRONT_ROPE: gl.constexpr,
     FRONT_NEOX: gl.constexpr,
+    FRONT_KV: gl.constexpr,
 ):
     """The post-attention half of one decode step of one layer on rank
     ``RANK``, or the part of it in ``PLAN``: the whole half
@@ -407,7 +408,8 @@ def gluon_ergo_layer_gfx950(
     ``Relu2WeightLayout.BLOCKS`` order and scales in TILES order.
     ``front_ops``: the next layer's front (:func:`front.qkv_stage`), read
     when ``PLAN`` has its stages; ``FRONT_ROPE`` and ``FRONT_NEOX``: the next
-    layer's rotation.
+    layer's rotation; ``FRONT_KV``: the head steps also write the next
+    layer's K/V into its cache (``front_ops``' cache operands).
     ``code_offset``, ``code_quads``: this binary's ``code_warm.text_range``.
 
     A stage of more tasks than CTAs (rsum past 32 rows) runs in rounds: a CTA
@@ -570,7 +572,9 @@ def gluon_ergo_layer_gfx950(
     if schedule.has_stage(PLAN, "qkv"):
         task, active = schedule.stage_task(PLAN, "qkv")
         if active:
-            front.qkv_stage(mb, task, front_ops, FRONT_ROPE, FRONT_NEOX, "qkv")
+            front.qkv_stage(
+                mb, task, front_ops, FRONT_ROPE, FRONT_NEOX, FRONT_KV, "qkv"
+            )
     if schedule.has_stage(PLAN, "xout"):
         a_out = ffn_ops[6]
         task, active = schedule.stage_task(PLAN, "xout")
@@ -601,15 +605,32 @@ class FrontWeights:
 
 
 @dataclass(frozen=True)
+class FrontCache:
+    """The next layer's KV cache that a folding back launch also writes: its
+    native BF16 ``k_cache`` and ``v_cache`` of this rank's KV head,
+    ``[slots, 1, 128]`` or ``[pages, page_size, 1, 128]`` with contiguous
+    rows, and the write ``slots`` of the launch's rows (int32 or int64
+    ``[rows]``; graph padding rows hold the dummy slot 0), addressed as the
+    GQA prologue's store addresses them."""
+
+    k_cache: torch.Tensor
+    v_cache: torch.Tensor
+    slots: torch.Tensor
+
+
+@dataclass(frozen=True)
 class FrontOutputs:
     """Where a folding back launch puts the next layer's attention inputs:
     the rows' ``positions`` and BF16 ``q`` ``[rows, 1024]``, ``k`` and ``v``
-    ``[rows, 128]``, which the next layer's ``store_prepared`` takes."""
+    ``[rows, 128]``, which the next layer's ``store_prepared`` takes; with
+    ``cache``, k and v also go into that layer's cache (and the next layer
+    skips ``store_prepared``), else ``cache`` is None."""
 
     positions: torch.Tensor
     q: torch.Tensor
     k: torch.Tensor
     v: torch.Tensor
+    cache: FrontCache | None
 
 
 def pack_front(
@@ -830,15 +851,54 @@ def _check(name: str, t: torch.Tensor, dtype: torch.dtype, shape: tuple) -> None
         raise ValueError(f"{name}: contiguous {dtype} {list(shape)}")
 
 
+def _cache_ops(cache: FrontCache | None, rows: int, placeholder: torch.Tensor) -> tuple:
+    """The head steps' cache operands of ``cache`` (``front._head_steps``),
+    or placeholders (not read) without it."""
+    if cache is None:
+        return (placeholder, placeholder, placeholder, 1, 0, 0, 0, 0)
+    k, v = cache.k_cache, cache.v_cache
+    head = int(HEAD_DIM)
+    for name, t in (("k_cache", k), ("v_cache", v)):
+        if (
+            t.dtype != torch.bfloat16
+            or t.ndim not in (3, 4)
+            or tuple(t.shape[-2:]) != (1, head)
+            or t.stride(-1) != 1
+        ):
+            raise ValueError(
+                f"{name}: native BF16 [slots, 1, {head}] or [pages, page_size, 1, "
+                f"{head}] with contiguous rows, got {t.dtype} {list(t.shape)}"
+            )
+    if k.shape != v.shape:
+        raise ValueError(f"k_cache {list(k.shape)} and v_cache {list(v.shape)}")
+    if cache.slots.shape != (rows,) or cache.slots.dtype not in (
+        torch.int32,
+        torch.int64,
+    ):
+        raise ValueError(f"slots: int32 or int64 [{rows}]")
+    return (
+        k,
+        v,
+        cache.slots,
+        k.shape[1] if k.ndim == 4 else 1,
+        k.stride(0),
+        k.stride(-3),
+        v.stride(0),
+        v.stride(-3),
+    )
+
+
 def _front_ops(
     w: LayerWeights, outputs: FrontOutputs | None
-) -> tuple[tuple, bool, bool]:
-    """The kernel's ``front_ops`` bundle and its ``FRONT_ROPE`` and
-    ``FRONT_NEOX`` for a back launch that folds the next layer's front into
-    ``outputs``, or placeholders (not read) without ``outputs``."""
+) -> tuple[tuple, bool, bool, bool]:
+    """The kernel's ``front_ops`` bundle and its ``FRONT_ROPE``,
+    ``FRONT_NEOX`` and ``FRONT_KV`` for a back launch that folds the next
+    layer's front into ``outputs``, or placeholders (not read) without
+    ``outputs``."""
     if outputs is None:
         g = w.post_attn_gain
-        return (w.oproj, g, g, g, 0, g, g, g, g), False, False
+        ops = (w.oproj, g, g, g, 0, g, g, g, g) + _cache_ops(None, 0, g)
+        return ops, False, False, False
     f = w.front
     if f is None:
         raise ValueError("this layer was packed without the next layer's front")
@@ -864,8 +924,8 @@ def _front_ops(
         outputs.q,
         outputs.k,
         outputs.v,
-    )
-    return ops, rope, f.neox and rope
+    ) + _cache_ops(outputs.cache, rows, outputs.positions)
+    return ops, rope, f.neox and rope, outputs.cache is not None
 
 
 def _launch(
@@ -893,7 +953,7 @@ def _launch(
     w = weights
     if (front_outputs is not None) != plan.has_stage("qkv"):
         raise ValueError("front outputs go with a plan that folds the front")
-    front_ops, front_rope, front_neox = _front_ops(w, front_outputs)
+    front_ops, front_rope, front_neox, front_kv = _front_ops(w, front_outputs)
 
     def args(code: tuple[int, int]) -> tuple:
         return (
@@ -918,6 +978,7 @@ def _launch(
             w.expert_scale_layout is Relu2ScaleLayout.TILES,
             front_rope,
             front_neox,
+            front_kv,
         )
 
     kernel = gluon_ergo_layer_gfx950.warmup(
@@ -1301,6 +1362,7 @@ def launch_gluon_ergo_layer_back_gfx950(
 __all__ = [
     "BASES",
     "FRONT_FOLD_ROWS",
+    "FrontCache",
     "FrontOutputs",
     "FrontWeights",
     "GRID",

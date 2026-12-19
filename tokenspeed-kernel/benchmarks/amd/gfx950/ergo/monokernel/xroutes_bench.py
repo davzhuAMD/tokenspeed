@@ -172,6 +172,7 @@ def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> Non
                         v=torch.empty(
                             rows, HEAD_DIM, dtype=torch.bfloat16, device=device
                         ),
+                        cache=None,
                     )
                     for _ in range(LAYERS)
                 ]

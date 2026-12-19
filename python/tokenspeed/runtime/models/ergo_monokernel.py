@@ -78,7 +78,11 @@ projection, per-head norm and RoPE, into the state's ``front_q`` / ``front_k``
 / ``front_v``, and writes no ``a_out``. The next layer then writes them to its
 cache with ``PagedAttention.store_prepared`` (the prologue stays the cache
 writer) and attends, instead of running its projection and prologue
-(:attr:`ErgoMonokernelState.front_ready`).
+(:attr:`ErgoMonokernelState.front_ready`). With ``--ergo-monokernel-kv-write``
+the launch also writes the next layer's key and value rows into that layer's
+cache (``PagedAttention.write_target``: its padded write slots, native BF16
+caches only), and the next layer attends without ``store_prepared``: one
+launch less a layer (``attention-prologue.md``, "Who writes the KV cache").
 """
 
 from __future__ import annotations
@@ -350,6 +354,9 @@ class ErgoMonokernelState(MonokernelState):
             (:func:`whole_rows_layers`).
         front_attention: The next layer's attention of each layer packed
             with its front (:func:`front_attention`).
+        kv_write: A folding launch also writes the next layer's K/V into its
+            cache (``--ergo-monokernel-kv-write``); otherwise that layer's
+            ``store_prepared`` does.
         group, cpu_group: The TP8 device process group and its CPU twin.
         rank: This process's rank in ``group``.
     """
@@ -360,6 +367,7 @@ class ErgoMonokernelState(MonokernelState):
         max_rows: int,
         whole_rows: frozenset,
         front_attention: dict[int, torch.nn.Module],
+        kv_write: bool,
         tp_group,
         group: dist.ProcessGroup,
         cpu_group: dist.ProcessGroup,
@@ -402,6 +410,7 @@ class ErgoMonokernelState(MonokernelState):
         self.fused = fused
         self.whole_rows = whole_rows
         self.front_attention = front_attention
+        self.kv_write = kv_write
         # The TP8 group (Mapping's rank tuple) that gathers whole rows, and
         # the CPU group where ranks meet after compiling a launch.
         self.tp_group = tp_group
@@ -416,16 +425,21 @@ class ErgoMonokernelState(MonokernelState):
         # next layer launches too. start_step resets it.
         self.owned: torch.Tensor | None = None
         # Whether the last launch folded the next layer's attention front
-        # into front_q / front_k / front_v. start_step resets it.
+        # into front_q / front_k / front_v, and whether it also wrote that
+        # layer's K/V into its cache. start_step resets them.
         self.front_ready = False
+        self.front_wrote_kv = False
 
     def start_step(self) -> None:
         super().start_step()
         self.owned = None
         self.front_ready = False
+        self.front_wrote_kv = False
 
-    def front(self, positions: torch.Tensor, rows: int):
-        """Where a launch of ``rows`` rows folds the next layer's front."""
+    def front(self, positions: torch.Tensor, rows: int, cache):
+        """Where a launch of ``rows`` rows folds the next layer's front;
+        ``cache``: the next layer's write target the launch also fills
+        (``PagedAttention.write_target``), or None."""
         from tokenspeed_kernel.ops.model.ergo.monokernel import ErgoFront
 
         return ErgoFront(
@@ -433,6 +447,7 @@ class ErgoMonokernelState(MonokernelState):
             q=self.front_q[:rows],
             k=self.front_k[:rows],
             v=self.front_v[:rows],
+            cache=cache,
         )
 
     @staticmethod
@@ -492,10 +507,17 @@ class ErgoMonokernelLayer(MonokernelLayer):
 
         state = self.monokernel_state
         rows = hidden_states.shape[0]
-        if state.front_ready:
+        if state.front_wrote_kv:
             # The last launch computed this layer's q, k and v (the QKV
-            # projection, norm and RoPE, bit for bit the regular front's):
-            # write them to the cache and attend.
+            # projection, norm and RoPE, bit for bit the regular front's)
+            # and wrote k and v into this layer's cache: attend (a decode
+            # takes only the query; the backend reads K/V from the cache).
+            z = self.attention.attn.attend(
+                state.front_q[:rows], None, None, ctx
+            ).reshape(rows, self.attention.q_size)
+        elif state.front_ready:
+            # The last launch computed this layer's q, k and v: write them to
+            # the cache and attend.
             prepared = self.attention.attn.store_prepared(
                 state.front_q[:rows], state.front_k[:rows], state.front_v[:rows], ctx
             )
@@ -535,7 +557,19 @@ class ErgoMonokernelLayer(MonokernelLayer):
             layer_index=self.layer_id,
             chain=chain,
             buffers=state.buffers,
-            front=state.front(positions, rows) if fold else None,
+            front=(
+                state.front(
+                    positions,
+                    rows,
+                    (
+                        state.front_attention[self.layer_id].write_target(rows, ctx)
+                        if state.kv_write
+                        else None
+                    ),
+                )
+                if fold
+                else None
+            ),
         )
         key = (self.layer_id, rows, chain, fold)
         if key not in state.compiled:
@@ -547,6 +581,7 @@ class ErgoMonokernelLayer(MonokernelLayer):
             state.compiled.add(key)
         ergo_layer_decode(self.fused, **operands)
         state.front_ready = fold
+        state.front_wrote_kv = fold and state.kv_write
         if state.returns_whole_rows(self.layer_id):
             state.owned = None
             return all_gather(h_out, state.tp_group, dim=-1), a_out
@@ -605,6 +640,8 @@ def prepare_monokernel_state(
     device process group; ``cpu_group`` its CPU twin, ``rank`` this
     process's rank in it). Call once, after the Iris collectives are
     prepared and before graph capture."""
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
     if model.monokernel_state is not None:
         return
     fused = launching_layers(model)
@@ -614,6 +651,7 @@ def prepare_monokernel_state(
         max(model.layers[index].gate.rows for index in fused),
         whole_rows,
         front_attention(model, fused),
+        global_server_args_dict["ergo_monokernel_kv_write"],
         model.mapping.attn.tp_group,
         group,
         cpu_group,
@@ -629,6 +667,11 @@ def prepare_monokernel_state(
         + (
             f"layers {folding[0]}-{folding[-1]} fold the next layer's attention "
             f"front at {rows[0]}-{rows[-1]} rows while attention reads BF16 queries"
+            + (
+                " and write its K/V into its cache"
+                if state.kv_write
+                else " (its store_prepared writes the K/V)"
+            )
             if folding
             else "none folds the next layer's attention front"
         )

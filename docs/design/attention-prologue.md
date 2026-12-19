@@ -67,7 +67,9 @@ When a projection or collective has already applied the same head-step numerics,
 `PagedAttention.store_prepared` uses `gqa_prologue` with no norm or rotary step.
 Ergo's decode monokernel is one such producer: a launch that folds the next
 layer's QKV projection, norm and RoPE hands that layer's rows to
-`store_prepared` ([`monokernel.md`](monokernel.md)).
+`store_prepared` ([`monokernel.md`](monokernel.md)), or with
+`--ergo-monokernel-kv-write` writes them into that layer's cache itself (see
+"Who writes the KV cache").
 Relative attention (Inkling 2) takes per-call head steps, so its layer states
 no norm or RoPE and calls `PagedAttention.relative_prologue(q, k, v, ctx,
 RelativeHeadNorm(...))`: the query and key heads L2-clipped (the query and
@@ -265,9 +267,14 @@ One exception: draft models that inject the target's context KV (DFlash,
 DFlash2, and the Kimi-K3 and DeepSeek-V4.1 DSpark drafters) write those rows
 directly, since they are target hidden states projected into the draft cache,
 not a layer's attention inputs. Sparse-attention indexers' keys are not
-attention K/V either. `test/runtime/test_paged_attention_prologue.py` lists
-these writers and fails on any other model or drafter call of the step
-kernels and modules it names.
+attention K/V either. A second: Ergo's decode monokernel with
+`--ergo-monokernel-kv-write`. A launch that folds the next layer's front
+already computes that layer's prologue (the same bits), so it also stores the
+key and value rows into that layer's cache, at the target
+`PagedAttention.write_target` gives for the step's padded write slots (native
+BF16 caches only), and the next layer attends without `store_prepared`.
+`test/runtime/test_paged_attention_prologue.py` lists these writers and fails
+on any other model or drafter call of the step kernels and modules it names.
 
 Write slots come from `forward_write_locations(layer, mode)`. That is
 `write_locations(layer, mode)`, except for a draft's first step over a MIXED
