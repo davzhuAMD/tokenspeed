@@ -2742,6 +2742,129 @@ def mv(
     return _apply_gemm_activation(impl(x, weight, out), activation)
 
 
+def _standalone_decode_gemm(
+    A: torch.Tensor, B: torch.Tensor, out_dtype: torch.dtype
+) -> bool:
+    """Whether ``mm(A, B, out_dtype=out_dtype)`` alone selects the gfx950
+    decode GEMM, whose launch a ``gemm.mm_pair`` kernel reproduces."""
+    registry = KernelRegistry.get()
+    if out_dtype == A.dtype:
+        return _use_mv(A, B, None) and _select_mv(
+            A.shape[0],
+            B.shape[0],
+            A.shape[1],
+            True,
+            A.dtype,
+            B.dtype,
+            False,
+            # No destination here: the selection is only compared.
+            *_mv_alignment(A, B, None),
+        ) is registry.get_impl("gluon_mm_a16w16_decode_gfx950")
+    return (
+        _mm_selected_kernel_name(
+            A,
+            B,
+            A_scales=None,
+            B_scales=None,
+            out_dtype=out_dtype,
+            quant=None,
+            features=None,
+        )
+        == "gluon_mm_a16w16_decode_fp32_out_gfx950"
+    )
+
+
+def _select_mm_pair(
+    A: torch.Tensor,
+    B0: torch.Tensor,
+    B1: torch.Tensor,
+    out_dtypes: tuple[torch.dtype, torch.dtype],
+) -> SelectedKernel | None:
+    """The launch that runs both GEMMs of :func:`mm_pair` at once, or None."""
+    if (
+        A.ndim != 2
+        or B0.ndim != 2
+        or B1.ndim != 2
+        or not A.is_cuda
+        or not A.is_contiguous()
+        or not B0.is_contiguous()
+        or not B1.is_contiguous()
+        or B0.shape[1] != A.shape[1]
+        or B1.shape[1] != A.shape[1]
+        or resolve_kernel_override("gemm", "mm", None) is not None
+    ):
+        return None
+    try:
+        kernel = select_kernel(
+            "gemm",
+            "mm_pair",
+            dense_format_signature(("a", "b0", "b1"), (A.dtype, B0.dtype, B1.dtype)),
+            traits={
+                "m": A.shape[0],
+                "n": B0.shape[0],
+                "k": A.shape[1],
+                "n1": B1.shape[0],
+            },
+        )
+    except NoKernelFoundError:
+        return None
+    # The launch writes the bits each mm would write only where each mm
+    # alone selects the kernel the launch pairs.
+    if not all(
+        _standalone_decode_gemm(A, B, out_dtype)
+        for B, out_dtype in zip((B0, B1), out_dtypes, strict=True)
+    ):
+        return None
+    return kernel
+
+
+def mm_pair(
+    A: torch.Tensor,
+    B0: torch.Tensor,
+    B1: torch.Tensor,
+    *,
+    out_dtypes: tuple[torch.dtype, torch.dtype],
+    activations: tuple[str | None, str | None],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two dense GEMMs of one activation: ``mm(A, B0)`` and ``mm(A, B1)``.
+
+    Each output is bitwise ``mm(A, Bi, out_dtype=out_dtypes[i],
+    activation=activations[i])``. Where a registered ``gemm.mm_pair`` kernel
+    serves the rows and each of those calls alone would select the kernel it
+    pairs (the gfx950 decode GEMM), both run in one launch, sharing the CUs;
+    otherwise the two calls run.
+
+    Args:
+        A: ``[M, K]`` activation.
+        B0, B1: ``[N0, K]`` and ``[N1, K]`` weights.
+        out_dtypes: Each output's dtype.
+        activations: Each output's activation, as for :func:`mm`.
+
+    Returns:
+        ``(A @ B0.T, A @ B1.T)``, each with its dtype and activation.
+    """
+    for activation in activations:
+        _check_gemm_activation(
+            activation, quant=None, scaled=False, bias=None, prepacked_scales=False
+        )
+    kernel = _select_mm_pair(A, B0, B1, out_dtypes)
+    if kernel is None:
+        return tuple(
+            mm(A, B, out_dtype=out_dtype, activation=activation)
+            for B, out_dtype, activation in zip(
+                (B0, B1), out_dtypes, activations, strict=True
+            )
+        )
+    return kernel(
+        A,
+        B0,
+        B1,
+        *out_dtypes,
+        relu2_0=activations[0] == "relu2",
+        relu2_1=activations[1] == "relu2",
+    )
+
+
 def mv_weight_split(weight: torch.Tensor) -> torch.Tensor | None:
     """Split an FP32 weight for the tensor-core path of :func:`mv`.
 

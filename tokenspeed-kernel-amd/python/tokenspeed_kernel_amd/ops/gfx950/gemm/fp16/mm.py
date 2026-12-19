@@ -2648,6 +2648,317 @@ def launch_gluon_mm_a16w16_decode_gfx950(
     return C
 
 
+# A pair launch starts its second GEMM's programs at a multiple of the XCD
+# count, so a program keeps the XCD (and the remap of NUM_XCDS > 1 configs) it
+# would have in a launch of its own.
+_PAIR_PROGRAM_ALIGN = 8
+
+
+@gluon.jit(do_not_specialize=("M",))
+def gluon_mm_a16w16_decode_pair_gfx950(
+    a_ptr,
+    b0_ptr,
+    c0_ptr,
+    partial0_ptr,
+    counter0_ptr,
+    b1_ptr,
+    c1_ptr,
+    partial1_ptr,
+    counter1_ptr,
+    M,
+    N0,
+    N1,
+    stride_am,
+    stride_c0m,
+    stride_c1m,
+    K: gl.constexpr,
+    FIRST_PROGRAMS: gl.constexpr,
+    BLOCK_M0: gl.constexpr,
+    BLOCK_N0: gl.constexpr,
+    BLOCK_K0: gl.constexpr,
+    WARPS_M0: gl.constexpr,
+    WARPS_N0: gl.constexpr,
+    NUM_BUFFERS0: gl.constexpr,
+    SPLIT_K0: gl.constexpr,
+    NUM_XCDS0: gl.constexpr,
+    WEIGHT_NT0: gl.constexpr,
+    RELU2_0: gl.constexpr,
+    BLOCK_M1: gl.constexpr,
+    BLOCK_N1: gl.constexpr,
+    BLOCK_K1: gl.constexpr,
+    WARPS_M1: gl.constexpr,
+    WARPS_N1: gl.constexpr,
+    NUM_BUFFERS1: gl.constexpr,
+    SPLIT_K1: gl.constexpr,
+    NUM_XCDS1: gl.constexpr,
+    WEIGHT_NT1: gl.constexpr,
+    RELU2_1: gl.constexpr,
+    GROUP_SIZE_M: gl.constexpr,
+    COUNTER_STRIDE: gl.constexpr,
+):
+    """Two decode GEMMs that read the same activation, in one launch.
+
+    Programs ``[0, FIRST_PROGRAMS)`` run ``gluon_mm_a16w16_medium_gfx950`` with
+    the first GEMM's decode config (``c0 = a @ b0.T``); the rest run it with
+    the second's (``c1 = a @ b1.T``) at ``PID_OFFSET = FIRST_PROGRAMS``. Each
+    half has its own counters and partials, so its outputs are bitwise its own
+    decode launch's. ``FIRST_PROGRAMS`` covers the first config's M bucket
+    (fixed per compiled bucket); programs past this batch's tiles do nothing.
+    """
+    pid = gl.program_id(0)
+    if pid < FIRST_PROGRAMS:
+        if pid < gl.cdiv(M, BLOCK_M0) * gl.cdiv(N0, BLOCK_N0) * SPLIT_K0:
+            gluon_mm_a16w16_medium_gfx950(
+                a_ptr, b0_ptr, c0_ptr, c0_ptr, c0_ptr, partial0_ptr, counter0_ptr,
+                M, N0, K, stride_am, 1, 1, K, stride_c0m, 1, stride_c0m, 1,
+                stride_c0m, 1, BLOCK_M0, BLOCK_N0, BLOCK_K0, WARPS_M0, WARPS_N0,
+                NUM_BUFFERS0, GROUP_SIZE_M, False, SPLIT_K0, NUM_XCDS0, WEIGHT_NT0,
+                PID_OFFSET=0, COUNTER_STRIDE=COUNTER_STRIDE, RELU2=RELU2_0,
+            )  # fmt: skip
+    else:
+        gluon_mm_a16w16_medium_gfx950(
+            a_ptr, b1_ptr, c1_ptr, c1_ptr, c1_ptr, partial1_ptr, counter1_ptr,
+            M, N1, K, stride_am, 1, 1, K, stride_c1m, 1, stride_c1m, 1,
+            stride_c1m, 1, BLOCK_M1, BLOCK_N1, BLOCK_K1, WARPS_M1, WARPS_N1,
+            NUM_BUFFERS1, GROUP_SIZE_M, False, SPLIT_K1, NUM_XCDS1, WEIGHT_NT1,
+            PID_OFFSET=FIRST_PROGRAMS, COUNTER_STRIDE=COUNTER_STRIDE, RELU2=RELU2_1,
+        )  # fmt: skip
+
+
+def _pair_configs(
+    M: int, N0: int, N1: int, K: int
+) -> tuple[tuple[int, tuple[int, ...]], tuple[int, tuple[int, ...]]] | None:
+    """``((bucket0, config0), (bucket1, config1))`` of a pair launch, or None.
+
+    Both GEMMs need a decode config at ``M`` without a row tail, and the same
+    wave count (the launch's ``num_warps``)."""
+    buckets = [_choose_decode_bucket(M, N, K) for N in (N0, N1)]
+    if None in buckets:
+        return None
+    configs = [_decode_configs(N, K)[b] for N, b in zip((N0, N1), buckets)]
+    if any(len(config) > 8 for config in configs):
+        return None
+    if configs[0][3] * configs[0][4] != configs[1][3] * configs[1][4]:
+        return None
+    return (buckets[0], configs[0]), (buckets[1], configs[1])
+
+
+def supports_gluon_mm_a16w16_decode_pair_gfx950(
+    M: int, N0: int, N1: int, K: int
+) -> bool:
+    """Whether ``[N0, K]`` and ``[N1, K]`` decode GEMMs of ``M`` rows share a launch."""
+    return _pair_configs(M, N0, N1, K) is not None
+
+
+def _pair_first_programs(bucket: int, N: int, config: tuple[int, ...]) -> int:
+    """The first GEMM's programs in a pair launch: its tiles at the bucket's
+    largest row count, times its K splits, rounded up to the XCD count."""
+    programs = triton.cdiv(bucket, config[0]) * triton.cdiv(N, config[1]) * config[6]
+    return triton.cdiv(programs, _PAIR_PROGRAM_ALIGN) * _PAIR_PROGRAM_ALIGN
+
+
+def _launch_decode_pair(
+    A: torch.Tensor,
+    B0: torch.Tensor,
+    B1: torch.Tensor,
+    C0: torch.Tensor,
+    C1: torch.Tensor,
+    counters0: torch.Tensor | None,
+    counters1: torch.Tensor | None,
+    first: tuple[int, tuple[int, ...]],
+    second: tuple[int, tuple[int, ...]],
+    *,
+    relu2_0: bool,
+    relu2_1: bool,
+    warm: bool,
+) -> None:
+    """Launch (or with ``warm`` only compile) one pair of bucket configs."""
+    M, K = A.shape
+    (bucket0, config0), (bucket1, config1) = first, second
+    N0, N1 = B0.shape[0], B1.shape[0]
+    first_programs = _pair_first_programs(bucket0, N0, config0)
+    tiles0 = triton.cdiv(M, config0[0]) * triton.cdiv(N0, config0[1])
+    tiles1 = triton.cdiv(M, config1[0]) * triton.cdiv(N1, config1[1])
+    scratch = []
+    for half, (config, tiles, counters) in enumerate(
+        ((config0, tiles0, counters0), (config1, tiles1, counters1))
+    ):
+        if config[6] == 1:
+            scratch.append((None, None))
+            continue
+        if warm:
+            # Compiling reads only the pointer types and alignment.
+            scratch.append(
+                (
+                    torch.empty(16, device=A.device, dtype=torch.float32),
+                    torch.empty(16, device=A.device, dtype=torch.int32),
+                )
+            )
+            continue
+        check_splitk_counters(
+            counters,
+            tiles * SPLITK_COUNTER_STRIDE,
+            A.device,
+            "gfx950 decode dense16 GEMM pair",
+        )
+        # The halves run at once, so each takes partials of its own.
+        partial = stream_scratch(
+            ("dense16_pair_partials", half, tiles, config[6], config[0] * config[1]),
+            A.device,
+            lambda tiles=tiles, config=config: _allocate_partial_scratch(
+                A.device, tiles, config[6], config[1], config[0]
+            ),
+        )
+        scratch.append((partial, counters))
+    (partial0, arrivals0), (partial1, arrivals1) = scratch
+    args = (
+        A,
+        B0,
+        C0,
+        C0 if partial0 is None else partial0,
+        C0 if arrivals0 is None else arrivals0,
+        B1,
+        C1,
+        C1 if partial1 is None else partial1,
+        C1 if arrivals1 is None else arrivals1,
+        M,
+        N0,
+        N1,
+        A.stride(0),
+        C0.stride(0),
+        C1.stride(0),
+    )
+    kwargs = dict(
+        K=K,
+        FIRST_PROGRAMS=first_programs,
+        **{
+            f"{name}{half}": value
+            for half, (config, bucket, N) in enumerate(
+                ((config0, bucket0, N0), (config1, bucket1, N1))
+            )
+            for name, value in zip(
+                (
+                    "BLOCK_M",
+                    "BLOCK_N",
+                    "BLOCK_K",
+                    "WARPS_M",
+                    "WARPS_N",
+                    "NUM_BUFFERS",
+                    "SPLIT_K",
+                    "NUM_XCDS",
+                    "WEIGHT_NT",
+                ),
+                (*config[:8], _decode_weight_nt(N, K, bucket)),
+            )
+        },
+        RELU2_0=relu2_0,
+        RELU2_1=relu2_1,
+        GROUP_SIZE_M=GROUP_SIZE_M,
+        COUNTER_STRIDE=SPLITK_COUNTER_STRIDE,
+        num_warps=config0[3] * config0[4],
+        **extern_compile_options(),
+        llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
+    )
+    if warm:
+        compile_ahead(gluon_mm_a16w16_decode_pair_gfx950, *args, **kwargs)
+    else:
+        grid = (first_programs + tiles1 * config1[6],)
+        gluon_mm_a16w16_decode_pair_gfx950[grid](*args, **kwargs)
+
+
+def launch_gluon_mm_a16w16_decode_pair_gfx950(
+    A: torch.Tensor,
+    B0: torch.Tensor,
+    B1: torch.Tensor,
+    out_dtype0: torch.dtype,
+    out_dtype1: torch.dtype,
+    *,
+    relu2_0: bool,
+    relu2_1: bool,
+    counters: torch.Tensor,
+    warm_variants: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute ``A @ B0.T`` and ``A @ B1.T`` in one launch.
+
+    Each output is bitwise :func:`launch_gluon_mm_a16w16_decode_gfx950` with
+    the same weight, output dtype and ``relu2``: both halves keep their M
+    bucket's decode config and their own counters and partials.
+
+    Args:
+        A: Contiguous fp16/bf16 activation ``[M, K]``.
+        B0, B1: Contiguous ``[N0, K]`` and ``[N1, K]`` weights in ``A``'s
+            dtype; ``supports_gluon_mm_a16w16_decode_pair_gfx950(M, N0, N1, K)``
+            must hold.
+        out_dtype0, out_dtype1: Each output's dtype: ``A``'s or fp32.
+        relu2_0, relu2_1: Whether each output is ``relu(...) ** 2`` of its
+            rounded product (the decode GEMM's ``relu2``).
+        counters: Zeroed int32 split-K arrival counters for both halves, at
+            least ``gluon_mm_a16w16_decode_pair_num_counters_gfx950`` of them;
+            the launch leaves them zeroed.
+        warm_variants: Also compile the pair of every other M bucket both
+            weights have, for startup warmup.
+
+    Returns:
+        ``(A @ B0.T, A @ B1.T)`` in their dtypes.
+    """
+    if A.ndim != 2 or B0.ndim != 2 or B1.ndim != 2:
+        raise ValueError("decode GEMM pair expects 2D operands")
+    if A.dtype not in _SUPPORTED_DTYPES or B0.dtype != A.dtype or B1.dtype != A.dtype:
+        raise TypeError(
+            f"decode GEMM pair expects matching fp16/bf16 operands, got {A.dtype=} "
+            f"{B0.dtype=} {B1.dtype=}"
+        )
+    for out_dtype in (out_dtype0, out_dtype1):
+        if out_dtype not in (A.dtype, torch.float32):
+            raise TypeError(
+                f"decode GEMM pair writes {A.dtype} or fp32, got {out_dtype}"
+            )
+    if not (A.is_contiguous() and B0.is_contiguous() and B1.is_contiguous()):
+        raise ValueError("decode GEMM pair requires contiguous operands")
+    M, K = A.shape
+    N0, N1 = B0.shape[0], B1.shape[0]
+    if B0.shape[1] != K or B1.shape[1] != K:
+        raise ValueError(
+            f"decode GEMM pair K mismatch: A={tuple(A.shape)} B0={tuple(B0.shape)} "
+            f"B1={tuple(B1.shape)}"
+        )
+    configs = _pair_configs(M, N0, N1, K)
+    if configs is None:
+        raise ValueError(
+            f"decode GEMM pair has no configs for M={M}, N0={N0}, N1={N1}, K={K}"
+        )
+    count0 = gluon_mm_a16w16_decode_num_counters_gfx950(M, N0, K)
+    count1 = gluon_mm_a16w16_decode_num_counters_gfx950(M, N1, K)
+    if counters.numel() < count0 + count1:
+        raise ValueError(
+            f"decode GEMM pair needs {count0 + count1} counters, got {counters.numel()}"
+        )
+    C0 = torch.empty((M, N0), device=A.device, dtype=out_dtype0)
+    C1 = torch.empty((M, N1), device=A.device, dtype=out_dtype1)
+    if warm_variants:
+        for bucket in DECODE_M_BUCKETS + DECODE_M_SUB_BUCKETS:
+            other = _pair_configs(bucket, N0, N1, K)
+            if other is not None and other != configs:
+                _launch_decode_pair(
+                    A, B0, B1, C0, C1, None, None, *other,
+                    relu2_0=relu2_0, relu2_1=relu2_1, warm=True,
+                )  # fmt: skip
+    _launch_decode_pair(
+        A, B0, B1, C0, C1, counters[:count0], counters[count0 : count0 + count1],
+        *configs, relu2_0=relu2_0, relu2_1=relu2_1, warm=False,
+    )  # fmt: skip
+    return C0, C1
+
+
+def gluon_mm_a16w16_decode_pair_num_counters_gfx950(
+    M: int, N0: int, N1: int, K: int
+) -> int:
+    """Split-K arrival counters a decode GEMM pair launch needs (both halves)."""
+    return gluon_mm_a16w16_decode_num_counters_gfx950(
+        M, N0, K
+    ) + gluon_mm_a16w16_decode_num_counters_gfx950(M, N1, K)
+
+
 def compile_gluon_mm_a16w16_decode_gfx950(B: torch.Tensor) -> None:
     """Compile, without launching, every decode GEMM binary for a weight.
 

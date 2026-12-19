@@ -151,7 +151,7 @@ def test_tiled_scales_load_in_place_and_match_rows_bitwise() -> None:
 
     for rows in (1, 7, 56):
         x = torch.randn(rows, HIDDEN, device="cuda", dtype=torch.bfloat16)
-        want = rows_layer.local_sum(x, None)
-        got = tiled_layer.local_sum(x, None)
+        want = rows_layer.local_sum(x, rows_layer.router_logits(x), None)
+        got = tiled_layer.local_sum(x, tiled_layer.router_logits(x), None)
         assert torch.equal(got, want)
         assert got.any()
