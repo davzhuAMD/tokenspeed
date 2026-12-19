@@ -2063,11 +2063,13 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # context features), which hipBLASLt served: its MLP gate-up and its
     # context projection. Cold-weight graph replay on MI350X (bare metal),
     # against hipBLASLt: the gate-up takes 0.87x at 14 rows (14.6 against 16.7
-    # us) and 0.75x at 56 (17.4 against 23.4), the GEMV taking its 5-8 rows
-    # (gemv.py); the context projection 0.69x at 4 rows (17.4 against 25.2 us),
-    # 0.72-0.74x at 7-14, 0.78x at 28 and 56. Both change the bits.
+    # us), 0.74x at 21-28 (15.2 against 20.7) and 0.75x at 56 (17.4 against
+    # 23.4), the GEMV taking its 5-8 rows (gemv.py); the context projection
+    # 0.69x at 4 rows (17.4 against 25.2 us), 0.72-0.74x at 7-14, 0.78x at 28
+    # and 56. Both change the bits.
     (4096, 8192): {
         16: (16, 32, 256, 2, 2, 4, 2, 8),
+        32: (32, 64, 128, 2, 2, 4, 4, 1),
         64: (64, 64, 64, 2, 2, 8, 4, 1),
     },
     (1024, 40960): {

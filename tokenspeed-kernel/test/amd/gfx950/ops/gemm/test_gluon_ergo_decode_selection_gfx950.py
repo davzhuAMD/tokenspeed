@@ -36,9 +36,9 @@
   with K in one split as before: same bits.
 - The DSpark draft model's MLP down (Muse's attention output shape) at 5-16
   rows takes 16-row 128-deep tiles, with K in one split as before: same bits.
-- Its MLP gate-up takes the GEMV at 5-8 rows and decode GEMM tiles at 9-16
-  and 33-64 rows, and its context projection decode GEMM tiles at 2-64 rows,
-  all compiled during startup warmup (hipBLASLt served them before).
+- Its MLP gate-up takes the GEMV at 5-8 rows and decode GEMM tiles at 9-64
+  rows, and its context projection decode GEMM tiles at 2-64 rows, all
+  compiled during startup warmup (hipBLASLt served them before).
 """
 
 import pytest
@@ -342,7 +342,7 @@ def test_draft_down_rows_keep_their_bits_on_16_row_tiles():
 # The draft MLP gate-up (4096 x 8192) and context projection (1024 x 40960) at
 # the row counts of one to nine requests.
 _DRAFT_PROJECTIONS = (
-    (4096, 8192, (5, 7, 8, 9, 14, 16, 33, 56, 64)),
+    (4096, 8192, (5, 7, 8, 9, 14, 16, 17, 21, 28, 32, 33, 56, 64)),
     (1024, 40960, (2, 4, 5, 7, 8, 14, 16, 17, 28, 32, 33, 56, 64)),
 )
 
