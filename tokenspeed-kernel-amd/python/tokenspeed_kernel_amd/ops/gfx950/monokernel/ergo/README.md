@@ -54,7 +54,7 @@ In plan order; each module's docstring gives the details.
 | eup, edown, ecomb | `experts` | The rank's 32 EP8 experts: up GEMV + ReLU², down GEMV, per-expert norm, weighted FP32 sum to each owner's `red2` (kind 1). A rank with no local route puts zeros. |
 | fb1, fb2, fb3 | `ffn_boundary` | AR2/AR3 in rank order, the shared norm, the post-FFN norm, the gated residual (`h_out`) and the next layer's input norm (two exchanges of partial sums); the next input as words + flags in every rank's `xnext` / `nflag`. |
 | xout | `ffn_boundary` | Copy every owner's part of the next input into `a_out` once its flags are up. |
-| qkv, heads | `front` | Instead of xout, at 5-16 rows: the next layer's QKV projection over owner `s`'s K slice of `xnext` (task `8 h + s`, one MFMA chain, one split of the regular decode GEMM), then each head's split-order sum, its per-head norm and RoPE as the prologue runs them, into `q` / `k` / `v`. |
+| qkv | `front` | Instead of xout, at 5-16 rows: the next layer's QKV projection over owner `s`'s K slice of `xnext` (task `8 h + s`, one MFMA chain, one split of the regular decode GEMM; its weight loads wait for this rank's shd). Each head's last arriving task (an arrival counter) then runs the head's split-order sum, per-head norm and RoPE as the prologue runs them, into `q` / `k` / `v`. |
 | xcopy, rcopy, rsum | `handoff` | The split's hand-offs: the FFN input and the top-8 out to tensors (front); the routed local sum of the regular experts' routes (`expert_norm_combine`'s, bit for bit) into the owners' `red2` kind 1 (back). |
 
 `red` and `red2` are declared once in the plan. Every value passes from stage
@@ -128,6 +128,6 @@ with the most local routes.
   launches' trace stamps. `front_bench.py` times the split followed by the
   next layer's regular front (the QKV GEMM and the prologue) against the
   folded one (the prologue's K/V write only), in ABBA rounds.
-- `test_ergo_front_gfx950.py` runs the qkv and heads stages on one GPU
+- `test_ergo_front_gfx950.py` runs the qkv stage (with the heads' steps) on one GPU
   against `mm` and `qk_norm_rope` with `torch.equal`; the 8-rank file
   checks the folded front of the split and the served op.

@@ -143,10 +143,9 @@ BASES = {
     "shd": 128,
     # The next layer's front in the back launch: the qkv tasks on CTAs
     # 48-127, which at 7-14 rows hold only rsum tasks (or none) before them,
-    # so their weights stream from the launch's start; the heads past fb's
-    # CTAs.
+    # so they reach their task early and poll shd's flags there; each head's
+    # last task runs the head's steps.
     "qkv": 48,
-    "heads": 240,
 }
 
 # The row counts whose back launch may fold the next layer's front: those
@@ -320,7 +319,7 @@ def back_plan(
             f"{min(FRONT_FOLD_ROWS)}-{max(FRONT_FOLD_ROWS)} rows, not {rows}"
         )
     tail = (
-        front.stages(BASES["qkv"], BASES["heads"])
+        front.stages(BASES["qkv"])
         if fold_front
         else ffn_boundary.xout_stages(BASES["xout"], rows, _blocks(rows))
     )
@@ -390,7 +389,7 @@ def gluon_ergo_layer_gfx950(
     ``split_ops``: the split's hand-offs (``x_out``, ``topk_ids``,
     ``topk_weights``, ``routes``, ``sorted_routes``, ``expert_starts``,
     ``tile_ends``; :mod:`handoff`).
-    ``front_ops``: the next layer's front (:func:`front.heads_stage`), read
+    ``front_ops``: the next layer's front (:func:`front.qkv_stage`), read
     when ``PLAN`` has its stages; ``FRONT_ROPE`` and ``FRONT_NEOX``: the next
     layer's rotation.
     ``code_offset``, ``code_quads``: this binary's ``code_warm.text_range``.
@@ -526,10 +525,7 @@ def gluon_ergo_layer_gfx950(
     if schedule.has_stage(PLAN, "qkv"):
         task, active = schedule.stage_task(PLAN, "qkv")
         if active:
-            front.qkv_stage(mb, task, front_ops[0], "qkv")
-        task, active = schedule.stage_task(PLAN, "heads")
-        if active:
-            front.heads_stage(mb, task, front_ops, FRONT_ROPE, FRONT_NEOX)
+            front.qkv_stage(mb, task, front_ops, FRONT_ROPE, FRONT_NEOX, "qkv")
     if schedule.has_stage(PLAN, "xout"):
         a_out = ffn_ops[6]
         task, active = schedule.stage_task(PLAN, "xout")

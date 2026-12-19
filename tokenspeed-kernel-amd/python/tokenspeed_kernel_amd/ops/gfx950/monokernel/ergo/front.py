@@ -30,25 +30,35 @@ TokenSpeed's regular kernels'.
 
 * qkv, 80 tasks: query, key or value head ``h`` (128 weight rows of the
   rank's ``wqkv`` shard ``[1280, 8192]``) over K slice ``s`` of 1024 (task
-  ``8 h + s``). A task issues its weight loads once this rank's shared-expert
-  down projection (shd, which raises a flag a task in ``shdf``) has finished,
-  so the 20 MiB of ``wqkv`` streams during the boundary's exchanges instead of
-  slowing shd and the routed sums; it still lands long before the next input. K slice ``s`` is owner ``s``'s columns of the next input,
-  which the FFN boundary puts into every rank's ``xnext``: the task waits
-  only for that owner's ``nflag`` flags of every row. One MFMA chain runs
-  over the slice's 1024 K in ascending order, the waves splitting the
-  head's 128 columns: the arithmetic of one split of the regular QKV GEMM,
-  whose 5-16-row decode configs split K eight ways (``mm.py``). The FP32
-  partial of every row goes to ``qkvp`` as plain words, then one flag in
-  ``qkvf``.
-* heads, 10 tasks: head ``h`` of every row. The 8 partials add in split
-  order and round to BF16, as the GEMM's last program sums them. A query or
-  key head then takes the prologue's per-head RMSNorm and RoPE (GPT-J pairs
-  or NeoX halves on a sliding next layer, none on a global one) with the
-  prologue's reduction layout and roundings
-  (``ops/gfx950/attention/gqa_prologue.py``); the value head is copied.
-  Results go to ``q_out``, ``k_out`` and ``v_out``, which the next layer's
-  ``PagedAttention.store_prepared`` writes to its cache.
+  ``8 h + s``).
+  - A task issues its weight loads once this rank's shared-expert down
+    projection has finished (each shd task raises a flag in ``shdf``). The
+    20 MiB of ``wqkv`` then streams during the boundary's exchanges instead
+    of slowing shd and the routed sums, and still lands long before the next
+    input.
+  - K slice ``s`` is owner ``s``'s columns of the next input, which the FFN
+    boundary puts into every rank's ``xnext``: the task waits only for that
+    owner's ``nflag`` flags of every row.
+  - One MFMA chain runs over the slice's 1024 K in ascending order, the waves
+    splitting the head's 128 columns: the arithmetic of one split of the
+    regular QKV GEMM, whose 5-16-row decode configs split K eight ways
+    (``mm.py``).
+  - The FP32 partial of every row goes to ``qkvp`` as plain words. The task
+    then counts its arrival at the head's counter in ``qkvc``.
+* The head's last arriving task (the eighth) runs the head's steps:
+  - it adds the 8 partials in split order and rounds to BF16, as the GEMM's
+    last program sums them;
+  - a query or key head then takes the prologue's per-head RMSNorm and RoPE
+    (GPT-J pairs or NeoX halves on a sliding next layer, none on a global
+    one) with the prologue's reduction layout and roundings
+    (``ops/gfx950/attention/gqa_prologue.py``); the value head is copied.
+  - Results go to ``q_out``, ``k_out`` and ``v_out``, which the next layer's
+    ``PagedAttention.store_prepared`` writes to its cache.
+  - No separate task polls for the partials.
+  - The counter is a running count of arrivals: every folding launch adds
+    exactly 8 a head, so the eighth arrival of a launch sees the count's low
+    three bits at 7. Nothing clears it between launches, and the int32 count
+    may wrap.
 
 The plan folds the front only at row counts whose regular QKV GEMM splits K
 eight ways in 1024-wide slices (``layer.FRONT_FOLD_ROWS``), so q, k and v are
@@ -57,6 +67,7 @@ the regular path's bit for bit.
 
 from __future__ import annotations
 
+from tokenspeed_kernel_amd import _extern
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import route, shared
@@ -81,44 +92,64 @@ HALF = gl.constexpr(HEAD_DIM // 2)
 
 def regions() -> tuple[tuple[str, int], ...]:
     """The front's regions, per row: the qkv tasks' FP32 partials as plain
-    words ``[slice][column]`` (two words a pair), their flags, and the shd
-    tasks' done flags (flags in row 0's copy only: a task publishes every row
-    with one flag)."""
+    words ``[slice][column]`` (two words a pair), the heads' arrival counters
+    (word 0 of pair ``h``), and the shd tasks' done flags (counters and flags
+    in row 0's copy only)."""
     return (
         ("qkvp", int(SLICES) * int(QKV) // 2),
-        ("qkvf", int(QKV_TASKS)),
+        ("qkvc", int(HEADS)),
         ("shdf", int(shared.DOWN_TASKS)),
     )
 
 
-def stages(qkv_base: int, heads_base: int) -> tuple[Stage, ...]:
-    """qkv and heads, task 0 of each on CTA ``qkv_base`` / ``heads_base``.
-    qkv reads the shd tasks' ``shdf`` flags (the plan's shd stage must write
-    them) and the FFN boundary's peer regions ``xnext`` and ``nflag``."""
+def stages(qkv_base: int) -> tuple[Stage, ...]:
+    """qkv, task 0 on CTA ``qkv_base``. It polls the shd tasks' ``shdf`` flags
+    (the plan's shd stage must write them) and the FFN boundary's peer regions
+    ``xnext`` and ``nflag``. A head's last task reads the head's partials
+    without polling: its arrival count says they are all stored."""
     return (
         Stage(
             "qkv",
             int(QKV_TASKS),
             qkv_base,
             reads=("shdf", "xnext", "nflag"),
-            writes=("qkvp", "qkvf"),
+            writes=("qkvp", "qkvc"),
         ),
-        Stage("heads", int(HEADS), heads_base, reads=("qkvp", "qkvf"), writes=()),
     )
 
 
 @gluon.jit
-def qkv_stage(mb, task, w, STAGE: gl.constexpr):
+def _completes_head(mb, h):
+    """Count this task's arrival at head ``h``'s counter: True in the task
+    whose arrival is the head's eighth of this launch. Every wave of the CTA
+    waits for its partial words first (they are write-through), and the
+    acquire-release add orders them before the count; the CTA gets the
+    count from one thread's add."""
+    _extern.release_wait_vmem()
+    gl.barrier()
+    old = gl.atomic_add(mb._words("qkvc") + 2 * h, 1, sem="acq_rel", scope="gpu")
+    # The int32 count wraps after 2^31 arrivals; its low bits keep cycling.
+    gl.static_assert((SLICES & (SLICES - 1)) == 0, "a power-of-two count")
+    return (old & (SLICES - 1)) == SLICES - 1
+
+
+@gluon.jit
+def qkv_stage(
+    mb, task, front_ops, ROPE: gl.constexpr, NEOX: gl.constexpr, STAGE: gl.constexpr
+):
     """qkv task ``task``: head ``task // 8``'s FP32 partial over K slice
-    ``task % 8`` (see the module docstring).
+    ``task % 8``, then the head's steps in its last task (see the module
+    docstring).
 
     Args:
         mb: The launch's mailbox.
         task: The task index, ``0 .. QKV_TASKS - 1``.
-        w: The next layer's ``wqkv`` shard, BF16 ``[1280, 8192]`` in
-            ``weights.bf16_tiles`` order.
+        front_ops: (the next layer's ``wqkv`` shard, BF16 ``[1280, 8192]`` in
+            ``weights.bf16_tiles`` order; then :func:`_head_steps`'s).
+        ROPE, NEOX: :func:`_head_steps`'s.
         STAGE: The stage name in the plan.
     """
+    w = front_ops[0]
     R: gl.constexpr = schedule.rows(mb.plan)
     mb.stamp(STAGE, trace.START)
     h = task // SLICES
@@ -159,7 +190,8 @@ def qkv_stage(mb, task, w, STAGE: gl.constexpr):
     mb.store_words(
         "qkvp", at, values.to(gl.int32, bitcast=True), mask=(r < R) & (c >= 0)
     )
-    mb.raise_flag("qkvf", task)
+    if _completes_head(mb, h):
+        _head_steps(mb, h, front_ops, ROPE, NEOX)
     mb.stamp(STAGE, trace.END)
 
 
@@ -265,13 +297,14 @@ def _norm_rope_store(
 
 
 @gluon.jit
-def heads_stage(mb, task, front_ops, ROPE: gl.constexpr, NEOX: gl.constexpr):
-    """heads task ``task``: head ``task`` (query heads 0-7, the key head 8,
-    the value head 9) of every row (see the module docstring).
+def _head_steps(mb, h, front_ops, ROPE: gl.constexpr, NEOX: gl.constexpr):
+    """Head ``h`` (query heads 0-7, the key head 8, the value head 9) of every
+    row from its 8 partials (see the module docstring); run by the head's
+    last qkv task.
 
     Args:
         mb: The launch's mailbox.
-        task: The head, ``0 .. HEADS - 1``.
+        h: The head, ``0 .. HEADS - 1``.
         front_ops: (the next layer's ``wqkv`` tiles, q-norm gain, k-norm gain,
             FP32 RoPE table ``[positions, 128]`` (cosines, then sines),
             its row stride, the rows' positions, ``q_out`` BF16 ``[rows,
@@ -282,30 +315,24 @@ def heads_stage(mb, task, front_ops, ROPE: gl.constexpr, NEOX: gl.constexpr):
     """
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
-    mb.stamp("heads", trace.START)
     _, q_norm, k_norm, cos_sin, cos_sin_stride, positions, q_out, k_out, v_out = (
         front_ops
     )
-    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
-    mb.poll_flags("qkvf", task * SLICES + gl.arange(0, SLICES, lanes))
-    # No word load may issue before every wave's poll returned.
-    gl.barrier()
-    mb.stamp("heads", trace.READY)
-    y = _head_values(mb, task, R, RP)
-    if task < Q_HEADS:
+    y = _head_values(mb, h, R, RP)
+    if h < Q_HEADS:
         _norm_rope_store(
             y,
             q_norm,
             cos_sin,
             cos_sin_stride,
             positions,
-            q_out + task * HEAD_DIM,
+            q_out + h * HEAD_DIM,
             Q_HEADS * HEAD_DIM,
             R,
             ROPE,
             NEOX,
         )
-    elif task == Q_HEADS:
+    elif h == Q_HEADS:
         _norm_rope_store(
             y,
             k_norm,
@@ -328,7 +355,6 @@ def heads_stage(mb, task, front_ops, ROPE: gl.constexpr, NEOX: gl.constexpr):
             y,
             mask=(t < R)[:, None],
         )
-    mb.stamp("heads", trace.END)
 
 
 __all__ = [
@@ -336,7 +362,6 @@ __all__ = [
     "QKV",
     "QKV_TASKS",
     "SLICES",
-    "heads_stage",
     "qkv_stage",
     "regions",
     "stages",

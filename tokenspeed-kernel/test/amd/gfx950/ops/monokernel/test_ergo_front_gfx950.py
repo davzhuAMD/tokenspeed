@@ -21,7 +21,7 @@
 """The next layer's attention front of Ergo's back launch, on one GPU,
 against the regular path bit for bit.
 
-The qkv and heads stages run alone, the FFN boundary's next input ``xnext``
+The qkv stage (with each head's steps in its last task) runs alone, the FFN boundary's next input ``xnext``
 and its flags filled by the host as the eight ranks' fb3 tasks would. q, k
 and v must equal the regular path's: the QKV projection ``mm`` (the decode
 GEMM that serves it at these rows) and the prologue's per-head norm and RoPE
@@ -80,18 +80,15 @@ def front_kernel(
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     task, active = schedule.stage_task(PLAN, "qkv")
     if active:
-        front.qkv_stage(mb, task, front_ops[0], "qkv")
-    task, active = schedule.stage_task(PLAN, "heads")
-    if active:
-        front.heads_stage(mb, task, front_ops, ROPE, NEOX)
+        front.qkv_stage(mb, task, front_ops, ROPE, NEOX, "qkv")
 
 
 def front_plan(rows: int) -> Plan:
-    """qkv and heads, the next input ``xnext`` and its flags and the shd
+    """qkv, the next input ``xnext`` and its flags and the shd
     tasks' done flags ``shdf`` filled by the host."""
     return Plan(
         grid=256,
-        stages=front.stages(layer.BASES["qkv"], layer.BASES["heads"]),
+        stages=front.stages(layer.BASES["qkv"]),
         regions=XNEXT_REGIONS + front.regions(),
         rows=rows,
         chain=VERIFY_ROWS if rows % VERIFY_ROWS == 0 else 1,

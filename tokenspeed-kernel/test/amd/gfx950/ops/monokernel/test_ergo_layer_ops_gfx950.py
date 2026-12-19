@@ -103,13 +103,14 @@ def test_the_single_launch_keeps_16_rows_and_the_split_takes_56():
 
 
 def test_the_back_launch_folds_the_next_front_at_5_to_16_rows():
-    """With the fold the back launch ends with qkv and heads instead of
+    """With the fold the back launch ends with qkv (each head's steps in its
+    last task) instead of
     xout, lays the scratch out as the front launch does, and takes only
     the fold rows."""
     for rows in (5, 7, 14, 16):
         plan = layer.back_plan(rows=rows, chain=1, check_parity=False, fold_front=True)
         names = [stage.name for stage in plan.stages]
-        assert names[-2:] == ["qkv", "heads"] and "xout" not in names
+        assert names[-1] == "qkv" and "xout" not in names
         front = layer.front_plan(rows=rows, chain=1, check_parity=False)
         assert plan.row_pairs == front.row_pairs
     for rows in (4, 17, 56):

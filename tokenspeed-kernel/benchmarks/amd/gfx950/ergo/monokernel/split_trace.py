@@ -34,7 +34,7 @@ time, the median over the layers (a launch at a time reads cold weights). It
 also prints the front launch's span, the gap until the back launch (the
 expert projections plus two launch gaps) and the back launch's span. Then
 the same spans as the max over the ranks. With ``--fold`` each back launch
-ends with the next layer's attention front (the qkv and heads stages)
+ends with the next layer's attention front (the qkv stage)
 instead of writing ``a_out``.
 
 Run from ``tokenspeed-kernel/`` on 8 idle GPUs:
