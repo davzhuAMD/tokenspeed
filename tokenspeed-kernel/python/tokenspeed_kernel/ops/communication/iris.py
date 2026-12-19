@@ -901,6 +901,72 @@ def iris_lamport_word_max(
     return state.run(words, out)
 
 
+def iris_dspark_walk_supported(world_size: int) -> bool:
+    """Whether DSpark's walk in one launch serves a group.
+
+    Args:
+        world_size: Number of ranks in the group.
+
+    Returns:
+        Whether this device has the kernel for this group size.
+    """
+    if not _platform.is_cdna4:
+        return False
+    from tokenspeed_kernel.ops.communication._iris.dspark_walk import IrisDSparkWalk
+
+    return IrisDSparkWalk.supported(world_size)
+
+
+def prepare_iris_dspark_walk(
+    all_reduce: IrisAllReduce, rounds: int
+) -> "IrisDSparkWalk":
+    """Allocate DSpark's one-launch walk on a prepared group's heap.
+
+    Collective: every rank of the group calls it in the same order, before
+    graph capture. The mailboxes (``IrisDSparkWalk.heap_bytes``) come from the
+    shared heap that the group's first preparation sized.
+
+    Args:
+        all_reduce: The group's prepared all-reduce, which supplies the peers.
+        rounds: Positions one walk proposes.
+
+    Returns:
+        The prepared operation, used with ``iris_dspark_walk``.
+    """
+    from tokenspeed_kernel.ops.communication._iris.dspark_walk import IrisDSparkWalk
+
+    state = IrisDSparkWalk(all_reduce.peers, rounds)
+    all_reduce.peers.finish_prepare()
+    return state
+
+
+def iris_dspark_walk(
+    state: "IrisDSparkWalk",
+    base_logits: torch.Tensor,
+    latent_table: torch.Tensor,
+    bias_weight: torch.Tensor,
+    tokens: torch.Tensor,
+    vocab_start: int,
+) -> None:
+    """Run DSpark's greedy walk over a vocabulary-sharded group in one launch.
+
+    Bit for bit the unfused walk: per round, ``_dspark_walk_round`` on this
+    rank's shard and an all-reduce MAX of its packed words.
+
+    Args:
+        state: The group's prepared operation.
+        base_logits: BF16 ``[>= rounds, rows, num_org]`` hoisted base logits of
+            this rank's shard.
+        latent_table: Contiguous BF16 ``[markov_vocab, rank]`` Markov embedding.
+        bias_weight: Contiguous BF16 ``[num_org, rank]``: the shard's rows of
+            the Markov output projection.
+        tokens: int32 ``[rows, >= rounds + 1]`` block; column 0 holds the
+            anchor, columns 1..rounds receive the walk.
+        vocab_start: Global id of the shard's first vocabulary entry.
+    """
+    state.run(base_logits, latent_table, bias_weight, tokens, vocab_start)
+
+
 # Columns per FP8 scale group of the optional quantized norm output, and the
 # token-group quantizer's constants that the fused epilogue reproduces.
 FP8_GROUP_SIZE = 128

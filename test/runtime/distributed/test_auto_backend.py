@@ -114,6 +114,17 @@ def test_word_max_is_not_prepared_for_a_group_its_kernel_does_not_serve():
     assert not backend.try_word_max(torch.zeros(4, dtype=torch.int64), (0, 1))
 
 
+def test_the_one_launch_dspark_walk_needs_its_preparation():
+    """Without a prepared walk for the group, the drafter keeps walking round
+    by round, and nothing is allocated for it."""
+    backend = IrisBackend(Mock())
+    tokens = torch.zeros((2, 7), dtype=torch.int32)
+    base = torch.zeros((6, 2, 64), dtype=torch.bfloat16)
+    weight = torch.zeros((64, 16), dtype=torch.bfloat16)
+    assert not backend.try_dspark_walk(base, weight, weight, tokens, 0, (0, 1))
+    assert not backend._dspark_walks
+
+
 def test_iris_ordinary_all_reduce_serves_the_group_window(monkeypatch):
     backend = IrisBackend(Mock(), producer_direct_max_bytes=1024 * 1024)
     group = tuple(range(8))

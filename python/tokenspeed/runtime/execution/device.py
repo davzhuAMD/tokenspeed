@@ -2187,6 +2187,7 @@ def build_device_side(
     from tokenspeed.runtime.distributed.comm_ops import (
         prepare_all_reduce_runtime,
         prepare_broadcast,
+        prepare_dspark_walk,
         prepare_quantized_allreduce,
         prepare_word_max,
         reserve_quantized_allreduce,
@@ -2371,6 +2372,19 @@ def build_device_side(
             max_batch_size * decode_input_tokens,
             backend=None,
         )
+        # DSpark's greedy walk proposes the block's positions after the anchor
+        # one round at a time over the vocab-sharded head; with
+        # --dspark-walk-one-launch all rounds run in one launch
+        # (DSpark._fused_greedy_walk).
+        if server_args.dspark_walk_one_launch:
+            group = server_args.mapping.lm_head.tp_group
+            rounds = server_args.speculative_num_draft_tokens - 1
+            if not prepare_dspark_walk(group, rounds, backend=None):
+                raise RuntimeError(
+                    "--dspark-walk-one-launch: the communication backend has no "
+                    f"one-launch DSpark walk of {rounds} rounds for the head's "
+                    f"group {tuple(group)}"
+                )
         # The sampler's packed verify outputs leave attention-TP rank 0 in one hop.
         if (
             len(server_args.mapping.attn.tp_group) > 1

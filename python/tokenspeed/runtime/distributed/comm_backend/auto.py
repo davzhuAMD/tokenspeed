@@ -437,6 +437,24 @@ class AutoBackend(CommBackend):
             return False
         return self._iris.prepare_word_max(group, max_rows)
 
+    def try_dspark_walk(
+        self,
+        base_logits: torch.Tensor,
+        latent_table: torch.Tensor,
+        bias_weight: torch.Tensor,
+        tokens: torch.Tensor,
+        vocab_start: int,
+        group: Group,
+    ) -> bool:
+        return self._iris.try_dspark_walk(
+            base_logits, latent_table, bias_weight, tokens, vocab_start, group
+        )
+
+    def prepare_dspark_walk(self, group: Group, rounds: int) -> bool:
+        if not self.can_prepare_all_reduce_buffers(group, torch.bfloat16):
+            return False
+        return self._iris.prepare_dspark_walk(group, rounds)
+
     def all_reduce(
         self,
         tensor: torch.Tensor | tuple[torch.Tensor, ...],

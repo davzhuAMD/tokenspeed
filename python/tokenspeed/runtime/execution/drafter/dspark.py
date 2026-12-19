@@ -361,11 +361,18 @@ class DSpark(DFlash):
         num_org = int(block_logits.shape[-1])
         latent_table = self.markov_head.markov_w1.weight
         bias_weight = self.markov_head.markov_w2.weight[start : start + num_org]
+        group = self.logits_processor.tp_group
+        backend = get_global_backend()
+        # Every round in one launch where the backend prepared it
+        # (prepare_dspark_walk): the same block, without a launch and a
+        # cross-rank MAX a round.
+        if tp > 1 and backend.try_dspark_walk(
+            block_logits, latent_table, bias_weight, next_tokens, start, group
+        ):
+            return
         words, gathered = self._ensure_walk_buffers(block_logits.device)
         words = words[:, :rows]
         words.zero_()
-        group = self.logits_processor.tp_group
-        backend = get_global_backend()
         previous = None
         # Words the next launch decodes: one per row once reduced with MAX.
         previous_words = 1

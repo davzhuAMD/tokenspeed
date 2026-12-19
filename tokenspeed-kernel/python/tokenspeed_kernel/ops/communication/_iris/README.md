@@ -172,6 +172,21 @@ so launches need no barrier and may change row counts. Everything the state
 holds, mailboxes, flags, epochs and counters, lives on the heap; callers
 reserve its bytes before the heap exists.
 
+`dspark_walk.py` runs DSpark's greedy proposal walk over a vocabulary-sharded
+head in one persistent launch (`iris_dspark_walk`), instead of one launch and
+one word MAX a proposed position. Each program folds its vocabulary tiles'
+packed words (the unfused round's code, so the same bits) into the rank's word
+with an atomic MAX; the round's last arrival puts the rank's words, tagged
+with the launch and the round in their unused top bits, into every rank's
+mailbox; every program polls its mailbox, takes the MAX and decodes the next
+position's anchor. All programs are resident, and a rank is never a round
+ahead of a peer still reading a slot, so tags alone keep the mailboxes apart
+across launches. The poll is plain Triton, whose workgroup reductions keep one
+copy of each value: where a program has more threads than a round's mailbox
+words (16-row tiles), waves hold copies of the same words loaded at different
+times, so a copy still stale when the wait ends is reloaded before the MAX
+(the Gluon polls avoid this by looping per wave, `_iris_subgroup_any`).
+
 At 128 rows the row-owned BF16 kernel is still faster than the quantized one.
 Relative Frobenius error of the reduced rows against the FP32 sum, for TP4
 partials of GLM-5.3's o_proj (real weights) and for heavy-tailed MoE-like

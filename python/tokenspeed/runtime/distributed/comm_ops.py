@@ -779,6 +779,25 @@ def prepare_word_max(group: Group, max_rows: int, backend: CommBackend | None) -
     return backend.prepare_word_max(group, max_rows)
 
 
+def prepare_dspark_walk(group: Group, rounds: int, backend: CommBackend | None) -> bool:
+    """Prepare DSpark's greedy walk in one launch over the vocab-sharded
+    ``group`` before graph capture (``CommBackend.try_dspark_walk``): one
+    launch for the walk's ``rounds`` positions instead of one launch and one
+    word MAX a position. Collective over ``group``.
+
+    Args:
+        group: The LM head's tensor-parallel group.
+        rounds: Positions one walk proposes (draft tokens minus the anchor).
+        backend: Backend to prepare, or None for the configured global backend.
+
+    Returns:
+        Whether the group's one-launch walk takes ``rounds`` positions.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.prepare_dspark_walk(group, rounds)
+
+
 def prepare_all_reduce_fusion(
     group: Group,
     hidden_dim: int,
