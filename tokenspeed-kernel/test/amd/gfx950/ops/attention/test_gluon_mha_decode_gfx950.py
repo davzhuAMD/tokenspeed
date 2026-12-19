@@ -691,7 +691,8 @@ def test_long_window_splits_fill_the_grid_in_power_of_two_buckets() -> None:
     """A window of more than 64 pages takes the split grid with about one
     work-group per CU, in powers of two (512 pages: 64 splits up to 4
     requests, 32 up to 8, down to 4 at 33-64), so one warm-up per bucket
-    covers every batch size and nothing compiles while serving."""
+    covers every batch size and nothing compiles while serving. With no other
+    work-group on its CU, each pipelines its page loads 2 deep."""
     buckets = (
         (1, 64),
         (4, 64),
@@ -714,7 +715,8 @@ def test_long_window_splits_fill_the_grid_in_power_of_two_buckets() -> None:
             softmax_scale=None,
             long_window_split_grid=True,
         )
-        assert (config.num_kv_splits, config.last_split_merges) == (splits, False)
+        assert (config.num_kv_splits, config.num_stages) == (splits, 2)
+        assert not config.last_split_merges
 
     def run(requests: int) -> None:
         # Distinct lengths of 10 pages each keep the page-table stride fixed.
