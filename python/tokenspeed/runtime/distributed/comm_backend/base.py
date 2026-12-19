@@ -114,6 +114,43 @@ class CommBackend(ABC):
         """
         return False
 
+    def try_dspark_walk(
+        self,
+        base_logits: torch.Tensor,
+        latent_table: torch.Tensor,
+        bias_weight: torch.Tensor,
+        tokens: torch.Tensor,
+        vocab_start: int,
+        group: Group,
+    ) -> bool:
+        """Run DSpark's greedy proposal walk over the vocab-sharded ``group``
+        in one launch, filling ``tokens[:, 1:rounds + 1]`` from the anchor in
+        column 0, when a model prepared it (``prepare_dspark_walk``); False
+        lets the caller walk round by round. Only group-wide facts decide, so
+        every rank takes the same path.
+
+        Args:
+            base_logits: BF16 ``[>= rounds, rows, num_org]`` hoisted base
+                logits of this rank's vocabulary shard.
+            latent_table: Contiguous BF16 Markov embedding.
+            bias_weight: Contiguous BF16 ``[num_org, rank]``: the shard's rows
+                of the Markov output projection.
+            tokens: int32 ``[rows, >= rounds + 1]`` proposal block.
+            vocab_start: Global id of the shard's first vocabulary entry.
+            group: The vocabulary's tensor-parallel group.
+        """
+        return False
+
+    def prepare_dspark_walk(self, group: Group, rounds: int) -> bool:
+        """Prepare DSpark's one-launch walk (``try_dspark_walk``) of ``rounds``
+        positions over ``group``, unless one is prepared already.
+
+        Collective: every rank of the group calls it in the same order,
+        before graph capture. Returns whether the group's walk takes
+        ``rounds`` positions; False keeps the round-by-round walk.
+        """
+        return False
+
     def prepare_shard_exchange(
         self, group: Group, channels: int, max_rows: int, dtype: torch.dtype
     ) -> bool:

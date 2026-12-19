@@ -965,6 +965,11 @@ class ServerArgs:
     # launches). Off: a target without that state keeps the all-reduce,
     # residual add and norm apart.
     drafter_fused_reduce_norm: bool = False
+    # A DSpark drafter's greedy proposal walk runs every position in one
+    # persistent launch with in-launch cross-rank rounds (Iris on gfx950)
+    # instead of one launch and one cross-rank MAX a position: the same block.
+    # Off: the round-by-round walk.
+    dspark_walk_one_launch: bool = False
     # Verify rule, named as vLLM's rejection_sample_method. "standard" is the
     # existing token-wise rule; "block" is block verification of a sampled
     # DSpark or EAGLE3 topk=1 chain; "synthetic" forces benchmark acceptance
@@ -2890,6 +2895,11 @@ class ServerArgs:
             raise ValueError(
                 "--enable-draft-forward-batch-invariant applies to --speculative-algorithm "
                 f"DFLASH, not {self.speculative_algorithm!r}"
+            )
+        if self.dspark_walk_one_launch and self.speculative_algorithm != "DSPARK":
+            raise ValueError(
+                "--dspark-walk-one-launch applies to --speculative-algorithm "
+                f"DSPARK, not {self.speculative_algorithm!r}"
             )
         if (
             self.drafter_attention_split_grid
@@ -6276,6 +6286,17 @@ class ServerArgs:
             "BF16 step from the separate launches, which can change drafted "
             "tokens and acceptance; verification keeps the output. Off by "
             "default.",
+        )
+        parser.add_argument(
+            "--dspark-walk-one-launch",
+            action="store_true",
+            default=ServerArgs.dspark_walk_one_launch,
+            help="Run a DSpark drafter's greedy proposal walk in one persistent "
+            "launch with in-launch cross-rank rounds (Iris on gfx950) instead "
+            "of one launch and one cross-rank MAX a proposed position; the "
+            "block is the same token for token. Blocks of more than 64 rows "
+            "keep the round-by-round walk. Startup fails where the head's "
+            "group has no such walk. Off by default.",
         )
         parser.add_argument(
             "--enable-draft-forward-batch-invariant",

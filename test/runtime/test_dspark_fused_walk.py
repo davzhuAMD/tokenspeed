@@ -311,6 +311,37 @@ def test_each_round_reduces_its_words_or_gathers_them(reduced) -> None:
     assert gather.call_count == (0 if reduced else rounds)
 
 
+@pytest.mark.parametrize("one_launch", [True, False])
+def test_a_prepared_one_launch_walk_replaces_the_rounds(one_launch) -> None:
+    """Where the backend runs every round in one launch for the head's group,
+    no round launches; where it declines, the rounds run as before."""
+    drafter = _drafter()
+    group = (0, 1, 2, 3)
+    drafter.logits_processor = Mock(tp_size=4, tp_group=group)
+    rows, rounds = 3, drafter.spec_num_tokens - 1
+    block_logits = torch.zeros(
+        (rounds, rows, 2048 // 4), device="cuda", dtype=torch.bfloat16
+    )
+    tokens = torch.zeros(
+        (rows, drafter.spec_num_tokens), dtype=torch.int32, device="cuda"
+    )
+    backend = Mock()
+    backend.try_dspark_walk.return_value = one_launch
+    backend.try_word_max.return_value = True
+
+    with (
+        patch.object(dspark_module, "get_global_backend", return_value=backend),
+        patch.object(dspark_module, "dspark_walk_round") as walk_round,
+        patch.object(dspark_module, "dspark_walk_finish") as walk_finish,
+    ):
+        drafter._fused_greedy_walk(block_logits, tokens)
+
+    args = backend.try_dspark_walk.call_args.args
+    assert args[0] is block_logits and args[3] is tokens and args[-1] == group
+    assert walk_round.call_count == (0 if one_launch else rounds)
+    assert walk_finish.call_count == (0 if one_launch else 1)
+
+
 def test_the_fused_walk_stands_down_where_it_does_not_fit() -> None:
     drafter = _drafter()
     block_logits = torch.zeros((7, 2, 2048), device="cuda", dtype=torch.bfloat16)

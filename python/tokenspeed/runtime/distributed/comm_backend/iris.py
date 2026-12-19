@@ -40,6 +40,7 @@ if TYPE_CHECKING:
         ProducerAllReduce,
     )
     from tokenspeed_kernel.ops.communication._iris.broadcast import IrisBroadcast
+    from tokenspeed_kernel.ops.communication._iris.dspark_walk import IrisDSparkWalk
     from tokenspeed_kernel.ops.communication._iris.kimi_k3.topk_merge import (
         IrisTopkGatherMerge,
     )
@@ -70,6 +71,7 @@ class IrisBackend(CommBackend):
         self._ordinary_all_reduces: dict[Group, ProducerAllReduce] = {}
         self._pull_exchanges: dict[Group, IrisPullExchange] = {}
         self._word_maxes: dict[Group, LamportWordMax] = {}
+        self._dspark_walks: dict[Group, IrisDSparkWalk] = {}
         self._topk_merges: dict[Group, IrisTopkGatherMerge] = {}
         self._producer_direct_max_bytes = producer_direct_max_bytes
         # Staged payload bounds a model prepared above the default, per group.
@@ -318,6 +320,48 @@ class IrisBackend(CommBackend):
             )
             self.install_word_max(group, state)
         return state.max_rows >= max_rows
+
+    def prepare_dspark_walk(self, group: Group, rounds: int) -> bool:
+        from tokenspeed_kernel.ops.communication.iris import (
+            iris_dspark_walk_supported,
+            prepare_iris_dspark_walk,
+        )
+
+        if not iris_dspark_walk_supported(len(group)):
+            return False
+        state = self._dspark_walks.get(group)
+        if state is None:
+            # The mailboxes come from the group's shared heap, through its
+            # ordinary all-reduce state, as the word MAX's do.
+            state = prepare_iris_dspark_walk(
+                self._get_or_create(group, torch.bfloat16), rounds
+            )
+            self._dspark_walks[group] = state
+        return state.rounds == rounds
+
+    def try_dspark_walk(
+        self,
+        base_logits: torch.Tensor,
+        latent_table: torch.Tensor,
+        bias_weight: torch.Tensor,
+        tokens: torch.Tensor,
+        vocab_start: int,
+        group: Group,
+    ) -> bool:
+        state = self._dspark_walks.get(group)
+        if (
+            state is None
+            or not state.serves(tokens.shape[0])
+            or tokens.shape[1] < state.rounds + 1
+            or base_logits.shape[0] < state.rounds
+        ):
+            return False
+        from tokenspeed_kernel.ops.communication.iris import iris_dspark_walk
+
+        iris_dspark_walk(
+            state, base_logits, latent_table, bias_weight, tokens, vocab_start
+        )
+        return True
 
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         state = self._word_maxes.get(group)
