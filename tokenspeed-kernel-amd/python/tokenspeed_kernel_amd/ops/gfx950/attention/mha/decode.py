@@ -131,14 +131,13 @@ _SLIDING_SPLIT_COUNTERS: dict[tuple[int, int, int, int], torch.Tensor] = {}
 # work-groups share one LDS and gain the most (the DSpark drafter's 32K
 # window: 25% faster at 64K, 1 to 8 requests). A one-wave work-group's reads
 # are not its limit (Ergo's 512-token window ran 2% slower), so it keeps row
-# order. The balanced full-attention verify takes the layout at one request,
-# where one round of work-groups streams the KV and each one's LDS reads sit
-# on its critical path: 17-23% faster at 128K-384K. With more requests it
-# keeps row order (about even at two, 2-4% faster at eight at 128K-384K, but
-# 4-12% slower at two or more with 32 MB or more of KV from memory in an
-# earlier measurement): the swizzled copies' lanes fetch 64-byte runs out of
-# address order, which costs the texture addresser more cycles (TA_TA_BUSY
-# 16-70% higher) once a kernel streams near the memory rate.
+# order. The balanced full-attention verify takes the layout at one and two
+# requests, where few rounds of work-groups stream the KV and each one's LDS
+# reads sit on its critical path: one request 6-21% faster at 16K-384K, two
+# 2-7%. With more requests it keeps row order: 2-6% faster at 4-8 requests
+# from 64K but 2-4% slower at 16K, where the swizzled copies' lanes fetching
+# 64-byte runs out of address order cost the texture addresser more cycles
+# (TA_TA_BUSY 16-70% higher) than the reads save.
 
 
 @gluon.constexpr_function
@@ -3035,9 +3034,9 @@ def _check_schedule(schedule: torch.Tensor, num_requests: int) -> None:
 
 def _balanced_kv_conflict_free(num_requests: int) -> bool:
     """Whether the balanced split kernel's K/V page tiles take the
-    conflict-free LDS layout: at one request only (see _kv_page_swizzle).
+    conflict-free LDS layout: at one and two requests (see _kv_page_swizzle).
     A captured graph's batch is fixed, so this compiles at most two variants."""
-    return num_requests == 1
+    return num_requests <= 2
 
 
 def launch_gluon_mha_decode_balanced_gfx950(
