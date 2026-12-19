@@ -424,31 +424,37 @@ def _head_steps(
             NEOX,
         )
     elif h == Q_HEADS:
+        # Each branch names its own rows (tk, tv): a name assigned in both
+        # branches of a runtime if must keep one type (layout) across them.
         o1, o2, i1, i2 = _norm_rope(
             y, k_norm, cos_sin, cos_sin_stride, positions, R, ROPE, NEOX
         )
-        t = gl.arange(0, RP, _row_layout(gl.num_warps()))
-        _store_rows(k_out + t.to(gl.int64) * HEAD_DIM, t < R, o1, o2, i1, i2, NEOX)
+        tk = gl.arange(0, RP, _row_layout(gl.num_warps()))
+        _store_rows(k_out + tk.to(gl.int64) * HEAD_DIM, tk < R, o1, o2, i1, i2, NEOX)
         if KV:
-            rows = _cache_rows(k_cache, slots, page_size, k_stride_p, k_stride_s, t, R)
-            _store_rows(rows, t < R, o1, o2, i1, i2, NEOX)
+            k_rows = _cache_rows(
+                k_cache, slots, page_size, k_stride_p, k_stride_s, tk, R
+            )
+            _store_rows(k_rows, tk < R, o1, o2, i1, i2, NEOX)
     else:
         # The value head: the GEMM's BF16 output, unchanged (converted once
         # into an FP8 cache, as the prologue's store converts the value rows).
         RL: gl.constexpr = _reduce_layout(gl.num_warps())
-        t = gl.arange(0, RP, gl.SliceLayout(1, RL))
+        tv = gl.arange(0, RP, gl.SliceLayout(1, RL))
         c = gl.arange(0, HEAD_DIM, gl.SliceLayout(0, RL))
         gl.store(
-            v_out + t.to(gl.int64)[:, None] * HEAD_DIM + c[None, :],
+            v_out + tv.to(gl.int64)[:, None] * HEAD_DIM + c[None, :],
             y,
-            mask=(t < R)[:, None],
+            mask=(tv < R)[:, None],
         )
         if KV:
-            rows = _cache_rows(v_cache, slots, page_size, v_stride_p, v_stride_s, t, R)
+            v_rows = _cache_rows(
+                v_cache, slots, page_size, v_stride_p, v_stride_s, tv, R
+            )
             gl.store(
-                rows[:, None] + c[None, :],
+                v_rows[:, None] + c[None, :],
                 y.to(v_cache.dtype.element_ty),
-                mask=(t < R)[:, None],
+                mask=(tv < R)[:, None],
             )
 
 

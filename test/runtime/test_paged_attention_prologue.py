@@ -590,7 +590,6 @@ def test_the_prologue_asks_for_a_slot_per_row_it_carries(monkeypatch):
     assert handed["rows"] == 4 and handed["cache"].slots.numel() == 4
 
 
-@pytest.mark.parametrize("positions", [[0, 5, 4095], [0, 5, 4097]])
 def test_a_launch_writer_gets_the_target_the_prologue_writes():
     """write_target gives the pool's target for one padded slot a row of the
     forward: where the prologue's store would put the layer's K/V."""
@@ -618,6 +617,7 @@ def test_a_launch_writer_gets_the_target_the_prologue_writes():
     assert target.k_cache is cache and target.slots.tolist() == [5, 6, 0]
 
 
+@pytest.mark.parametrize("positions", [[0, 5, 4095], [0, 5, 4097]])
 def test_longrope_moves_every_token_to_the_long_rows_past_the_original_context(
     positions,
 ):
