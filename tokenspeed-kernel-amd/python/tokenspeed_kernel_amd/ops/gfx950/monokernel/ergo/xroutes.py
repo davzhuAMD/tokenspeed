@@ -43,11 +43,14 @@ projections' time at 7 / 14 rows, run as a persistent grid.
   (tile, 128 intermediate columns), 16 columns a wave. A task stores the BF16
   squared ReLU of its routes' up projections into ``activated``
   (write-through), then raises its flag in ``xupf``.
-* xdown: the same over (tile, 256 hidden columns), 32 columns a wave. A task
-  first polls its tile's 32 ``xupf`` flags and reads the tile's activation
-  rows past the caches (other CTAs of this launch wrote them). It stores its
-  routes' BF16 down projections into ``routes`` (write-through). A CTA raises
-  its ``xdnd`` flag after all its down tasks.
+* xdown: the same over (tile, 256 hidden columns), 32 columns a wave, in
+  reverse CTA order: CTA ``c`` runs tasks ``G - 1 - c, 2 G - 1 - c, ...``.
+  A CTA past the up tasks' last full round then takes one down task more, so
+  no CTA runs more than one task above the average. A task first polls its
+  tile's 32 ``xupf`` flags and reads the tile's activation rows past the
+  caches (other CTAs of this launch wrote them). It stores its routes' BF16
+  down projections into ``routes`` (write-through). A CTA raises its
+  ``xdnd`` flag after all its down tasks.
 * rsum (``handoff.rsum_stage``) polls every CTA's ``xdnd`` flag, then reads
   ``routes`` past the caches.
 
@@ -398,12 +401,14 @@ def _project(
     X_CACHE: gl.constexpr,
     WAIT_UP: gl.constexpr,
     RAISE_UP: gl.constexpr,
+    REVERSED: gl.constexpr,
 ):
     """This CTA's tasks of one projection (see the module docstring): task
     ``t`` is tile ``t // (N / BLOCK_N)``, columns from
     ``(t % (N / BLOCK_N)) * BLOCK_N``. ``WAIT_UP``: a task first polls its
     tile's ``xupf`` flags; ``RAISE_UP``: a task raises its ``xupf`` flag
-    after its stores."""
+    after its stores; ``REVERSED``: CTA ``c`` starts at task ``G - 1 - c``
+    instead of ``c``."""
     NUM_WARPS: gl.constexpr = gl.num_warps()
     N_BLOCKS: gl.constexpr = N // BLOCK_N
     BLOCK_BYTES: gl.constexpr = BLOCK_K // 2
@@ -468,7 +473,11 @@ def _project(
     o_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(0, store))
     o_n = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, store))
 
-    for task in range(gl.program_id(0), tiles * N_BLOCKS, gl.num_programs(0)):
+    if REVERSED:
+        first = gl.num_programs(0) - 1 - gl.program_id(0)
+    else:
+        first = gl.program_id(0)
+    for task in range(first, tiles * N_BLOCKS, gl.num_programs(0)):
         tile = task // N_BLOCKS
         col0 = task % N_BLOCKS * BLOCK_N
         if WAIT_UP:
@@ -587,6 +596,7 @@ def up_stage(mb, up, up_scale, x, sorted_routes, expert_starts, tile_ends, activ
         "",
         False,
         True,
+        False,
     )
     mb.stamp("xup", trace.END)
 
@@ -630,6 +640,7 @@ def down_stage(
         ".cv",
         True,
         False,
+        True,
     )
     mb.raise_flag("xdnd", gl.program_id(0))
     mb.stamp("xdown", trace.END)
