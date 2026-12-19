@@ -50,9 +50,11 @@ time of that kernel's prototype at 7 / 14 rows as a persistent grid.
 * xdown: the same over (tile, 256 hidden columns), 32 columns a wave, in
   reverse CTA order: CTA ``c`` runs tasks ``G - 1 - c, 2 G - 1 - c, ...``.
   A CTA past the up tasks' last full round then takes one down task more, so
-  no CTA runs more than one task above the average. A task first polls its
-  tile's 32 ``xupf`` flags and reads the tile's activation rows past the
-  caches (other CTAs of this launch wrote them). It stores its routes' BF16
+  no CTA runs more than one task above the average. A task first issues its
+  first ``STAGES - 1`` K steps' weights and scale blocks, which do not depend
+  on the up projections and stream while it polls its tile's 32 ``xupf``
+  flags; then it reads the tile's activation rows past the caches (other
+  CTAs of this launch wrote them). It stores its routes' BF16
   down projections into ``routes`` (write-through). A CTA raises its
   ``xdnd`` flag after all its down tasks.
 * rsum (``handoff.rsum_stage``) polls every CTA's ``xdnd`` flag, then reads
@@ -69,9 +71,12 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._extern import wave_uniform_i32
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (
+    _block_inputs_first,
+    _block_loop,
     _block_offsets,
     _block_pipeline,
     _block_regs_layout,
+    _block_weights_first,
     _input_layouts,
     _mfma_layout,
     _scale_copy_layout,
@@ -246,13 +251,6 @@ def _project(
     for task in range(first, tiles * N_BLOCKS, gl.num_programs(0)):
         tile = task // N_BLOCKS
         col0 = task % N_BLOCKS * BLOCK_N
-        if WAIT_UP:
-            mb.row(tile // TILES_A_COPY).poll_flags(
-                "xupf",
-                tile % TILES_A_COPY * UP_BLOCKS + gl.arange(0, UP_BLOCKS, lookup),
-            )
-            # No input copy may issue before every wave's poll returned.
-            gl.barrier()
         # The expert sets the buffer bases, which must sit in SGPRs: else
         # every load gets a readfirstlane loop.
         expert = wave_uniform_i32(
@@ -287,31 +285,83 @@ def _project(
         # of its mailbox far less than 2^31 / 56 elements: input offsets fit
         # int32.
         x_offsets = (x_route // ROUTES_PER_INPUT)[None, :] * X_ROW_STRIDE + x_k[:, None]
-        acc = _block_pipeline(
-            X,
-            x_offsets,
-            x_cols_ok,
-            x_smem,
-            s_base,
-            s_offsets,
-            s_smem,
-            w_base,
-            w_offsets,
-            w_regs,
-            mfma,
-            dot_packed,
-            scale_layout,
-            dot_x,
-            BLOCK_M,
-            BLOCK_N,
-            BLOCK_K,
-            K_BLOCKS,
-            STAGES,
-            COPY_FIRST,
-            S_STEP,
-            W_CACHE,
-            X_CACHE,
-        )
+        if WAIT_UP:
+            # The weights and scales do not depend on the up projections: the
+            # first STAGES - 1 steps' stream while the task waits for its
+            # tile's up tasks, and only the input tiles follow the poll.
+            wb = _block_weights_first(
+                s_base,
+                s_offsets,
+                s_smem,
+                w_base,
+                w_offsets,
+                w_regs,
+                BLOCK_N,
+                BLOCK_K,
+                STAGES,
+                S_STEP,
+                W_CACHE,
+            )
+            mb.row(tile // TILES_A_COPY).poll_flags(
+                "xupf",
+                tile % TILES_A_COPY * UP_BLOCKS + gl.arange(0, UP_BLOCKS, lookup),
+            )
+            # No input copy may issue before every wave's poll returned.
+            gl.barrier()
+            _block_inputs_first(
+                X, x_offsets, x_cols_ok, x_smem, BLOCK_K, STAGES, X_CACHE
+            )
+            acc = _block_loop(
+                X,
+                x_offsets,
+                x_cols_ok,
+                x_smem,
+                s_base,
+                s_offsets,
+                s_smem,
+                w_base,
+                w_offsets,
+                wb,
+                mfma,
+                dot_packed,
+                scale_layout,
+                dot_x,
+                BLOCK_M,
+                BLOCK_N,
+                BLOCK_K,
+                K_BLOCKS,
+                STAGES,
+                COPY_FIRST,
+                S_STEP,
+                W_CACHE,
+                X_CACHE,
+            )
+        else:
+            acc = _block_pipeline(
+                X,
+                x_offsets,
+                x_cols_ok,
+                x_smem,
+                s_base,
+                s_offsets,
+                s_smem,
+                w_base,
+                w_offsets,
+                w_regs,
+                mfma,
+                dot_packed,
+                scale_layout,
+                dot_x,
+                BLOCK_M,
+                BLOCK_N,
+                BLOCK_K,
+                K_BLOCKS,
+                STAGES,
+                COPY_FIRST,
+                S_STEP,
+                W_CACHE,
+                X_CACHE,
+            )
         if APPLY_RELU2:
             positive = gl.maximum(acc.to(gl.bfloat16).to(gl.float32), 0.0)
             acc = positive * positive
