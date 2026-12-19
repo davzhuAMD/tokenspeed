@@ -208,11 +208,15 @@ def front_attention(
     }
 
 
-def layer_tensors(model: torch.nn.Module, index: int) -> dict[str, object]:
+def layer_tensors(
+    model: torch.nn.Module, index: int, experts_in_launch: bool
+) -> dict[str, object]:
     """The tensors that layer ``index``'s launch packs (``prepare_ergo_layer``
     roles), as this rank's regular modules hold them: no copies, and the
     routed experts' weights and scales in the order the regular path reads
-    them (``expert_weight_layout``, ``expert_scale_layout``)."""
+    them (``expert_weight_layout``, ``expert_scale_layout``).
+    ``experts_in_launch``: the launch runs the expert projections itself
+    (:func:`experts_in_launch_switch`)."""
     layer = model.layers[index]
     moe = layer.feed_forward
     routed = moe.routed
@@ -231,6 +235,7 @@ def layer_tensors(model: torch.nn.Module, index: int) -> dict[str, object]:
         "down_proj_scale": routed.down_proj_scale,
         "expert_scale_layout": "rows" if routed.scale_tiles is None else "tiles",
         "expert_weight_layout": "blocks" if routed.weight_blocks else "rows",
+        "experts_in_launch": experts_in_launch,
         "expert_output_norm": routed.expert_output_norm.scale,
         "expert_start": routed.expert_start,
         "shared_up": moe.shared.up.weight,
@@ -249,9 +254,11 @@ def owned_columns(rank: int) -> slice:
     return slice(owned * rank, owned * (rank + 1))
 
 
-def prepare_layer(model: torch.nn.Module, index: int, max_rows: int):
+def prepare_layer(
+    model: torch.nn.Module, index: int, max_rows: int, experts_in_launch: bool
+):
     """Layer ``index``'s packed launch for up to ``max_rows`` rows, or why it
-    has none."""
+    has none. ``experts_in_launch``: as :func:`layer_tensors`."""
     if index in (0, len(model.layers) - 1):
         return [BOUNDARY_LAYER]
     reasons = model_reasons(model.config, model.mapping) + layer_reasons(
@@ -262,7 +269,10 @@ def prepare_layer(model: torch.nn.Module, index: int, max_rows: int):
     from tokenspeed_kernel.ops.model.ergo.monokernel import prepare_ergo_layer
 
     fused = prepare_ergo_layer(
-        max_rows, layer_tensors(model, index), WORLD, model.mapping.attn.tp_rank
+        max_rows,
+        layer_tensors(model, index, experts_in_launch),
+        WORLD,
+        model.mapping.attn.tp_rank,
     )
     return [NO_KERNEL] if fused is None else fused
 
@@ -290,6 +300,16 @@ def takes_monokernels(rows: int, ctx: ForwardContext, gate: RowGate) -> bool:
         and rows % ctx.bs == 0
         and rows // ctx.bs <= CHAIN_ROWS
     )
+
+
+def experts_in_launch_switch() -> bool:
+    """Whether each layer's second launch runs the routed experts'
+    projections itself (``--decode-monokernel-experts-in-launch``; the
+    weights then load in the MFMA-block order) instead of the split's two
+    projection launches between its launches."""
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    return bool(global_server_args_dict["decode_monokernel_experts_in_launch"])
 
 
 def row_gate() -> RowGate:
@@ -540,11 +560,12 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
     unserved: dict[int, list[str]] = {}
     last = len(model.layers) - 1
     gate = row_gate()
+    in_launch = experts_in_launch_switch()
     for index, layer in enumerate(model.layers):
         if index in (0, last):
             layer.fused = None  # a boundary layer keeps the regular code
             continue
-        packed = prepare_layer(model, index, gate.rows)
+        packed = prepare_layer(model, index, gate.rows, in_launch)
         if isinstance(packed, list):
             unserved[index] = packed
         else:
@@ -611,6 +632,11 @@ def prepare_monokernel_state(
             if folding
             else "none folds the next layer's attention front"
         )
+        + (
+            "; the routed experts run in each layer's second launch"
+            if experts_in_launch_switch()
+            else "; the routed experts run as two launches between a layer's two"
+        )
     )
 
 
@@ -620,6 +646,7 @@ __all__ = [
     "ErgoMonokernelLayer",
     "ErgoMonokernelState",
     "enable_decode_monokernels",
+    "experts_in_launch_switch",
     "front_attention",
     "front_tensors",
     "layer_reasons",

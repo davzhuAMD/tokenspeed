@@ -34,12 +34,14 @@ time, the median over the layers (a launch at a time reads cold weights). It
 also prints the front launch's span, the gap until the back launch (the
 expert projections plus two launch gaps) and the back launch's span. Then
 the same spans as the max over the ranks. With ``--fold`` each back launch
-ends with the next layer's attention front (the qkv and heads stages)
-instead of writing ``a_out``.
+ends with the next layer's attention front (the qkv stage)
+instead of writing ``a_out``. With ``--experts-in-launch`` the back launch
+runs the expert projections itself (``xroutes``, on tiled scales and
+MFMA-block weights), and the gap is the launch gap alone.
 
 Run from ``tokenspeed-kernel/`` on 8 idle GPUs:
 ``python3 benchmarks/amd/gfx950/ergo/monokernel/split_trace.py [--routing FILE
-[--from-rows N]] [--fold] rows``.
+[--from-rows N]] [--fold] [--experts-in-launch] rows``.
 """
 
 from __future__ import annotations
@@ -68,7 +70,11 @@ from layer_bench import (  # noqa: E402
     _recorded,
     _routed,
 )
-from test_ergo_layer_gfx950 import front_tensors, rope_table  # noqa: E402
+from test_ergo_layer_gfx950 import (  # noqa: E402
+    front_tensors,
+    in_launch_packed,
+    rope_table,
+)
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
@@ -116,8 +122,23 @@ def _with_front(w: Weights, next_w: Weights, table: torch.Tensor) -> Weights:
     return f
 
 
+def _with_blocks(w: Weights) -> Weights:
+    """``w`` packed with its experts' weights in the MFMA-block order."""
+    f = copy.copy(w)
+    f.packed = in_launch_packed(w.packed)
+    return f
+
+
 def _worker(
-    me: int, port: int, rows: int, routing, sample, from_rows, fold: bool, results
+    me: int,
+    port: int,
+    rows: int,
+    routing,
+    sample,
+    from_rows,
+    fold: bool,
+    in_launch: bool,
+    results,
 ) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
@@ -132,13 +153,21 @@ def _worker(
         ctx = get_or_create_context(heap_size=1 << 30)
         group = IrisGroup(ctx, dist.group.WORLD, me, device)
         front = layer.front_plan(rows=rows, chain=1, check_parity=False)
-        back = layer.back_plan(rows=rows, chain=1, check_parity=False, fold_front=fold)
+        back = layer.back_plan(
+            rows=rows,
+            chain=1,
+            check_parity=False,
+            fold_front=fold,
+            experts_in_launch=in_launch,
+        )
         scratch = ctx.zeros(
             (max(front.scratch_pairs, back.scratch_pairs),), dtype=torch.int64
         )
         group.finish_prepare()
         own = slice(me * OWNED, (me + 1) * OWNED)
-        weights = [Weights(i, me, None, device, "rows") for i in range(LAYERS)]
+        # The in-launch projections read tiled scales.
+        scale_layout = "tiles" if in_launch else "rows"
+        weights = [Weights(i, me, None, device, scale_layout) for i in range(LAYERS)]
         step = torch.full((1,), 100, dtype=torch.int32, device=device)
         g = torch.Generator().manual_seed(1000 * me + rows)
         z = [
@@ -180,6 +209,8 @@ def _worker(
                 )
                 for _ in range(LAYERS)
             ]
+        if in_launch:
+            sets = [_with_blocks(w) for w in sets]
         hs = [stream[:, own].contiguous() for _ in range(LAYERS)]
         h_outs = [torch.empty_like(hs[0]) for _ in range(LAYERS)]
         a_out = [
@@ -217,7 +248,8 @@ def _worker(
                 if compile_only:
                     bufs.expert_starts.zero_()
                     bufs.tile_ends.zero_()
-                layer.launch_split_experts_gfx950(w.packed, bufs)
+                if not in_launch:
+                    layer.launch_split_experts_gfx950(w.packed, bufs)
                 layer.launch_gluon_ergo_layer_back_gfx950(
                     w.packed,
                     buffers=bufs,
@@ -293,6 +325,11 @@ def main() -> None:
         action="store_true",
         help="the back launch folds the next layer's attention front",
     )
+    parser.add_argument(
+        "--experts-in-launch",
+        action="store_true",
+        help="the back launch runs the expert projections itself",
+    )
     parser.add_argument("rows", type=int)
     args = parser.parse_args()
     with mp.Manager() as manager:
@@ -306,6 +343,7 @@ def main() -> None:
                 args.sample,
                 args.from_rows,
                 args.fold,
+                args.experts_in_launch,
                 results,
             ),
             nprocs=WORLD,
@@ -315,7 +353,9 @@ def main() -> None:
     routing = "random" if args.routing is None else os.path.basename(args.routing)
     print(
         f"split stage timeline, {args.rows} rows, {routing} routing"
-        f"{', folded next front' if args.fold else ''}, median of {LAYERS} layers"
+        f"{', folded next front' if args.fold else ''}"
+        f"{', experts in the back launch' if args.experts_in_launch else ''}, "
+        f"median of {LAYERS} layers"
     )
     print(
         "us after the front launch's first stamp: first start / last end / "

@@ -24,6 +24,8 @@ through the ops against the regular path on 8 ranks."""
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 import torch
 from utils import is_cdna4
@@ -31,7 +33,12 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from test_ergo_layer_gfx950 import Weights, layer_tensors  # noqa: E402
+from test_ergo_layer_gfx950 import (  # noqa: E402
+    Weights,
+    in_launch_packed,
+    in_launch_tensors,
+    layer_tensors,
+)
 from tokenspeed_kernel.ops.model.ergo.monokernel import (  # noqa: E402
     prepare_ergo_layer,
 )
@@ -41,9 +48,14 @@ WORLD, OWNED, MAX_ROWS = 8, 1024, 56
 
 
 def _back_plan(*, rows: int, chain: int, check_parity: bool):
-    """The back launch's plan without the next layer's front."""
+    """The back launch's plan without the next layer's front, after the
+    regular expert projections."""
     return layer.back_plan(
-        rows=rows, chain=chain, check_parity=check_parity, fold_front=False
+        rows=rows,
+        chain=chain,
+        check_parity=check_parity,
+        fold_front=False,
+        experts_in_launch=False,
     )
 
 
@@ -94,27 +106,67 @@ def test_the_single_launch_keeps_16_rows_and_the_split_takes_56():
     for plan_of in (layer.front_plan, _back_plan):
         with pytest.raises(ValueError, match="1 to 56 rows"):
             plan_of(rows=MAX_ROWS + 1, chain=1, check_parity=True)
-    # The split's plans hold no in-launch expert regions.
+    # The split's plans hold no regions of the single launch's in-launch
+    # experts, and the single launch none of the split's.
     front = layer.front_plan(rows=1, chain=1, check_parity=False)
     single = layer.layer_plan(rows=1, chain=1, check_parity=False)
     names = {name for name, _ in front.regions}
     assert not names & {"eact", "ey", "ess"}
+    assert not {name for name, _ in single.regions} & {"xupf", "xdnd"}
     assert front.row_pairs < single.row_pairs
 
 
 def test_the_back_launch_folds_the_next_front_at_5_to_16_rows():
-    """With the fold the back launch ends with qkv and heads instead of
+    """With the fold the back launch ends with qkv (each head's steps in its
+    last task) instead of
     xout, lays the scratch out as the front launch does, and takes only
     the fold rows."""
     for rows in (5, 7, 14, 16):
-        plan = layer.back_plan(rows=rows, chain=1, check_parity=False, fold_front=True)
+        plan = layer.back_plan(
+            rows=rows,
+            chain=1,
+            check_parity=False,
+            fold_front=True,
+            experts_in_launch=False,
+        )
         names = [stage.name for stage in plan.stages]
-        assert names[-2:] == ["qkv", "heads"] and "xout" not in names
+        assert names[-1] == "qkv" and "xout" not in names
         front = layer.front_plan(rows=rows, chain=1, check_parity=False)
         assert plan.row_pairs == front.row_pairs
     for rows in (4, 17, 56):
         with pytest.raises(ValueError, match="folds the next layer's front"):
-            layer.back_plan(rows=rows, chain=1, check_parity=False, fold_front=True)
+            layer.back_plan(
+                rows=rows,
+                chain=1,
+                check_parity=False,
+                fold_front=True,
+                experts_in_launch=False,
+            )
+
+
+@pytest.mark.parametrize("fold_front", [False, True])
+def test_the_back_launch_runs_the_expert_projections_first(fold_front: bool):
+    """With the experts in the launch, every CTA runs its up, then its
+    down tasks before any other stage, rsum waits for the down flags, and
+    the scratch keeps the front launch's layout (whose size the prepared op
+    reports) at every row count of the split, up to 56."""
+    for rows in (7, 14, 16) if fold_front else (1, 7, 14, 16, 28, 56):
+        plan = layer.back_plan(
+            rows=rows,
+            chain=1,
+            check_parity=False,
+            fold_front=fold_front,
+            experts_in_launch=True,
+        )
+        names = [stage.name for stage in plan.stages]
+        assert names[:5] == ["code", "xup", "xdown", "shd", "rsum"], names
+        for name in ("xup", "xdown"):
+            assert plan.stage(name).tasks == layer.GRID
+            assert plan.stage(name).base == 0
+        assert "xdnd" in plan.stage("rsum").reads
+        assert names[-1] == ("qkv" if fold_front else "xout")
+        front = layer.front_plan(rows=rows, chain=1, check_parity=False)
+        assert plan.row_pairs == front.row_pairs
 
 
 def test_prepare_with_the_next_front_reports_the_fold_rows():
@@ -133,3 +185,63 @@ def test_prepare_with_the_next_front_reports_the_fold_rows():
     assert fused.weights.front is not None and fused.weights.front.cos_sin is not None
     fused = prepare_ergo_layer(MAX_ROWS, layer_tensors(w, nf), WORLD, 3)
     assert fused.front_rows == layer.FRONT_FOLD_ROWS
+
+
+@pytest.mark.parametrize(
+    "blocks, match", [(False, "BLOCKS weights"), (True, "TILES scales")]
+)
+def test_the_in_launch_experts_refuse_other_layouts(blocks: bool, match: str):
+    """The back launch's in-launch projections read MFMA-block weights and
+    tiled scales only: a layer packed otherwise fails before any launch."""
+    device = torch.device("cuda")
+    w = Weights(0, 3, None, device, "rows")
+    packed = (
+        in_launch_packed(w.packed)
+        if blocks
+        else dataclasses.replace(w.packed, experts_in_launch=True)
+    )
+    rows = 7
+    buffers = layer.split_buffers(rows, device)
+    plan = layer.front_plan(rows=rows, chain=rows, check_parity=False)
+    with pytest.raises(ValueError, match=match):
+        layer.launch_gluon_ergo_layer_back_gfx950(
+            packed,
+            buffers=buffers,
+            h_out=torch.zeros(rows, OWNED, device=device),
+            a_out=torch.zeros(rows, 8192, dtype=torch.bfloat16, device=device),
+            next_gain=torch.ones(OWNED, device=device),
+            front_outputs=None,
+            scratch=torch.zeros(plan.scratch_pairs, dtype=torch.int64, device=device),
+            step=torch.zeros(1, dtype=torch.int32, device=device),
+            peer_bases=torch.zeros(WORLD, dtype=torch.int64, device=device),
+            layer=0,
+            chain=rows,
+            trace_buf=None,
+            stuck_rec=None,
+            check_parity=False,
+            compile_only=True,
+        )
+
+
+def test_prepare_packs_the_in_launch_experts_on_blocks_and_tiles_only():
+    """A layer whose back launch runs the expert projections packs with
+    MFMA-block weights and tiled scales; prepare refuses it on checkpoint-
+    order weights or scales, before any launch."""
+    device = torch.device("cuda")
+    rows_w = Weights(0, 3, None, device, "rows")
+    tiles_w = Weights(0, 3, None, device, "tiles")
+    with pytest.raises(ValueError, match="BLOCKS weights"):
+        prepare_ergo_layer(
+            16, {**layer_tensors(tiles_w, None), "experts_in_launch": True}, WORLD, 3
+        )
+    with pytest.raises(ValueError, match="TILES scales"):
+        prepare_ergo_layer(16, in_launch_tensors(layer_tensors(rows_w, None)), WORLD, 3)
+    fused = prepare_ergo_layer(
+        16, in_launch_tensors(layer_tensors(tiles_w, None)), WORLD, 3
+    )
+    assert fused.weights.experts_in_launch
+    # Its back launch lays the scratch out as the front launch does.
+    assert fused.scratch_pairs == max(
+        layer.front_plan(rows=r, chain=1, check_parity=False).scratch_pairs
+        for r in range(1, 17)
+    )

@@ -21,7 +21,7 @@
 """The next layer's attention front of Ergo's back launch, on one GPU,
 against the regular path bit for bit.
 
-The qkv and heads stages run alone, the FFN boundary's next input ``xnext``
+The qkv stage (with each head's steps in its last task) runs alone, the FFN boundary's next input ``xnext``
 and its flags filled by the host as the eight ranks' fb3 tasks would. q, k
 and v must equal the regular path's: the QKV projection ``mm`` (the decode
 GEMM that serves it at these rows) and the prologue's per-head norm and RoPE
@@ -80,22 +80,19 @@ def front_kernel(
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     task, active = schedule.stage_task(PLAN, "qkv")
     if active:
-        front.qkv_stage(mb, task, front_ops[0], "qkv")
-    task, active = schedule.stage_task(PLAN, "heads")
-    if active:
-        front.heads_stage(mb, task, front_ops, ROPE, NEOX)
+        front.qkv_stage(mb, task, front_ops, ROPE, NEOX, "qkv")
 
 
 def front_plan(rows: int) -> Plan:
-    """qkv and heads, the next input ``xnext`` and its flags filled by the
-    host."""
+    """qkv, the next input ``xnext`` and its flags and the shd
+    tasks' done flags ``shdf`` filled by the host."""
     return Plan(
         grid=256,
-        stages=front.stages(layer.BASES["qkv"], layer.BASES["heads"]),
+        stages=front.stages(layer.BASES["qkv"]),
         regions=XNEXT_REGIONS + front.regions(),
         rows=rows,
         chain=VERIFY_ROWS if rows % VERIFY_ROWS == 0 else 1,
-        external=("xnext", "nflag"),
+        external=("shdf", "xnext", "nflag"),
         world=WORLD,
         peers=("xnext", "nflag"),
         flags=("nflag",),
@@ -104,7 +101,17 @@ def front_plan(rows: int) -> Plan:
 
 def _fill_xnext(scratch: torch.Tensor, plan: Plan, x: torch.Tensor, step: int):
     """Publish BF16 rows ``x [rows, 8192]`` in ``xnext`` with every owner's
-    flags raised, as the eight ranks' fb3 tasks would at ``step``."""
+    flags raised, as the eight ranks' fb3 tasks would at ``step``, and raise
+    the shd tasks' done flags (row 0's copy), as the shd stage would."""
+    fill(
+        scratch,
+        plan,
+        "shdf",
+        torch.ones(
+            dict(front.regions())["shdf"], dtype=torch.int32, device=scratch.device
+        ),
+        launch_tag(step, 0),
+    )
     copy = step & 1
     flags = torch.ones(
         dict(XNEXT_REGIONS)["nflag"], dtype=torch.int32, device=scratch.device
