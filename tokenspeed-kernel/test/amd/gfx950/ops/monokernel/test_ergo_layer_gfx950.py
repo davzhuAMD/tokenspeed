@@ -88,6 +88,7 @@ from monokernel_testing import payloads, words  # noqa: E402
 from tokenspeed_kernel.ops.activation import relu2  # noqa: E402
 from tokenspeed_kernel.ops.attention.prologue import qk_norm_rope  # noqa: E402
 from tokenspeed_kernel.ops.attention.prologue.types import (  # noqa: E402
+    HeadKVCache,
     HeadNorm,
     RopeStyle,
     Rotary,
@@ -128,6 +129,8 @@ from utils import assert_no_triton_compile  # noqa: E402
 
 WORLD, HIDDEN, OWNED, ATTN, EPS = 8, 8192, 1024, 1024, 1e-12
 HEAD_DIM, QKV, ROPE_POSITIONS = 128, 1280, 4096
+# The served_fold_kv mode's paged K/V cache: pages and rows a page.
+KV_PAGES, KV_PAGE_ROWS = 32, 16
 EXPERTS, LOCAL, TOP_K, INTER, SHARED_OWNED = 256, 32, 8, 4096, 1024
 SCALING = 2 * 2**0.5
 # The launches of a case: (step, layer). Two layers of two steps; the peer
@@ -638,21 +641,41 @@ def _worker(
     launches around the regular experts), "fold" / "served_fold" (the
     split / served op ending each back launch with the next layer's front),
     "xsplit" / "xfold" / "served_x" / "served_xfold" (the split, fold or
-    served op with the experts in the back launch, on MFMA-block weights),
-    or "fused" / "fused_fold" (the half in one launch with the experts in it,
-    with the parity check and stuck records). ``scale_layout``: the experts'
-    scale order the launches read (Weights)."""
-    served = mode in ("served", "served_fold", "served_x", "served_xfold")
+    served op with the experts in the back launch, on MFMA-block weights;
+    the served op runs them as the fused launch), "fused" / "fused_fold"
+    (the half in one launch with the experts in it, with the parity check
+    and stuck records), or "served_fold_kv" / "served_xfold_kv":
+    served_fold / served_xfold, the launch also writing the next layer's K/V
+    into a paged cache. ``scale_layout``: the experts' scale order the
+    launches read (Weights)."""
+    served = mode in (
+        "served",
+        "served_fold",
+        "served_x",
+        "served_xfold",
+        "served_fold_kv",
+        "served_xfold_kv",
+    )
     fused_launch = mode in ("fused", "fused_fold")
-    fold = mode in ("fold", "served_fold", "xfold", "served_xfold", "fused_fold")
+    fold = mode in (
+        "fold",
+        "served_fold",
+        "xfold",
+        "served_xfold",
+        "served_fold_kv",
+        "served_xfold_kv",
+        "fused_fold",
+    )
     in_launch = mode in (
         "xsplit",
         "xfold",
         "served_x",
         "served_xfold",
+        "served_xfold_kv",
         "fused",
         "fused_fold",
     )
+    kv = mode in ("served_fold_kv", "served_xfold_kv")
     vendor_split = mode in ("split", "fold", "xsplit", "xfold")
     torch.cuda.set_device(me)
     dist.init_process_group(
@@ -726,6 +749,24 @@ def _worker(
             for _ in LAUNCHES
         ]
 
+        # With kv: each launch's next layer's paged cache (pages of 16 rows)
+        # and the rows' write slots.
+        g_kv = torch.Generator().manual_seed(91 + rows)
+        kv_slots = [
+            torch.randperm(KV_PAGES * KV_PAGE_ROWS, generator=g_kv)[:rows].to(device)
+            for _ in LAUNCHES
+        ]
+
+        def kv_cache():
+            return torch.randn(KV_PAGES, KV_PAGE_ROWS, 1, HEAD_DIM, generator=g_kv).to(
+                device, torch.bfloat16
+            )
+
+        kv_caches = [
+            HeadKVCache(kv_cache(), kv_cache(), None, kv_slots[i])
+            for i in range(len(LAUNCHES))
+        ]
+
         def front_outputs():
             return [
                 ErgoFront(
@@ -733,6 +774,7 @@ def _worker(
                     q=torch.empty(rows, ATTN, dtype=torch.bfloat16, device=device),
                     k=torch.empty(rows, HEAD_DIM, dtype=torch.bfloat16, device=device),
                     v=torch.empty(rows, HEAD_DIM, dtype=torch.bfloat16, device=device),
+                    cache=kv_caches[i] if kv else None,
                 )
                 for i in range(len(LAUNCHES))
             ]
@@ -775,7 +817,9 @@ def _worker(
                 a_out=a_out,
                 next_gain=weights[1 - lay].input_gain[own].contiguous(),
                 front_outputs=(
-                    layer.FrontOutputs(positions=f.positions, q=f.q, k=f.k, v=f.v)
+                    layer.FrontOutputs(
+                        positions=f.positions, q=f.q, k=f.k, v=f.v, cache=None
+                    )
                     if fold
                     else None
                 ),
@@ -815,7 +859,9 @@ def _worker(
                     packed[lay],
                     buffers=split_bufs[i],
                     front_outputs=(
-                        layer.FrontOutputs(positions=f.positions, q=f.q, k=f.k, v=f.v)
+                        layer.FrontOutputs(
+                            positions=f.positions, q=f.q, k=f.k, v=f.v, cache=None
+                        )
                         if fold
                         else None
                     ),
@@ -877,6 +923,19 @@ def _worker(
             )
             if fold:
                 _check_front(nxt, weights[1 - lay], table, positions[i], front_out[i])
+            if kv:
+                # The next layer's K/V rows in its cache slots, bit for bit
+                # what store_prepared would write (the folded k and v).
+                c = kv_caches[i]
+                flat = KV_PAGES * KV_PAGE_ROWS
+                for name, cache, rows_want in (
+                    ("k", c.k_cache, front_out[i].k),
+                    ("v", c.v_cache, front_out[i].v),
+                ):
+                    got_rows = cache.reshape(flat, HEAD_DIM)[c.slots]
+                    assert torch.equal(
+                        got_rows, rows_want
+                    ), f"launch {i}: {name} cache rows"
             if vendor_split or fused_launch:
                 _check_route_table(split_bufs[i], ids, w.expert_start)
             dist.barrier()
@@ -1117,6 +1176,31 @@ def test_in_launch_experts_with_a_rank_without_routes():
     mp.spawn(
         _worker,
         args=(_port(), 7, 7, ZERO_RANK, "xsplit", "tiles"),
+        nprocs=WORLD,
+        join=True,
+    )
+
+
+# The served fold writing the next layer's K/V (--ergo-monokernel-kv-write),
+# on the gold configuration's tiled scales, with the experts in the split's
+# launches and, packed with experts_in_launch, in the fused launch.
+@pytest.mark.parametrize(
+    "rows,chain,mode",
+    [
+        (7, 7, "served_fold_kv"),
+        (14, 7, "served_fold_kv"),
+        (7, 7, "served_xfold_kv"),
+        (14, 7, "served_xfold_kv"),
+    ],
+)
+def test_served_layer_writes_the_next_layers_kv_on_8_ranks(
+    rows: int, chain: int, mode: str
+):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(
+        _worker,
+        args=(_port(), rows, chain, None, mode, "tiles"),
         nprocs=WORLD,
         join=True,
     )

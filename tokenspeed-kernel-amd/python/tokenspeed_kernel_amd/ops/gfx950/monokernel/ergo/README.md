@@ -102,7 +102,10 @@ each thread's registers, so it runs once per level, not once per register.
   (`FrontOutputs`; its weights in `LayerWeights.front`, `pack_front`). It
   folds only at `FRONT_FOLD_ROWS` (5-16), where the regular QKV GEMM
   (`gluon_mm_a16w16_medium_gfx950`) splits K eight ways in 1024-wide
-  slices, so q, k and v are its and the prologue's bits.
+  slices, so q, k and v are its and the prologue's bits. With
+  `FrontOutputs.cache` (`FrontCache`, compile-time `FRONT_KV`) the key and
+  value heads also store their rows into the next layer's BF16 cache slots,
+  addressed as the GQA prologue's store addresses them.
 - The mailbox tag is `step * 64 + layer + 1`. The peer regions' copy is
   `layer & 1`. Layers 1 to 62 launch every step (an even count), so the copy
   alternates from one launch to the next, across steps too.

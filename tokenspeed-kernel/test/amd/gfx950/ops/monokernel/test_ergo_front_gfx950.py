@@ -25,7 +25,9 @@ The qkv stage (with each head's steps in its last task) runs alone, the FFN boun
 and its flags filled by the host as the eight ranks' fb3 tasks would. q, k
 and v must equal the regular path's: the QKV projection ``mm`` (the decode
 GEMM that serves it at these rows) and the prologue's per-head norm and RoPE
-(``qk_norm_rope``), with ``torch.equal``.
+(``qk_norm_rope``), with ``torch.equal``. With the cache write (``KV``) the
+key and value rows must land in the next layer's cache slots as the
+prologue's store puts them, and nothing else in the cache may change.
 """
 
 from __future__ import annotations
@@ -75,12 +77,13 @@ def front_kernel(
     RANK: gl.constexpr,
     ROPE: gl.constexpr,
     NEOX: gl.constexpr,
+    KV: gl.constexpr,
 ):
     peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 8)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     task, active = schedule.stage_task(PLAN, "qkv")
     if active:
-        front.qkv_stage(mb, task, front_ops, ROPE, NEOX, "qkv")
+        front.qkv_stage(mb, task, front_ops, ROPE, NEOX, KV, "qkv")
 
 
 def front_plan(rows: int) -> Plan:
@@ -146,8 +149,30 @@ def _inputs(rows: int, seed: int):
     return x, w, q_norm, k_norm, positions
 
 
-def _run(rows: int, rope: bool, neox: bool, step: int, seed: int):
-    """One launch of the front stages; returns (got q, k, v), (want q, k, v)."""
+def _cache_ops(cache):
+    """The heads stage's cache operands of ``(k_cache, v_cache, slots)``
+    (``[pages, page_size, 1, 128]`` or ``[slots, 1, 128]``), or placeholders
+    (not read) for ``None``."""
+    if cache is None:
+        p = torch.empty(1, dtype=torch.bfloat16, device="cuda")
+        return (p, p, torch.zeros(1, dtype=torch.int64, device="cuda"), 1, 0, 0, 0, 0)
+    k_cache, v_cache, slots = cache
+    page_size = k_cache.shape[1] if k_cache.ndim == 4 else 1
+    return (
+        k_cache,
+        v_cache,
+        slots,
+        page_size,
+        k_cache.stride(0),
+        k_cache.stride(-3),
+        v_cache.stride(0),
+        v_cache.stride(-3),
+    )
+
+
+def _run(rows: int, rope: bool, neox: bool, step: int, seed: int, cache=None):
+    """One launch of the front stages; returns (got q, k, v), (want q, k, v).
+    ``cache``: ``(k_cache, v_cache, slots)`` the heads also write, or None."""
     plan = front_plan(rows)
     scratch = torch.zeros((plan.scratch_pairs,), dtype=torch.int64, device="cuda")
     bases = torch.full((WORLD,), scratch.data_ptr(), dtype=torch.int64, device="cuda")
@@ -175,11 +200,13 @@ def _run(rows: int, rope: bool, neox: bool, step: int, seed: int):
             q,
             k,
             v,
+            *_cache_ops(cache),
         ),
         plan.key,
         3,
         rope,
         neox and rope,
+        cache is not None,
         num_warps=8,
         **extern_compile_options(),
     )
@@ -241,6 +268,44 @@ def test_front_neox_rotation_matches_the_prologue():
     got, want = _run(VERIFY_ROWS, True, True, 9, 4242)
     for name, a, b in zip("qkv", got, want):
         assert torch.equal(a, b), name
+
+
+# Cache geometries: [slots, 1, 128]; [pages, 16, 1, 128]; and pages whose
+# stride is not 16 rows (each page padded by a row), which only the page
+# stride addresses right.
+@pytest.mark.parametrize("page_size, pad", [(1, 0), (16, 0), (16, 1)])
+@pytest.mark.parametrize("rope", [True, False])
+def test_front_writes_the_next_layers_cache(page_size: int, pad: int, rope: bool):
+    """With the cache write the key and value rows land in the next layer's
+    cache slots (pages of ``page_size`` rows, the prologue's addressing),
+    equal to k_out and v_out bit for bit; every other cache row keeps its
+    bytes."""
+    rows, pages = VERIFY_ROWS, 64
+    g = torch.Generator().manual_seed(77 + page_size + pad)
+
+    def cache():
+        if page_size == 1:
+            return (
+                torch.randn(pages, 1, HEAD_DIM, generator=g).to(torch.bfloat16).cuda()
+            )
+        whole = torch.randn(pages, page_size + pad, 1, HEAD_DIM, generator=g)
+        return whole.to(torch.bfloat16).cuda()[:, :page_size]
+
+    k_cache, v_cache = cache(), cache()
+    k_before, v_before = k_cache.clone(), v_cache.clone()
+    total = pages * page_size
+    slots = torch.randperm(total, generator=g)[:rows].cuda()
+    got, want = _run(rows, rope, False, 13, 99, (k_cache, v_cache, slots))
+    for name, a, b in zip("qkv", got, want):
+        assert torch.equal(a, b), name
+    flat_k = k_cache.reshape(total, HEAD_DIM)
+    flat_v = v_cache.reshape(total, HEAD_DIM)
+    assert torch.equal(flat_k[slots], got[1]), "k rows in their slots"
+    assert torch.equal(flat_v[slots], got[2]), "v rows in their slots"
+    untouched = torch.ones(total, dtype=torch.bool, device="cuda")
+    untouched[slots] = False
+    assert torch.equal(flat_k[untouched], k_before.reshape(total, HEAD_DIM)[untouched])
+    assert torch.equal(flat_v[untouched], v_before.reshape(total, HEAD_DIM)[untouched])
 
 
 def test_front_relaunch_does_not_recompile():

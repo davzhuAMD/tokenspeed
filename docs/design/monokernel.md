@@ -88,10 +88,13 @@ norm and RoPE, when the next layer launches too and the launch reproduces
 those bits at the step's rows. The next layer then writes k and v to its
 cache with `PagedAttention.store_prepared`, so the prologue stays the one
 cache writer ([`attention-prologue.md`](attention-prologue.md)), and attends
-instead of projecting its input. The fold is a parameter of the same launch,
-decided per forward from the rows and the attention backend's query dtype,
-and the next layer takes the front from the state the folding launch set
-(Ergo's kernel README gives its rows).
+instead of projecting its input. With `--ergo-monokernel-kv-write` the
+folding launch also stores k and v at the next layer's write target
+(`PagedAttention.write_target`, the prologue's slots and addressing), the
+one launch writer that document lists, and the next layer only attends. The
+fold is a parameter of the same launch, decided per forward from the rows and
+the attention backend's query dtype, and the next layer takes the front from
+the state the folding launch set (Ergo's kernel README gives its rows).
 
 **Same caches, same layouts.** A monokernel reads and writes the KV cache,
 the recurrent state pages, and the other per-request caches exactly as the

@@ -899,6 +899,10 @@ class ServerArgs:
     # of the weight-blocks expert kernel, reordered once while loading. Needs
     # ergo_expert_scale_tiles. Off by default.
     ergo_expert_weight_blocks: bool = False
+    # Ergo's decode monokernel: a launch that folds the next layer's attention
+    # front also writes that layer's K/V into its cache, so the next layer
+    # skips its store_prepared launch (bitwise). Off by default.
+    ergo_monokernel_kv_write: bool = False
     # A variable-loop Inkling2 checkpoint's loop passes (None: the
     # checkpoint's num_passes), and whether all passes of a core layer share
     # one KV cache (False: one per pass, the checkpoint's layout).
@@ -1548,6 +1552,14 @@ class ServerArgs:
             raise ValueError(
                 "--ergo-expert-weight-blocks needs --ergo-expert-scale-tiles"
             )
+        if self.ergo_monokernel_kv_write:
+            if architectures is not None and "ErgoForCausalLM" not in architectures:
+                raise ValueError(
+                    "--ergo-monokernel-kv-write applies to Ergo only; this "
+                    f"checkpoint is {architectures}"
+                )
+            if not self.decode_monokernel:
+                raise ValueError("--ergo-monokernel-kv-write needs --decode-monokernel")
         if self.decode_monokernel_max_rows is not None:
             if not self.decode_monokernel:
                 raise ValueError(
@@ -5926,6 +5938,19 @@ class ServerArgs:
                 "the single launch's in-launch expert stages do not, and "
                 "refuse it. Needs --ergo-expert-scale-tiles. Startup fails "
                 "where no kernel reads it. Ergo with MXFP4 experts only."
+            ),
+        )
+        parser.add_argument(
+            "--ergo-monokernel-kv-write",
+            action=argparse.BooleanOptionalAction,
+            default=ServerArgs.ergo_monokernel_kv_write,
+            help=(
+                "Ergo's decode monokernel: a launch that folds the next "
+                "layer's attention front (QKV, norm, RoPE) also writes that "
+                "layer's key and value rows into its KV cache, so the next "
+                "layer attends without its store_prepared launch. Same bits; "
+                "native BF16 KV caches only (a capture fails otherwise). "
+                "Needs --decode-monokernel."
             ),
         )
         parser.add_argument(

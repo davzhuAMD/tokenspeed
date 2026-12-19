@@ -210,6 +210,7 @@ def _worker(
                     q=torch.empty(rows, ATTN, dtype=torch.bfloat16, device=device),
                     k=torch.empty(rows, 128, dtype=torch.bfloat16, device=device),
                     v=torch.empty(rows, 128, dtype=torch.bfloat16, device=device),
+                    cache=None,
                 )
                 for _ in range(LAYERS)
             ]

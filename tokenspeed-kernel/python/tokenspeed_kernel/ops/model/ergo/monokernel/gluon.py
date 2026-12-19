@@ -121,6 +121,20 @@ if _ergo_layer is not None:
         )
         return weights, scratch_pairs, front_rows
 
+    def _front_cache(cache):
+        """The launch's view of the next layer's cache target
+        (``ErgoFront.cache``), or None. It writes native BF16 rows only."""
+        if cache is None:
+            return None
+        if cache.scales is not None or cache.k_cache.dtype != torch.bfloat16:
+            raise ValueError(
+                "the launch writes native BF16 KV caches only, not "
+                f"{cache.format.name} ({cache.k_cache.dtype})"
+            )
+        return _ergo_layer.FrontCache(
+            k_cache=cache.k_cache, v_cache=cache.v_cache, slots=cache.slots
+        )
+
     def _front(next_front: dict[str, Any] | None):
         """The next layer's packed attention front, or None."""
         if next_front is None:
@@ -200,7 +214,11 @@ if _ergo_layer is not None:
             None
             if front is None
             else _ergo_layer.FrontOutputs(
-                positions=front.positions, q=front.q, k=front.k, v=front.v
+                positions=front.positions,
+                q=front.q,
+                k=front.k,
+                v=front.v,
+                cache=_front_cache(front.cache),
             )
         )
         if weights.experts_in_launch:

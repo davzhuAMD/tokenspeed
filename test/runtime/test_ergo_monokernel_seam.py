@@ -149,6 +149,29 @@ def test_the_row_gate_keeps_larger_steps_regular(monkeypatch) -> None:
         row_gate()
 
 
+def test_the_kv_write_flag_needs_ergo_and_the_monokernel(tmp_path) -> None:
+    """--ergo-monokernel-kv-write only changes Ergo's folding launches:
+    without --decode-monokernel, or on another checkpoint, startup fails
+    instead of the flag doing nothing."""
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    def resolve(architecture: str, monokernel: bool) -> None:
+        (tmp_path / "config.json").write_text(
+            json.dumps({"architectures": [architecture]})
+        )
+        args = ServerArgs(model="x")
+        args.model = str(tmp_path)
+        args.decode_monokernel = monokernel
+        args.ergo_monokernel_kv_write = True
+        args.resolve_model_defaults()
+
+    with pytest.raises(ValueError, match="needs --decode-monokernel"):
+        resolve("ErgoForCausalLM", False)
+    with pytest.raises(ValueError, match="applies to Ergo only"):
+        resolve("LlamaForCausalLM", False)
+    resolve("ErgoForCausalLM", True)
+
+
 def test_the_last_launch_and_tapped_launches_return_whole_rows() -> None:
     """Layers 1-62 launch on a 64-layer model. The launch before the regular
     last layer, and every launch whose leaving residual a draft taps

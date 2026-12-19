@@ -65,6 +65,12 @@ _CONTEXT_KV_WRITERS = {
     "execution/drafter/dflash.py:DFlash._write_native_cache_fused_mla",
     "models/deepseek_v41_dspark.py:DeepseekV41DSparkModel._main_kv",
 }
+# Launches that write a layer's K/V in place of its prologue, at the target
+# PagedAttention.write_target gives: Ergo's decode monokernel folding the next
+# layer's front with --ergo-monokernel-kv-write.
+_LAUNCH_KV_WRITERS = {
+    "models/ergo_monokernel.py:ErgoMonokernelLayer._decode",
+}
 # Keys the prologue does not own: sparse indexers'.
 _OTHER_KEY_OWNERS = {
     "models/dots3_note.py:Dots3NoteIndexer.forward",
@@ -90,6 +96,7 @@ _PROLOGUE_STEPS = {
     "set_mla_kv_buffer_triton",
     "store_kv_cache",
     "store_latent_per_token_head",
+    "write_target",
 }
 
 
@@ -584,6 +591,33 @@ def test_the_prologue_asks_for_a_slot_per_row_it_carries(monkeypatch):
 
 
 @pytest.mark.parametrize("positions", [[0, 5, 4095], [0, 5, 4097]])
+def test_a_launch_writer_gets_the_target_the_prologue_writes():
+    """write_target gives the pool's target for one padded slot a row of the
+    forward: where the prologue's store would put the layer's K/V."""
+    layer = paged_attention.PagedAttention(
+        4, 64, 1.0, num_kv_heads=2, layer_id=3, rotary_emb=None, qk_norm=None
+    )
+    cache = torch.zeros(8, 2, 64, dtype=torch.bfloat16)
+    asked = {}
+    ctx = SimpleNamespace(
+        forward_mode=ForwardMode.DECODE,
+        attn_backend=SimpleNamespace(
+            padded_write_locations=lambda layer, mode, rows: asked.update(
+                layer=layer.layer_id, mode=mode, rows=rows
+            )
+            or torch.tensor([5, 6, 0]),
+            cache_placement=lambda layer: None,
+            sparse_topk=SparseTopKShare(),
+        ),
+        token_to_kv_pool=SimpleNamespace(
+            kv_write_target=lambda layer_id, s, m: HeadKVCache(cache, cache, None, s)
+        ),
+    )
+    target = layer.write_target(3, ctx)
+    assert asked == {"layer": 3, "mode": ForwardMode.DECODE, "rows": 3}
+    assert target.k_cache is cache and target.slots.tolist() == [5, 6, 0]
+
+
 def test_longrope_moves_every_token_to_the_long_rows_past_the_original_context(
     positions,
 ):
@@ -667,7 +701,8 @@ def _called_name(call: ast.Call) -> str | None:
 def test_models_run_the_prologue_steps_only_through_the_prologue():
     """Model and drafter code normalizes, rotates, quantizes and writes
     attention K/V only through the attention prologue, apart from draft
-    context injection and keys the prologue does not own."""
+    context injection, the launch writers and keys the prologue does not
+    own."""
     runtime = pathlib.Path(__file__).resolve().parents[2] / "python/tokenspeed/runtime"
     callers = set()
     for path in [
@@ -680,4 +715,4 @@ def test_models_run_the_prologue_steps_only_through_the_prologue():
                 for node in ast.walk(fn)
             ):
                 callers.add(f"{path.relative_to(runtime)}:{name}")
-    assert callers == _CONTEXT_KV_WRITERS | _OTHER_KEY_OWNERS
+    assert callers == _CONTEXT_KV_WRITERS | _LAUNCH_KV_WRITERS | _OTHER_KEY_OWNERS
