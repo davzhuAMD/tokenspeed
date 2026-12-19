@@ -1056,16 +1056,18 @@ def test_balanced_rows_match_reference_and_replay(
     _check_verify(replayed, _verify_reference(inputs, -1, sinks))
 
 
+@pytest.mark.parametrize("requests", [1, 2], ids=["1-request", "2-requests"])
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
-def test_balanced_one_request_layout_is_bitwise_row_order(
-    head_dim: int, monkeypatch
+def test_balanced_few_request_layout_is_bitwise_row_order(
+    head_dim: int, requests: int, monkeypatch
 ) -> None:
-    """At one request the balanced kernel's K/V page tiles take the
+    """At one and two requests the balanced kernel's K/V page tiles take the
     conflict-free LDS layout. Only where the data sits in LDS changes, so the
     rows equal the row-order layout's bit for bit. Shapes: Ergo's global layer
     on one TP8 rank (7 verify rows of 8 query heads over one KV head) at each
     head dim the layout covers, over many splits that end mid-page."""
-    inputs = _verify_inputs([2000 * PAGE_SIZE + 37], 7, 8, 1, head_dim, 20261219)
+    lengths = [2000 * PAGE_SIZE + 37, 700 * PAGE_SIZE + 5][:requests]
+    inputs = _verify_inputs(lengths, 7, 8, 1, head_dim, 20261219)
     conflict_free = _balanced(inputs)
     _check_verify(conflict_free, _verify_reference(inputs, -1, None))
     monkeypatch.setattr(decode, "_balanced_kv_conflict_free", lambda requests: False)

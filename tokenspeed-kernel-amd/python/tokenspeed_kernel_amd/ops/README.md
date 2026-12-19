@@ -3154,9 +3154,9 @@ to `mha_decode_with_kvcache`, which then selects
   last split runs to its end, so a schedule older than the lengths (a drafter's
   steps) still covers every key.
 - Page loads pipeline two deep in every split of at least one pipeline
-  iteration. At one request, the K/V page tiles take the sliding windows'
-  conflict-free LDS layout (17-23% faster at 128K-384K on MI350X, same bits);
-  with more requests they keep row order.
+  iteration. At one and two requests, the K/V page tiles take the sliding
+  windows' conflict-free LDS layout (MI350X, same bits: one request 6-21%
+  faster at 16K-384K, two 2-7%); with more requests they keep row order.
 - The reduce finds a row's partials from its request's first slot and split
   count, stored next to each other, and loads them 16 bytes per lane in one
   tile of 16 or 64 splits. A row without keys merges to its sink alone.
