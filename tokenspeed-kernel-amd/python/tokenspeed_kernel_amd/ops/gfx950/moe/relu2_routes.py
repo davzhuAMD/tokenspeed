@@ -1058,44 +1058,14 @@ def _block_step(
 
 
 @gluon.jit
-def _block_pipeline(
-    X,
-    x_offsets,
-    x_cols_ok,
-    x_smem,
-    s_ptr,
-    s_offsets,
-    s_smem,
-    w_ptr,
-    w_offsets,
+def _block_ring(
     W_REGS: gl.constexpr,
-    MFMA: gl.constexpr,
-    DOT_PACKED: gl.constexpr,
-    SCALES: gl.constexpr,
-    DOT_X: gl.constexpr,
-    BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     BLOCK_K: gl.constexpr,
-    K_BLOCKS: gl.constexpr,
     STAGES: gl.constexpr,
-    COPY_FIRST: gl.constexpr,
-    S_STEP: gl.constexpr,
-    W_CACHE: gl.constexpr,
-    X_CACHE: gl.constexpr,
 ):
-    """A tile's K loop: a ring of STAGES steps, input tiles and scale blocks
-    in LDS and weights in registers, loaded STAGES - 1 steps ahead with cache
-    modifier ``W_CACHE`` (the input copies with ``X_CACHE``: ".cv" where the
-    input was written by other CTAs of the same launch). Returns the FP32
-    accumulator.
-
-    The weights are a BLOCKS tile (``w_ptr`` + ``w_offsets`` at step 0, one
-    step BLOCK_K / 128 blocks further). ``s_ptr`` + ``s_offsets`` address the
-    tile's scales at step 0 and each step adds ``S_STEP`` (BLOCK_N x
-    BLOCK_K / 32 for TILES blocks of the tile's size; a caller whose scale
-    blocks are narrower passes their stride and per-row offsets)."""
+    """The K loop's register ring of weights, one buffer a stage."""
     BLOCK_BYTES: gl.constexpr = BLOCK_K // 2
-    W_STEP: gl.constexpr = (BLOCK_K // 128) * 1024
     shape: gl.constexpr = [BLOCK_N // 16, BLOCK_BYTES // 64, 64, 16]
     # One register buffer a stage. The loop is unrolled by STAGES so each
     # buffer stays in place: moving a just-loaded tile between registers
@@ -1110,26 +1080,40 @@ def _block_pipeline(
             gl.full(shape, 2, gl.uint8, W_REGS),
             gl.full(shape, 3, gl.uint8, W_REGS),
         )
-    for stage in gl.static_range(STAGES - 1):
-        w = _issue_step(
-            X,
-            x_offsets,
-            x_cols_ok,
-            x_smem.index(stage),
-            s_ptr,
-            s_offsets,
-            s_smem.index(stage),
-            w_ptr,
-            w_offsets,
-            stage,
-            BLOCK_K,
-            W_STEP,
-            S_STEP,
-            W_CACHE,
-            X_CACHE,
-        )
-        wb = _put(wb, stage, w, STAGES)
-        gl.amd.cdna4.async_copy.commit_group()
+    return wb
+
+
+@gluon.jit
+def _block_loop(
+    X,
+    x_offsets,
+    x_cols_ok,
+    x_smem,
+    s_ptr,
+    s_offsets,
+    s_smem,
+    w_ptr,
+    w_offsets,
+    wb,
+    MFMA: gl.constexpr,
+    DOT_PACKED: gl.constexpr,
+    SCALES: gl.constexpr,
+    DOT_X: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    K_BLOCKS: gl.constexpr,
+    STAGES: gl.constexpr,
+    COPY_FIRST: gl.constexpr,
+    S_STEP: gl.constexpr,
+    W_CACHE: gl.constexpr,
+    X_CACHE: gl.constexpr,
+):
+    """The K loop of :func:`_block_pipeline` once its first STAGES - 1 steps
+    are issued, each committed as its own group or older (their weights in
+    ``wb``). Returns the FP32 accumulator."""
+    BLOCK_BYTES: gl.constexpr = BLOCK_K // 2
+    W_STEP: gl.constexpr = (BLOCK_K // 128) * 1024
     acc = gl.zeros([BLOCK_N, BLOCK_M], gl.float32, MFMA)
     for outer in range(K_BLOCKS // STAGES - 1):
         for u in gl.static_range(STAGES):
@@ -1229,6 +1213,146 @@ def _block_pipeline(
             DOT_X,
         )
     return acc
+
+
+@gluon.jit
+def _block_pipeline(
+    X,
+    x_offsets,
+    x_cols_ok,
+    x_smem,
+    s_ptr,
+    s_offsets,
+    s_smem,
+    w_ptr,
+    w_offsets,
+    W_REGS: gl.constexpr,
+    MFMA: gl.constexpr,
+    DOT_PACKED: gl.constexpr,
+    SCALES: gl.constexpr,
+    DOT_X: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    K_BLOCKS: gl.constexpr,
+    STAGES: gl.constexpr,
+    COPY_FIRST: gl.constexpr,
+    S_STEP: gl.constexpr,
+    W_CACHE: gl.constexpr,
+    X_CACHE: gl.constexpr,
+):
+    """A tile's K loop: a ring of STAGES steps, input tiles and scale blocks
+    in LDS and weights in registers, loaded STAGES - 1 steps ahead with cache
+    modifier ``W_CACHE`` (the input copies with ``X_CACHE``: ".cv" where the
+    input was written by other CTAs of the same launch). Returns the FP32
+    accumulator.
+
+    The weights are a BLOCKS tile (``w_ptr`` + ``w_offsets`` at step 0, one
+    step BLOCK_K / 128 blocks further). ``s_ptr`` + ``s_offsets`` address the
+    tile's scales at step 0 and each step adds ``S_STEP`` (BLOCK_N x
+    BLOCK_K / 32 for TILES blocks of the tile's size; a caller whose scale
+    blocks are narrower passes their stride and per-row offsets)."""
+    W_STEP: gl.constexpr = (BLOCK_K // 128) * 1024
+    wb = _block_ring(W_REGS, BLOCK_N, BLOCK_K, STAGES)
+    for stage in gl.static_range(STAGES - 1):
+        w = _issue_step(
+            X,
+            x_offsets,
+            x_cols_ok,
+            x_smem.index(stage),
+            s_ptr,
+            s_offsets,
+            s_smem.index(stage),
+            w_ptr,
+            w_offsets,
+            stage,
+            BLOCK_K,
+            W_STEP,
+            S_STEP,
+            W_CACHE,
+            X_CACHE,
+        )
+        wb = _put(wb, stage, w, STAGES)
+        gl.amd.cdna4.async_copy.commit_group()
+    return _block_loop(
+        X,
+        x_offsets,
+        x_cols_ok,
+        x_smem,
+        s_ptr,
+        s_offsets,
+        s_smem,
+        w_ptr,
+        w_offsets,
+        wb,
+        MFMA,
+        DOT_PACKED,
+        SCALES,
+        DOT_X,
+        BLOCK_M,
+        BLOCK_N,
+        BLOCK_K,
+        K_BLOCKS,
+        STAGES,
+        COPY_FIRST,
+        S_STEP,
+        W_CACHE,
+        X_CACHE,
+    )
+
+
+@gluon.jit
+def _block_weights_first(
+    s_ptr,
+    s_offsets,
+    s_smem,
+    w_ptr,
+    w_offsets,
+    W_REGS: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    STAGES: gl.constexpr,
+    S_STEP: gl.constexpr,
+    W_CACHE: gl.constexpr,
+):
+    """The first STAGES - 1 K steps' scale blocks (into ``s_smem``) and
+    weights (returned in a fresh ring), without their input tiles: a caller
+    that still waits for its input issues them first, as one committed group,
+    then :func:`_block_inputs_first` and :func:`_block_loop`."""
+    W_STEP: gl.constexpr = (BLOCK_K // 128) * 1024
+    wb = _block_ring(W_REGS, BLOCK_N, BLOCK_K, STAGES)
+    for stage in gl.static_range(STAGES - 1):
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            s_smem.index(stage), s_ptr, s_offsets + stage * S_STEP
+        )
+        w = gl.amd.cdna4.buffer_load(w_ptr + stage * W_STEP, w_offsets, cache=W_CACHE)
+        wb = _put(wb, stage, w, STAGES)
+    gl.amd.cdna4.async_copy.commit_group()
+    return wb
+
+
+@gluon.jit
+def _block_inputs_first(
+    X,
+    x_offsets,
+    x_cols_ok,
+    x_smem,
+    BLOCK_K: gl.constexpr,
+    STAGES: gl.constexpr,
+    X_CACHE: gl.constexpr,
+):
+    """The first STAGES - 1 K steps' input tiles, each its own committed
+    group, after :func:`_block_weights_first`: :func:`_block_loop` then waits
+    for each step's group as :func:`_block_pipeline`'s loop does."""
+    for stage in gl.static_range(STAGES - 1):
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            x_smem.index(stage),
+            X,
+            x_offsets + stage * BLOCK_K,
+            mask=x_cols_ok[None, :],
+            cache_modifier=X_CACHE,
+        )
+        gl.amd.cdna4.async_copy.commit_group()
 
 
 @gluon.jit(launch_metadata=_launch_metadata)
