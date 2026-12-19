@@ -604,6 +604,11 @@ class ErgoMonokernelLayer(MonokernelLayer):
             # on others: every rank compiles, then the ranks meet.
             ergo_layer_compile(self.fused, **operands)
             dist.barrier(group=state.cpu_group)
+            if fold and not any(k[1] == rows and k[3] for k in state.compiled):
+                logger.info(
+                    f"Ergo decode monokernels (rank {state.rank}): {rows}-row "
+                    "launches fold the next layer's attention front"
+                )
             state.compiled.add(key)
         ergo_layer_decode(self.fused, **operands)
         state.front_query = None if front is None else front.q
