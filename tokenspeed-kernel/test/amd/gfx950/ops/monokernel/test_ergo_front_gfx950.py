@@ -27,7 +27,9 @@ and v must equal the regular path's: the QKV projection ``mm`` (the decode
 GEMM that serves it at these rows) and the prologue's per-head norm and RoPE
 (``qk_norm_rope``), with ``torch.equal``. With the cache write (``KV``) the
 key and value rows must land in the next layer's cache slots as the
-prologue's store puts them, and nothing else in the cache may change.
+prologue's store puts them, and nothing else in the cache may change. Under
+a unit-scale FP8 cache with an FP8 query the query and the cache must hold
+the bytes the regular path's prologue (``gqa_prologue``) gives them.
 """
 
 from __future__ import annotations
@@ -40,8 +42,12 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 from monokernel_testing import fill, fill_words  # noqa: E402
-from tokenspeed_kernel.ops.attention.prologue import qk_norm_rope  # noqa: E402
+from tokenspeed_kernel.ops.attention.prologue import (  # noqa: E402
+    gqa_prologue,
+    qk_norm_rope,
+)
 from tokenspeed_kernel.ops.attention.prologue.types import (  # noqa: E402
+    HeadKVCache,
     HeadNorm,
     RopeStyle,
     Rotary,
@@ -170,8 +176,18 @@ def _cache_ops(cache):
     )
 
 
-def _run(rows: int, rope: bool, neox: bool, step: int, seed: int, cache=None):
-    """One launch of the front stages; returns (got q, k, v), (want q, k, v).
+def _run(
+    rows: int,
+    rope: bool,
+    neox: bool,
+    step: int,
+    seed: int,
+    query_dtype: torch.dtype,
+    cache=None,
+):
+    """One launch of the front stages; returns (got q, k, v), (want q, k, v)
+    and the regular path's (QKV projection, norm, rotary). The query comes in
+    ``query_dtype`` (BF16, or FP8 with an FP8 cache; ``want`` q is BF16).
     ``cache``: ``(k_cache, v_cache, slots)`` the heads also write, or None."""
     plan = front_plan(rows)
     scratch = torch.zeros((plan.scratch_pairs,), dtype=torch.int64, device="cuda")
@@ -181,7 +197,7 @@ def _run(rows: int, rope: bool, neox: bool, step: int, seed: int, cache=None):
     packed = layer.pack_front(
         qkv=w, q_norm=q_norm, k_norm=k_norm, cos_sin=table, neox=neox
     )
-    q = torch.empty(rows, Q_WIDTH, dtype=torch.bfloat16, device="cuda")
+    q = torch.empty(rows, Q_WIDTH, dtype=query_dtype, device="cuda")
     k = torch.empty(rows, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
     v = torch.empty(rows, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
     _fill_xnext(scratch, plan, x, step)
@@ -229,10 +245,10 @@ def _run(rows: int, rope: bool, neox: bool, step: int, seed: int, cache=None):
         norm=norm,
         rotary=rotary,
     )
-    return (q, k, v), (
-        want_q.reshape(rows, Q_WIDTH),
-        want_k.reshape(rows, HEAD_DIM),
-        want_v,
+    return (
+        (q, k, v),
+        (want_q.reshape(rows, Q_WIDTH), want_k.reshape(rows, HEAD_DIM), want_v),
+        (qkv, norm, rotary),
     )
 
 
@@ -255,7 +271,9 @@ def test_front_matches_the_regular_qkv_and_prologue(rows: int, rope: bool):
     """q, k and v of a sliding (GPT-J RoPE) or global (no RoPE) next layer,
     over two launches (both peer copies), bit for bit."""
     for launch in range(2):
-        got, want = _run(rows, rope, False, 7 + launch, 100 * rows + launch)
+        got, want, _ = _run(
+            rows, rope, False, 7 + launch, 100 * rows + launch, torch.bfloat16
+        )
         for name, a, b in zip("qkv", got, want):
             diff = a != b
             assert not diff.any(), (
@@ -265,7 +283,7 @@ def test_front_matches_the_regular_qkv_and_prologue(rows: int, rope: bool):
 
 
 def test_front_neox_rotation_matches_the_prologue():
-    got, want = _run(VERIFY_ROWS, True, True, 9, 4242)
+    got, want, _ = _run(VERIFY_ROWS, True, True, 9, 4242, torch.bfloat16)
     for name, a, b in zip("qkv", got, want):
         assert torch.equal(a, b), name
 
@@ -295,7 +313,9 @@ def test_front_writes_the_next_layers_cache(page_size: int, pad: int, rope: bool
     k_before, v_before = k_cache.clone(), v_cache.clone()
     total = pages * page_size
     slots = torch.randperm(total, generator=g)[:rows].cuda()
-    got, want = _run(rows, rope, False, 13, 99, (k_cache, v_cache, slots))
+    got, want, _ = _run(
+        rows, rope, False, 13, 99, torch.bfloat16, (k_cache, v_cache, slots)
+    )
     for name, a, b in zip("qkv", got, want):
         assert torch.equal(a, b), name
     flat_k = k_cache.reshape(total, HEAD_DIM)
@@ -308,8 +328,57 @@ def test_front_writes_the_next_layers_cache(page_size: int, pad: int, rope: bool
     assert torch.equal(flat_v[untouched], v_before.reshape(total, HEAD_DIM)[untouched])
 
 
+@pytest.mark.parametrize("page_size, pad", [(1, 0), (16, 1)])
+@pytest.mark.parametrize("rope, neox", [(True, False), (True, True), (False, False)])
+def test_front_writes_an_fp8_cache_as_the_prologue(
+    page_size: int, pad: int, rope: bool, neox: bool
+):
+    """Under a unit-scale FP8 (E4M3) cache, whose decode reads FP8 queries,
+    the query and the key and value rows round once to E4M3 as the regular
+    path's prologue converts them: q and both caches (every row, written or
+    not) equal the bytes ``gqa_prologue`` gives a copy of the caches from the
+    regular QKV projection, with the query dtype FP8. k_out and v_out stay
+    the BF16 rows."""
+    fp8 = torch.float8_e4m3fn
+    rows, pages = VERIFY_ROWS, 64
+    g = torch.Generator().manual_seed(177 + page_size + pad + 2 * rope + neox)
+
+    def cache():
+        whole = torch.randn(pages, page_size + pad, 1, HEAD_DIM, generator=g)
+        whole = whole.to(fp8).cuda()[:, :page_size]
+        return whole.squeeze(1) if page_size == 1 else whole
+
+    k_cache, v_cache = cache(), cache()
+    k_want, v_want = k_cache.clone(), v_cache.clone()
+    slots = torch.randperm(pages * page_size, generator=g)[:rows].cuda()
+    got, want, (qkv, norm, rotary) = _run(
+        rows, rope, neox, 15, 4343, fp8, (k_cache, v_cache, slots)
+    )
+    assert torch.equal(got[1], want[1]) and torch.equal(got[2], want[2]), "k/v out"
+    q, k, v = qkv.split((Q_WIDTH, HEAD_DIM, HEAD_DIM), dim=-1)
+    prologue = gqa_prologue(
+        q.contiguous(),
+        k.contiguous(),
+        v.contiguous(),
+        norm=norm,
+        rotary=rotary,
+        cache=HeadKVCache(k_want, v_want, None, slots),
+        query_dtype=fp8,
+        return_kv=False,
+        solution=None,
+        override=None,
+    )
+    for name, a, b in (
+        ("q", got[0], prologue.q.reshape(rows, Q_WIDTH)),
+        ("k_cache", k_cache, k_want),
+        ("v_cache", v_cache, v_want),
+    ):
+        diff = a.view(torch.uint8) != b.view(torch.uint8)
+        assert not diff.any(), f"{name}: {int(diff.sum())} bytes differ"
+
+
 def test_front_relaunch_does_not_recompile():
     """New positions, inputs and steps reuse the binary."""
-    _run(VERIFY_ROWS, True, False, 11, 1)
+    _run(VERIFY_ROWS, True, False, 11, 1, torch.bfloat16)
     with assert_no_triton_compile(front_kernel):
-        _run(VERIFY_ROWS, True, False, 12, 2)
+        _run(VERIFY_ROWS, True, False, 12, 2, torch.bfloat16)

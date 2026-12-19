@@ -5949,8 +5949,9 @@ class ServerArgs:
                 "layer's attention front (QKV, norm, RoPE) also writes that "
                 "layer's key and value rows into its KV cache, so the next "
                 "layer attends without its store_prepared launch. Same bits; "
-                "native BF16 KV caches only (a capture fails otherwise). "
-                "Needs --decode-monokernel."
+                "native BF16 or unit-scale FP8 KV caches (under FP8 the folded "
+                "query is FP8 too, rounded once as the prologue rounds it); "
+                "other caches keep the regular front. Needs --decode-monokernel."
             ),
         )
         parser.add_argument(

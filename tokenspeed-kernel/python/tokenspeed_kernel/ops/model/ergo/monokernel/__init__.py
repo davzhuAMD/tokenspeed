@@ -94,15 +94,18 @@ class ErgoFront:
 
     Attributes:
         positions: The rows' positions ``[rows]`` (int32 or int64).
-        q: BF16 ``[rows, 1024]``: the rank's query heads, normalized and
-            rotated as the next layer's prologue does.
+        q: ``[rows, 1024]``: the rank's query heads, normalized and
+            rotated as the next layer's prologue does, in the dtype its
+            attention reads: BF16, or FP8 (E4M3) with an FP8 ``cache``.
         k: BF16 ``[rows, 128]``: its key head, the same way.
         v: BF16 ``[rows, 128]``: its value head.
         cache: The next layer's cache target for these rows
-            (``PagedAttention.write_target``: native BF16 ``[slots, 1, 128]``
-            or ``[pages, page_size, 1, 128]`` caches of this rank's KV head,
-            one slot a row), which the launch also writes k and v into; or
-            None when the next layer's ``store_prepared`` writes them.
+            (``PagedAttention.write_target``: native BF16 or unit-scale FP8
+            ``[slots, 1, 128]`` or ``[pages, page_size, 1, 128]`` caches of
+            this rank's KV head, one slot a row), which the launch also
+            writes k and v into, converted as the prologue's store converts
+            them; or None when the next layer's ``store_prepared`` writes
+            them.
     """
 
     positions: torch.Tensor

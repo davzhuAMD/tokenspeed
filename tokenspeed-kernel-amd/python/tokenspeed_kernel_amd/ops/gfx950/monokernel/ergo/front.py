@@ -58,6 +58,10 @@ TokenSpeed's regular kernels'.
     key and value heads also store their rows into that layer's cache slots,
     as the prologue's store does (same values, addressing and padding rule),
     and the next layer skips ``store_prepared``.
+  - Every store rounds once to its destination's dtype: BF16, or E4M3 for an
+    FP8 query (``q_out``) and a unit-scale FP8 cache, from the FP32 norm and
+    rotation as the prologue's store converts them (``_gqa_store_tile``; the
+    value head from its BF16 GEMM output).
   - No separate task polls for the partials.
   - The counter is a running count of arrivals: every folding launch adds
     exactly 8 a head, so the eighth arrival of a launch sees the count's low
@@ -306,14 +310,17 @@ def _norm_rope(
 
 @gluon.jit
 def _store_rows(rows, ok, o1, o2, i1, i2, NEOX: gl.constexpr):
-    """Store one head's rotated halves (:func:`_norm_rope`) in BF16: row
-    ``t`` at pointer ``rows[t]`` (:func:`_row_layout`) where ``ok[t]``."""
+    """Store one head's rotated FP32 halves (:func:`_norm_rope`), rounded
+    once to the rows' dtype (BF16, or E4M3 at unit scale as the prologue's
+    store converts them): row ``t`` at pointer ``rows[t]``
+    (:func:`_row_layout`) where ``ok[t]``."""
     PL: gl.constexpr = _pair_layout(gl.num_warps())
+    dt = rows.dtype.element_ty
     if NEOX:
-        gl.store(rows[:, None] + i1[None, :], o1.to(gl.bfloat16), mask=ok[:, None])
-        gl.store(rows[:, None] + i2[None, :], o2.to(gl.bfloat16), mask=ok[:, None])
+        gl.store(rows[:, None] + i1[None, :], o1.to(dt), mask=ok[:, None])
+        gl.store(rows[:, None] + i2[None, :], o2.to(dt), mask=ok[:, None])
     else:
-        pairs = gl.convert_layout(gl.join(o1.to(gl.bfloat16), o2.to(gl.bfloat16)), PL)
+        pairs = gl.convert_layout(gl.join(o1.to(dt), o2.to(dt)), PL)
         j = gl.arange(0, 2, gl.SliceLayout(0, gl.SliceLayout(0, PL)))
         col = (2 * gl.arange(0, HALF, gl.SliceLayout(1, gl.SliceLayout(0, PL))))[
             :, None
@@ -334,7 +341,8 @@ def _norm_rope_store(
     ROPE: gl.constexpr,
     NEOX: gl.constexpr,
 ):
-    """:func:`_norm_rope`, stored to ``dst + row * dst_stride`` in BF16."""
+    """:func:`_norm_rope`, stored to ``dst + row * dst_stride`` in ``dst``'s
+    dtype (:func:`_store_rows`)."""
     RP: gl.constexpr = y.shape[0]
     o1, o2, i1, i2 = _norm_rope(
         y, weight, cos_sin, cos_sin_stride, positions, R, ROPE, NEOX
@@ -366,10 +374,12 @@ def _head_steps(
         h: The head, ``0 .. HEADS - 1``.
         front_ops: (the next layer's ``wqkv`` tiles, q-norm gain, k-norm gain,
             FP32 RoPE table ``[positions, 128]`` (cosines, then sines),
-            its row stride, the rows' positions, ``q_out`` BF16 ``[rows,
-            1024]``, ``k_out`` and ``v_out`` BF16 ``[rows, 128]``; then the
-            next layer's cache: its BF16 ``k_cache`` and ``v_cache`` of
-            this rank's KV head, the rows' write ``slots``, the page size
+            its row stride, the rows' positions, ``q_out`` ``[rows, 1024]``
+            in the query dtype the next layer's attention reads (BF16, or
+            E4M3 with ``KV``), ``k_out`` and ``v_out`` BF16 ``[rows, 128]``;
+            then the next layer's cache: its ``k_cache`` and ``v_cache`` of
+            this rank's KV head (BF16, or unit-scale E4M3), the rows' write
+            ``slots``, the page size
             (1 for ``[slots, 1, 128]``) and each cache's page and slot
             strides in elements).
         ROPE: The next layer rotates (a sliding layer); without it the table
@@ -423,7 +433,8 @@ def _head_steps(
             rows = _cache_rows(k_cache, slots, page_size, k_stride_p, k_stride_s, t, R)
             _store_rows(rows, t < R, o1, o2, i1, i2, NEOX)
     else:
-        # The value head: the GEMM's BF16 output, unchanged.
+        # The value head: the GEMM's BF16 output, unchanged (converted once
+        # into an FP8 cache, as the prologue's store converts the value rows).
         RL: gl.constexpr = _reduce_layout(gl.num_warps())
         t = gl.arange(0, RP, gl.SliceLayout(1, RL))
         c = gl.arange(0, HEAD_DIM, gl.SliceLayout(0, RL))
@@ -434,7 +445,11 @@ def _head_steps(
         )
         if KV:
             rows = _cache_rows(v_cache, slots, page_size, v_stride_p, v_stride_s, t, R)
-            gl.store(rows[:, None] + c[None, :], y, mask=(t < R)[:, None])
+            gl.store(
+                rows[:, None] + c[None, :],
+                y.to(v_cache.dtype.element_ty),
+                mask=(t < R)[:, None],
+            )
 
 
 __all__ = [

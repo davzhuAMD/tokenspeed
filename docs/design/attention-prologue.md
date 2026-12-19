@@ -272,7 +272,9 @@ attention K/V either. A second: Ergo's decode monokernel with
 already computes that layer's prologue (the same bits), so it also stores the
 key and value rows into that layer's cache, at the target
 `PagedAttention.write_target` gives for the step's padded write slots (native
-BF16 caches only), and the next layer attends without `store_prepared`.
+BF16 or unit-scale FP8 caches, converted once from the FP32 norm and rotation
+as the prologue's store converts them; under an FP8 cache the folded query is
+FP8 too), and the next layer attends without `store_prepared`.
 `test/runtime/test_paged_attention_prologue.py` lists these writers and fails
 on any other model or drafter call of the step kernels and modules it names.
 

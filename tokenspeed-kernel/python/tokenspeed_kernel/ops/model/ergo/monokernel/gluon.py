@@ -25,6 +25,7 @@ from __future__ import annotations
 from typing import Any
 
 import torch
+from tokenspeed_kernel.ops.attention.prologue.types import KVCacheFormat
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -123,13 +124,17 @@ if _ergo_layer is not None:
 
     def _front_cache(cache):
         """The launch's view of the next layer's cache target
-        (``ErgoFront.cache``), or None. It writes native BF16 rows only."""
+        (``ErgoFront.cache``), or None. It writes native BF16 and unit-scale
+        FP8 (E4M3) rows only."""
         if cache is None:
             return None
-        if cache.scales is not None or cache.k_cache.dtype != torch.bfloat16:
+        if (
+            cache.format not in (KVCacheFormat.NATIVE, KVCacheFormat.FP8)
+            or cache.k_cache.dtype not in _ergo_layer.FRONT_CACHE_DTYPES
+        ):
             raise ValueError(
-                "the launch writes native BF16 KV caches only, not "
-                f"{cache.format.name} ({cache.k_cache.dtype})"
+                "the launch writes native BF16 and unit-scale FP8 KV caches only, "
+                f"not {cache.format.name} ({cache.k_cache.dtype})"
             )
         return _ergo_layer.FrontCache(
             k_cache=cache.k_cache, v_cache=cache.v_cache, slots=cache.slots

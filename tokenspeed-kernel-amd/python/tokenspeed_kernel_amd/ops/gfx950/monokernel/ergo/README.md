@@ -97,15 +97,20 @@ each thread's registers, so it runs once per level, not once per register.
   owned FP32 residual (`h`, `[rows, 1024]`). It writes the owned FP32
   residual after the layer (`h_out`) and the next layer's whole BF16 input
   (`a_out`, `[rows, 8192]`), normed with the next layer's input gain. A back
-  launch that folds the next layer's front writes that layer's BF16 `q`
-  (`[rows, 1024]`), `k` and `v` (`[rows, 128]`) instead of `a_out`
+  launch that folds the next layer's front writes that layer's `q`
+  (`[rows, 1024]`), BF16 `k` and `v` (`[rows, 128]`) instead of `a_out`
   (`FrontOutputs`; its weights in `LayerWeights.front`, `pack_front`). It
   folds only at `FRONT_FOLD_ROWS` (5-16), where the regular QKV GEMM
   (`gluon_mm_a16w16_medium_gfx950`) splits K eight ways in 1024-wide
   slices, so q, k and v are its and the prologue's bits. With
   `FrontOutputs.cache` (`FrontCache`, compile-time `FRONT_KV`) the key and
-  value heads also store their rows into the next layer's BF16 cache slots,
-  addressed as the GQA prologue's store addresses them.
+  value heads also store their rows into the next layer's cache slots,
+  addressed as the GQA prologue's store addresses them. `q` and the cache are
+  BF16, or E4M3 under a unit-scale FP8 cache (whose decode reads FP8
+  queries): each store rounds once from the FP32 norm and rotation (the
+  value head from its BF16 GEMM output) as the prologue's store converts
+  them, so an FP8 `q` requires the cache write (`store_prepared` would
+  convert BF16 k and v rows a second time).
 - The mailbox tag is `step * 64 + layer + 1`. The peer regions' copy is
   `layer & 1`. Layers 1 to 62 launch every step (an even count), so the copy
   alternates from one launch to the next, across steps too.
@@ -156,5 +161,6 @@ with the most local routes.
   regular projections against the one with the projections in its back
   launch, in ABBA rounds, after checking that both give the same bits.
 - `test_ergo_front_gfx950.py` runs the qkv stage (with the heads' steps) on one GPU
-  against `mm` and `qk_norm_rope` with `torch.equal`; the 8-rank file
-  checks the folded front of the split and the served op.
+  against `mm` and `qk_norm_rope` with `torch.equal`, and under an FP8
+  cache against `gqa_prologue`'s FP8 query and cache bytes; the 8-rank file
+  checks the folded front of the split and the served op, both caches.

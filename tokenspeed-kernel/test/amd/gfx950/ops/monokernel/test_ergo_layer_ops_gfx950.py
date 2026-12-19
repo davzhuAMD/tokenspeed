@@ -35,9 +35,11 @@ if not is_cdna4():
 
 from test_ergo_layer_gfx950 import (  # noqa: E402
     Weights,
+    front_tensors,
     in_launch_packed,
     in_launch_tensors,
     layer_tensors,
+    rope_table,
 )
 from tokenspeed_kernel.ops.model.ergo.monokernel import (  # noqa: E402
     prepare_ergo_layer,
@@ -234,6 +236,57 @@ def test_the_fused_launch_takes_layers_packed_with_the_experts_in_launch():
             next_gain=torch.ones(OWNED, device=device),
             buffers=layer.split_buffers(rows, device),
             front_outputs=None,
+            scratch=torch.zeros(plan.scratch_pairs, dtype=torch.int64, device=device),
+            step=torch.zeros(1, dtype=torch.int32, device=device),
+            peer_bases=torch.zeros(WORLD, dtype=torch.int64, device=device),
+            layer=0,
+            chain=rows,
+            trace_buf=None,
+            stuck_rec=None,
+            check_parity=False,
+            compile_only=True,
+        )
+
+
+@pytest.mark.parametrize("cache_dtype", [None, torch.bfloat16])
+def test_an_fp8_folded_query_goes_with_an_fp8_cache(cache_dtype):
+    """A folded FP8 query needs the launch to write the next layer's cache
+    in that dtype: store_prepared would convert the launch's BF16 k and v
+    rows a second time. Without a cache, or with a BF16 one, the back launch
+    fails before any launch."""
+    device = torch.device("cuda")
+    w = Weights(0, 3, None, device, "tiles")
+    following = Weights(1, 3, None, device, "tiles")
+    packed = dataclasses.replace(
+        w.packed,
+        front=layer.pack_front(**front_tensors(following, rope_table(device))),
+    )
+    rows = 7
+    plan = layer.front_plan(rows=rows, chain=rows, check_parity=False)
+    cache = (
+        None
+        if cache_dtype is None
+        else layer.FrontCache(
+            k_cache=torch.zeros(16, 1, 128, dtype=cache_dtype, device=device),
+            v_cache=torch.zeros(16, 1, 128, dtype=cache_dtype, device=device),
+            slots=torch.arange(rows, device=device),
+        )
+    )
+    front = layer.FrontOutputs(
+        positions=torch.arange(rows, device=device),
+        q=torch.zeros(rows, 1024, dtype=torch.float8_e4m3fn, device=device),
+        k=torch.zeros(rows, 128, dtype=torch.bfloat16, device=device),
+        v=torch.zeros(rows, 128, dtype=torch.bfloat16, device=device),
+        cache=cache,
+    )
+    with pytest.raises(ValueError, match="query goes with the launch writing"):
+        layer.launch_gluon_ergo_layer_back_gfx950(
+            packed,
+            buffers=layer.split_buffers(rows, device),
+            h_out=torch.zeros(rows, OWNED, device=device),
+            a_out=torch.zeros(rows, 8192, dtype=torch.bfloat16, device=device),
+            next_gain=torch.ones(OWNED, device=device),
+            front_outputs=front,
             scratch=torch.zeros(plan.scratch_pairs, dtype=torch.int64, device=device),
             step=torch.zeros(1, dtype=torch.int32, device=device),
             peer_bases=torch.zeros(WORLD, dtype=torch.int64, device=device),

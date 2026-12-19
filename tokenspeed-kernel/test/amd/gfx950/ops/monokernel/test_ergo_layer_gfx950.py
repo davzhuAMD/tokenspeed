@@ -86,7 +86,10 @@ if not is_cdna4():
 
 from monokernel_testing import payloads, words  # noqa: E402
 from tokenspeed_kernel.ops.activation import relu2  # noqa: E402
-from tokenspeed_kernel.ops.attention.prologue import qk_norm_rope  # noqa: E402
+from tokenspeed_kernel.ops.attention.prologue import (  # noqa: E402
+    gqa_prologue,
+    qk_norm_rope,
+)
 from tokenspeed_kernel.ops.attention.prologue.types import (  # noqa: E402
     HeadKVCache,
     HeadNorm,
@@ -578,13 +581,11 @@ def _check_launch(
     return stream, nxt, ids
 
 
-def _check_front(nxt, next_w, table, positions, front):
-    """The folded front's q, k and v equal the regular path's on the
-    launch's published next input ``nxt``: the QKV projection ``mm``, then
-    the prologue's head steps (``qk_norm_rope``), bit for bit."""
-    device = front.q.device
-    rows = nxt.shape[0]
-    qkv = mm(nxt.to(device), next_w.wqkv)
+def _regular_front(nxt, next_w, table, positions):
+    """The regular path's front on the launch's published next input
+    ``nxt``: the QKV projection ``mm`` split into q, k, v, and the head
+    steps' norm and rotary."""
+    qkv = mm(nxt, next_w.wqkv)
     q, k, v = qkv.split((ATTN, HEAD_DIM, HEAD_DIM), dim=-1)
     norm = HeadNorm(
         next_w.q_norm,
@@ -595,19 +596,62 @@ def _check_front(nxt, next_w, table, positions, front):
         batch_invariant=False,
     )
     rotary = Rotary(table, positions, RopeStyle.GPTJ, None) if next_w.rope else None
-    want_q, want_k = qk_norm_rope(
-        q.contiguous(), k.contiguous(), head_dim=HEAD_DIM, norm=norm, rotary=rotary
+    return q.contiguous(), k.contiguous(), v.contiguous(), norm, rotary
+
+
+def _check_front(nxt, next_w, table, positions, front):
+    """The folded front's BF16 q (an FP8 one: :func:`_check_fp8_front`), k
+    and v equal the regular path's on the launch's published next input
+    ``nxt``: the QKV projection, then the prologue's head steps
+    (``qk_norm_rope``), bit for bit."""
+    rows = nxt.shape[0]
+    q, k, v, norm, rotary = _regular_front(
+        nxt.to(front.k.device), next_w, table, positions
     )
-    for name, got, want in (
-        ("q", front.q, want_q.reshape(rows, ATTN)),
+    want_q, want_k = qk_norm_rope(q, k, head_dim=HEAD_DIM, norm=norm, rotary=rotary)
+    checks = [
         ("k", front.k, want_k.reshape(rows, HEAD_DIM)),
         ("v", front.v, v),
-    ):
+    ]
+    if front.q.dtype == torch.bfloat16:
+        checks.append(("q", front.q, want_q.reshape(rows, ATTN)))
+    for name, got, want in checks:
         diff = got != want
         assert not diff.any(), (
             f"folded {name}: {int(diff.sum())} values differ, by up to "
             f"{(got.float() - want.float()).abs().max().item():.3g}"
         )
+
+
+def _check_fp8_front(nxt, next_w, table, positions, front, before):
+    """Under a unit-scale FP8 cache: the folded FP8 query and the next
+    layer's whole K/V cache hold the bytes the regular path's prologue
+    (``gqa_prologue``, FP8 query) gives the cache as it was before the
+    launch (``before``: copies of its k and v caches)."""
+    rows = nxt.shape[0]
+    q, k, v, norm, rotary = _regular_front(
+        nxt.to(front.q.device), next_w, table, positions
+    )
+    k_want, v_want = before
+    prologue = gqa_prologue(
+        q,
+        k,
+        v,
+        norm=norm,
+        rotary=rotary,
+        cache=HeadKVCache(k_want, v_want, None, front.cache.slots),
+        query_dtype=front.q.dtype,
+        return_kv=False,
+        solution=None,
+        override=None,
+    )
+    for name, got, want in (
+        ("q", front.q, prologue.q.reshape(rows, ATTN)),
+        ("k_cache", front.cache.k_cache, k_want),
+        ("v_cache", front.cache.v_cache, v_want),
+    ):
+        diff = got.view(torch.uint8) != want.view(torch.uint8)
+        assert not diff.any(), f"folded {name}: {int(diff.sum())} bytes differ"
 
 
 def _check_route_table(buffers, ids: torch.Tensor, expert_start: int) -> None:
@@ -644,38 +688,29 @@ def _worker(
     served op with the experts in the back launch, on MFMA-block weights;
     the served op runs them as the fused launch), "fused" / "fused_fold"
     (the half in one launch with the experts in it, with the parity check
-    and stuck records), or "served_fold_kv" / "served_xfold_kv":
+    and stuck records), "served_fold_kv" / "served_xfold_kv":
     served_fold / served_xfold, the launch also writing the next layer's K/V
-    into a paged cache. ``scale_layout``: the experts' scale order the
-    launches read (Weights)."""
-    served = mode in (
-        "served",
-        "served_fold",
-        "served_x",
-        "served_xfold",
-        "served_fold_kv",
-        "served_xfold_kv",
-    )
+    into a paged cache, or "served_fold_kv_fp8" / "served_xfold_kv_fp8": the
+    same into a unit-scale FP8 cache with an FP8 query. ``scale_layout``:
+    the experts' scale order the launches read (Weights)."""
+    fp8_kv = mode in ("served_fold_kv_fp8", "served_xfold_kv_fp8")
+    kv = mode in ("served_fold_kv", "served_xfold_kv") or fp8_kv
+    served = mode in ("served", "served_fold", "served_x", "served_xfold") or kv
     fused_launch = mode in ("fused", "fused_fold")
-    fold = mode in (
-        "fold",
-        "served_fold",
-        "xfold",
-        "served_xfold",
-        "served_fold_kv",
-        "served_xfold_kv",
-        "fused_fold",
-    )
+    fold = mode in ("fold", "served_fold", "xfold", "served_xfold", "fused_fold") or kv
     in_launch = mode in (
         "xsplit",
         "xfold",
         "served_x",
         "served_xfold",
         "served_xfold_kv",
+        "served_xfold_kv_fp8",
         "fused",
         "fused_fold",
     )
-    kv = mode in ("served_fold_kv", "served_xfold_kv")
+    # The next layer's cache and the folded query: unit-scale FP8 under an
+    # FP8 cache (whose decode reads FP8 queries), else BF16.
+    kv_dtype = torch.float8_e4m3fn if fp8_kv else torch.bfloat16
     vendor_split = mode in ("split", "fold", "xsplit", "xfold")
     torch.cuda.set_device(me)
     dist.init_process_group(
@@ -759,7 +794,7 @@ def _worker(
 
         def kv_cache():
             return torch.randn(KV_PAGES, KV_PAGE_ROWS, 1, HEAD_DIM, generator=g_kv).to(
-                device, torch.bfloat16
+                device, kv_dtype
             )
 
         kv_caches = [
@@ -771,7 +806,7 @@ def _worker(
             return [
                 ErgoFront(
                     positions=positions[i],
-                    q=torch.empty(rows, ATTN, dtype=torch.bfloat16, device=device),
+                    q=torch.empty(rows, ATTN, dtype=kv_dtype, device=device),
                     k=torch.empty(rows, HEAD_DIM, dtype=torch.bfloat16, device=device),
                     v=torch.empty(rows, HEAD_DIM, dtype=torch.bfloat16, device=device),
                     cache=kv_caches[i] if kv else None,
@@ -902,6 +937,11 @@ def _worker(
         h_in = h0[:, own].contiguous().to(device)
         h_whole = h0
         for i, (step, lay) in enumerate(LAUNCHES):
+            before = (
+                (kv_caches[i].k_cache.clone(), kv_caches[i].v_cache.clone())
+                if fp8_kv
+                else None
+            )
             launch(i, h_in, hs[i], ys[i])
             torch.cuda.synchronize()
             dist.barrier()
@@ -923,7 +963,11 @@ def _worker(
             )
             if fold:
                 _check_front(nxt, weights[1 - lay], table, positions[i], front_out[i])
-            if kv:
+            if fp8_kv:
+                _check_fp8_front(
+                    nxt, weights[1 - lay], table, positions[i], front_out[i], before
+                )
+            elif kv:
                 # The next layer's K/V rows in its cache slots, bit for bit
                 # what store_prepared would write (the folded k and v).
                 c = kv_caches[i]
@@ -956,8 +1000,10 @@ def _worker(
             assert torch.equal(hb[i], hs[i]), f"launch {i}: h_out back to back"
             if fold:
                 for name in ("q", "k", "v"):
+                    # As bytes: the query may be FP8.
                     assert torch.equal(
-                        getattr(front_back[i], name), getattr(front_out[i], name)
+                        getattr(front_back[i], name).view(torch.uint8),
+                        getattr(front_out[i], name).view(torch.uint8),
                     ), f"launch {i}: folded {name} back to back"
             else:
                 assert torch.equal(yb[i], ys[i]), f"launch {i}: a_out back to back"
@@ -1194,6 +1240,31 @@ def test_in_launch_experts_with_a_rank_without_routes():
     ],
 )
 def test_served_layer_writes_the_next_layers_kv_on_8_ranks(
+    rows: int, chain: int, mode: str
+):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(
+        _worker,
+        args=(_port(), rows, chain, None, mode, "tiles"),
+        nprocs=WORLD,
+        join=True,
+    )
+
+
+# Under a unit-scale FP8 cache (R9-H045): the served fold writes the FP8
+# query and K/V rows the regular path's prologue writes, with the experts in
+# the split's launches and in the fused launch.
+@pytest.mark.parametrize(
+    "rows,chain,mode",
+    [
+        (7, 7, "served_fold_kv_fp8"),
+        (14, 7, "served_fold_kv_fp8"),
+        (7, 7, "served_xfold_kv_fp8"),
+        (14, 7, "served_xfold_kv_fp8"),
+    ],
+)
+def test_served_layer_folds_under_an_fp8_cache_on_8_ranks(
     rows: int, chain: int, mode: str
 ):
     if torch.cuda.device_count() < WORLD:

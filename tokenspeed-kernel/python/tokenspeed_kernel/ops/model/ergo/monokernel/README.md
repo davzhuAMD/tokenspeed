@@ -30,10 +30,12 @@ at the rows in `FusedDecodeLayer.front_rows`: on gfx950 5-16, where the
 regular projection's decode GEMM splits K eight ways. The launch then writes
 no `a_out`; the next layer writes k and v to its cache with
 `PagedAttention.store_prepared` and attends. With `ErgoFront.cache` (that
-layer's `PagedAttention.write_target`, a native BF16 cache) the launch also
-writes k and v into their cache slots, and the next layer attends without
-`store_prepared` (`--ergo-monokernel-kv-write`). The runtime folds only while
-attention reads BF16 queries (the launch rounds q to BF16 once).
+layer's `PagedAttention.write_target`, a native BF16 or unit-scale FP8 cache)
+the launch also writes k and v into their cache slots, and the next layer
+attends without `store_prepared` (`--ergo-monokernel-kv-write`). The launch
+rounds q, k and v once to the dtype each is read in, as the prologue's store
+does, so the runtime folds while attention reads BF16 queries, or FP8
+queries over an FP8 cache the launch writes (`front_folds`).
 
 The caller owns the values that every launch of a step shares:
 
