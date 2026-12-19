@@ -41,7 +41,13 @@ A round times ``regular, folded, split, split, folded, regular``; each figure
 is the median replay per layer of ``REPLAYS`` replays, max over the ranks. The
 delta of a round is the mean of its two folded figures minus the mean of its
 two regular ones. Before timing, one eager pass of each arm must leave the
-same query and K/V cache rows, bit for bit.
+same query and K/V cache rows, bit for bit. After the timed replays one replay
+of each must leave them again. ``--stress N`` then runs N rounds that each
+move every row's routing to another row (a seeded permutation of the rows'
+one-hot inputs, the same on every rank) and replay the regular and the
+folded graph ``--stress-replays`` times back to back (the tags advancing,
+the ranks drifting apart between replays); after each round both must hold
+the same bits.
 
 ``--routing FILE`` routes each launch's rows as a recorded production step
 and layer did (``layer_bench``). The GPUs must be otherwise idle.
@@ -114,7 +120,15 @@ def _median_us(graph: torch.cuda.CUDAGraph) -> float:
 
 
 def _worker(
-    me: int, port: int, rows_list, routing, rounds: int, scale_layout: str, results
+    me: int,
+    port: int,
+    rows_list,
+    routing,
+    rounds: int,
+    scale_layout: str,
+    stress: int,
+    stress_replays: int,
+    results,
 ) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
@@ -312,11 +326,11 @@ def _worker(
             forward("split", False)
             torch.cuda.synchronize()
             dist.barrier()
-            graphs = {}
+            graphs, graph_queries = {}, {}
             for arm in ARMS:
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
-                    forward(arm, False)
+                    graph_queries[arm] = forward(arm, False)
                 graphs[arm] = graph
             torch.cuda.synchronize()
             dist.barrier()
@@ -324,16 +338,52 @@ def _worker(
             for _ in range(rounds):
                 for arm in ORDER:
                     times.append(_median_us(graphs[arm]))
+
+            def replayed_bits(times_each: int) -> tuple[list, list]:
+                """Replay the regular, then the folded graph ``times_each``
+                times back to back; each one's queries and K/V rows."""
+                out = []
+                for arm in ("regular", "folded"):
+                    for _ in range(times_each):
+                        graphs[arm].replay()
+                    torch.cuda.synchronize()
+                    out.append(written(graph_queries[arm]))
+                dist.barrier()
+                return out[0], out[1]
+
+            regular, folded = replayed_bits(1)
+            replayed = all(torch.equal(a, b) for a, b in zip(regular, want)) and all(
+                torch.equal(a, b) for a, b in zip(folded, want)
+            )
+            stressed = 0
+            base = [h.clone() for h in hs]
+            for k in range(stress):
+                perm = torch.randperm(
+                    rows, generator=torch.Generator().manual_seed(rows * 1000 + k)
+                ).to(device)
+                for h, b in zip(hs, base):
+                    h.copy_(b[perm])
+                regular, folded = replayed_bits(stress_replays)
+                stressed += int(
+                    not all(torch.equal(a, b) for a, b in zip(regular, folded))
+                )
+            for h, b in zip(hs, base):
+                h.copy_(b)
             gathered = [
                 torch.empty(len(times), dtype=torch.float64) for _ in range(WORLD)
             ]
             dist.all_gather(gathered, torch.tensor(times, dtype=torch.float64))
-            ok = [torch.empty(1, dtype=torch.int32) for _ in range(WORLD)]
-            dist.all_gather(ok, torch.tensor([int(bits)], dtype=torch.int32))
+            ok = [torch.empty(3, dtype=torch.int32) for _ in range(WORLD)]
+            dist.all_gather(
+                ok,
+                torch.tensor([int(bits), int(replayed), stressed], dtype=torch.int32),
+            )
             if me == 0:
                 results[rows] = (
                     torch.stack(gathered).max(dim=0).values.tolist(),
-                    all(int(o) for o in ok),
+                    all(int(o[0]) for o in ok),
+                    all(int(o[1]) for o in ok),
+                    max(int(o[2]) for o in ok),
                 )
             del graphs
     finally:
@@ -346,7 +396,16 @@ def _port() -> int:
         return sock.getsockname()[1]
 
 
-def _report(rows: int, routing: str, times: list[float], bits: bool) -> None:
+def _report(
+    rows: int,
+    routing: str,
+    times: list[float],
+    bits: bool,
+    replayed: bool,
+    stressed: int,
+    stress: int,
+    stress_replays: int,
+) -> None:
     """Print one row count's figures (``times``: the max over the ranks of
     every measurement, in ``ORDER`` per round)."""
     per = len(ORDER)
@@ -370,7 +429,10 @@ def _report(rows: int, routing: str, times: list[float], bits: bool) -> None:
         f"{min(delta):+.2f} .. {max(delta):+.2f}), ratio "
         f"{statistics.median(ratio):.4f} ({min(ratio):.4f} .. {max(ratio):.4f}); "
         f"front cost over the split: regular {med['regular'] - med['split']:.2f} "
-        f"us, folded {med['folded'] - med['split']:.2f} us; bits equal: {bits}",
+        f"us, folded {med['folded'] - med['split']:.2f} us; bits equal: {bits}, "
+        f"after the timed replays: {replayed}, stress {stress} rounds x "
+        f"{stress_replays} replays an arm: {stressed} rounds with differing bits "
+        f"(max over ranks)",
         flush=True,
     )
 
@@ -385,6 +447,18 @@ def main() -> None:
         required=True,
         choices=("rows", "tiles"),
         help="the experts' scale order (serving: tiles with --ergo-expert-scale-tiles)",
+    )
+    parser.add_argument(
+        "--stress",
+        type=int,
+        default=0,
+        help="rounds of row-permuted routing after the timing (0: none)",
+    )
+    parser.add_argument(
+        "--stress-replays",
+        type=int,
+        default=25,
+        help="back-to-back graph replays an arm in a stress round",
     )
     parser.add_argument("rows", type=int, nargs="*", default=[7, 14])
     args = parser.parse_args()
@@ -405,14 +479,25 @@ def main() -> None:
                 args.routing,
                 args.rounds,
                 args.scale_layout,
+                args.stress,
+                args.stress_replays,
                 results,
             ),
             nprocs=WORLD,
             join=True,
         )
         for rows in args.rows:
-            times, bits = results[rows]
-            _report(rows, routing, times, bits)
+            times, bits, replayed, stressed = results[rows]
+            _report(
+                rows,
+                routing,
+                times,
+                bits,
+                replayed,
+                stressed,
+                args.stress,
+                args.stress_replays,
+            )
 
 
 if __name__ == "__main__":
