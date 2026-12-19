@@ -302,8 +302,9 @@ class IrisDSparkWalk:
 
     @staticmethod
     def supported(world_size: int) -> bool:
-        """Whether the kernel serves a group of ``world_size`` ranks."""
-        return current_platform().is_cdna4 and 2 <= world_size <= 8
+        """Whether the kernel serves a group of ``world_size`` ranks: a
+        power of two up to 8, as the poll spans the group with one range."""
+        return current_platform().is_cdna4 and world_size in (2, 4, 8)
 
     @staticmethod
     def heap_bytes(rounds: int, world_size: int) -> int:
