@@ -88,12 +88,17 @@ _SHORT_WINDOW_PAGES = 16
 # split grid instead, as full attention does: up to _FULL_DECODE_MAX_SPLITS
 # splits of at least _LONG_WINDOW_SPLIT_PAGES window pages, merged by the
 # reduce kernel, one wave per query row and head, and about one work-group per
-# CU: at 64 splits a work-group pipelines its pages through 128 KB of LDS, so
-# two cannot share a CU (8 requests at 64K: 48.6 us with 64 splits, 38.4 us
-# with 32, MI350X). The count is a power of two, so batch sizes share a few
-# compiled variants. The drafter's attention at 64K: 79.1 -> 19.4 us.
+# CU (8 requests at 64K: 48.6 us with 64 splits, 38.4 us with 32, MI350X). The
+# count is a power of two, so batch sizes share a few compiled variants. With
+# no other work-group on its CU, each streams its split _LONG_WINDOW_STAGES
+# deep at every split count. The drafter's attention at 64K: 79.1 -> 17.9 us.
 _LONG_WINDOW_PAGES = 64
 _LONG_WINDOW_SPLIT_PAGES = 8
+# Pipeline depth of the long-window split grid: two stages beat four and one
+# at every split count (MI350X, 64K: 17.9 vs 19.5 us at 1 request and 64
+# splits, 52.6 vs 53.8 vs 67.0 us at 12 requests and 16 splits, 190 vs 192 vs
+# 235 us at 48 requests and 4 splits), with the same bits.
+_LONG_WINDOW_STAGES = 2
 _SLIDING_SPLIT_COUNTERS: dict[tuple[int, int, int, int], torch.Tensor] = {}
 
 
@@ -1847,6 +1852,28 @@ def _sliding_split_counters(
     return counters
 
 
+def _pipeline_stages(
+    num_stages: int,
+    page_size: int,
+    head_dim: int,
+    element_size: int,
+    num_warps: int,
+) -> int:
+    """num_stages when a work-group's prefetched K/V pages fit the vmcnt
+    counter and the LDS, else 1 (single-buffered)."""
+    # The waves of a work-group share the copies of one KV head's K and V page
+    # tiles, 16 bytes per lane per buffer_load_dwordx4.
+    copies_per_page = 2 * page_size * head_dim * element_size // (64 * 16 * num_warps)
+    if (num_stages - 1) * copies_per_page > _GFX950_MAX_VMCNT:
+        return 1
+    # Head dim 256 pages fill the LDS with fewer buffers than the pipeline
+    # holds (one K and one V page per stage).
+    page_bytes = page_size * head_dim * element_size
+    if num_stages * 2 * page_bytes > _GFX950_LDS_BYTES:
+        return 1
+    return num_stages
+
+
 def _full_decode_stages(
     num_kv_splits: int,
     page_size: int,
@@ -1863,17 +1890,30 @@ def _full_decode_stages(
     """
     if num_kv_splits < _FULL_DECODE_MAX_SPLITS:
         return 1
-    # The waves of a work-group share the copies of one KV head's K and V page
-    # tiles, 16 bytes per lane per buffer_load_dwordx4.
-    copies_per_page = 2 * page_size * head_dim * element_size // (64 * 16 * num_warps)
-    if (_FULL_DECODE_STAGES - 1) * copies_per_page > _GFX950_MAX_VMCNT:
-        return 1
-    # Head dim 256 pages fill the LDS with fewer buffers than the pipeline
-    # holds (one K and one V page per stage).
-    page_bytes = page_size * head_dim * element_size
-    if _FULL_DECODE_STAGES * 2 * page_bytes > _GFX950_LDS_BYTES:
-        return 1
-    return _FULL_DECODE_STAGES
+    return _pipeline_stages(
+        _FULL_DECODE_STAGES, page_size, head_dim, element_size, num_warps
+    )
+
+
+def _split_grid_stages(
+    is_sliding: bool,
+    num_kv_splits: int,
+    page_size: int,
+    head_dim: int,
+    element_size: int,
+    num_warps: int,
+) -> int:
+    """K/V page load stages of a split-grid work-group: full attention's
+    _full_decode_stages, while a long sliding window, whose splits hold about
+    one work-group per CU at every request count, pipelines
+    _LONG_WINDOW_STAGES deep at every split count."""
+    if is_sliding:
+        return _pipeline_stages(
+            _LONG_WINDOW_STAGES, page_size, head_dim, element_size, num_warps
+        )
+    return _full_decode_stages(
+        num_kv_splits, page_size, head_dim, element_size, num_warps
+    )
 
 
 def _num_requests(q: torch.Tensor, max_seqlen_q: int, kernel: str) -> int:
@@ -1982,7 +2022,8 @@ def get_config(
             else (
                 _SLIDING_DECODE_STAGES
                 if is_sliding and not long_window
-                else _full_decode_stages(
+                else _split_grid_stages(
+                    is_sliding,
                     num_kv_splits,
                     page_size,
                     head_dim,
@@ -2120,7 +2161,8 @@ def launch_gluon_mha_decode_gfx950(
             num_stages=(
                 config.num_stages
                 if config.last_split_merges
-                else _full_decode_stages(
+                else _split_grid_stages(
+                    config.is_sliding,
                     num_kv_splits,
                     config.page_size,
                     config.head_dim,

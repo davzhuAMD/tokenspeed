@@ -3119,10 +3119,11 @@ most 64 and at least 8 window pages a split (for the drafter's 7 x 8 rows over
 one KV head: 64 splits up to 4 requests, 32 up to 8, 16 up to 16, 8 up to 32,
 4 up to 64). It follows the static window and the request count, so a captured
 graph compiles one variant per bucket. More splits merge the partials in
-another order, which changes the drafter's bits, hence the opt-in. Stages
-follow full attention's rule: four deep at 64 splits, single-buffered below.
-On MI350X the drafter layer at 64K and one request takes 19.4 us instead of
-79.1 us.
+another order, which changes the drafter's bits, hence the opt-in. With
+about one workgroup per CU, no other waves cover a workgroup's page loads, so
+it streams its split two deep at every split count: two stages beat four and
+one at every request count measured, with the same bits. On MI350X the drafter
+layer at 64K and one request takes 17.9 us instead of 79.1 us.
 
 Every split stores its partial and LSE (-inf for rows without keys in it), so
 the reduce does not read cache lengths.
