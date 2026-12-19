@@ -97,13 +97,18 @@ def stages(router_base: int, topk_base: int, rows: int) -> tuple[Stage, ...]:
 
 
 @gluon.jit
-def load_xin_slice(mb, s, R: gl.constexpr):
-    """Rows ``0 .. R - 1`` of FFN-input values ``1024 s .. 1024 s + 1023``
-    (rank ``s``'s owned columns) from ``xin``, into LDS for ``bf16.gemv``.
+def load_published_slice(
+    mb, WORDS: gl.constexpr, FLAGS: gl.constexpr, s, R: gl.constexpr
+):
+    """Rows ``0 .. R - 1`` of values ``1024 s .. 1024 s + 1023`` (rank
+    ``s``'s owned columns) of whole BF16 rows that every owner publishes as
+    plain words in ``WORDS`` with a flag a boundary task in ``FLAGS``
+    (``[rank][task]``: the attention boundary's ``xin`` / ``xflag``, the FFN
+    boundary's ``xnext`` / ``nflag``), into LDS for ``bf16.gemv``.
 
     It first waits for the ``XIN_TASKS`` flags that rank ``s``'s boundary
-    tasks raise in ``xflag`` for every row (``[rank][task]``), then reads the
-    plain words (``bf16.load_local_word_rows``).
+    tasks raise for every row, then reads the plain words
+    (``bf16.load_local_word_rows``).
     """
     gl.static_assert(SLICE_K == OWNED)  # K slice s is rank s's owned columns
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
@@ -112,9 +117,17 @@ def load_xin_slice(mb, s, R: gl.constexpr):
     flag = (
         mb.row_offset(gl.minimum(n // XIN_TASKS, R - 1)) + s * XIN_TASKS + n % XIN_TASKS
     )
-    mb.poll_flags("xflag", flag)
+    mb.poll_flags(FLAGS, flag)
     gl.barrier()
-    return bf16.load_local_word_rows(mb, "xin", s * SLICE_K, SLICE_K, R)
+    return bf16.load_local_word_rows(mb, WORDS, s * SLICE_K, SLICE_K, R)
+
+
+@gluon.jit
+def load_xin_slice(mb, s, R: gl.constexpr):
+    """Rows ``0 .. R - 1`` of FFN-input values ``1024 s .. 1024 s + 1023``
+    from ``xin`` (:func:`load_published_slice` of the attention boundary's
+    regions)."""
+    return load_published_slice(mb, "xin", "xflag", s, R)
 
 
 @gluon.jit
@@ -228,6 +241,7 @@ def topk_stage(mb, task, bias, scaling, STAGE: gl.constexpr):
 
 __all__ = [
     "ROUTER_TASKS",
+    "load_published_slice",
     "load_xin_slice",
     "regions",
     "router_stage",

@@ -24,7 +24,7 @@ rules for writing a stage.
 |---|---|---|
 | `layer_plan` | `launch_gluon_ergo_layer_gfx950` | The whole half in one launch, the experts included. |
 | `front_plan` | `launch_gluon_ergo_layer_front_gfx950` | The split's front: o_proj through the shared expert's up projection, then the FFN input and the top-8 copied out (`handoff.py`). |
-| `back_plan` | `launch_gluon_ergo_layer_back_gfx950` | The split's back: the shared down projection, this rank's routed local sum of the regular experts' routes put to its owners, the FFN boundary. |
+| `back_plan` | `launch_gluon_ergo_layer_back_gfx950` | The split's back: the shared down projection, this rank's routed local sum of the regular experts' routes put to its owners, the FFN boundary; then `a_out`, or with `fold_front` the next layer's attention front (`front.py`). |
 
 Serving runs the split: `tokenspeed_kernel/ops/model/ergo/monokernel/`
 registers `prepare_ergo_layer`, `ergo_layer_compile` and `ergo_layer_decode`.
@@ -54,6 +54,7 @@ In plan order; each module's docstring gives the details.
 | eup, edown, ecomb | `experts` | The rank's 32 EP8 experts: up GEMV + ReLU², down GEMV, per-expert norm, weighted FP32 sum to each owner's `red2` (kind 1). A rank with no local route puts zeros. |
 | fb1, fb2, fb3 | `ffn_boundary` | AR2/AR3 in rank order, the shared norm, the post-FFN norm, the gated residual (`h_out`) and the next layer's input norm (two exchanges of partial sums); the next input as words + flags in every rank's `xnext` / `nflag`. |
 | xout | `ffn_boundary` | Copy every owner's part of the next input into `a_out` once its flags are up. |
+| qkv, heads | `front` | Instead of xout, at 5-16 rows: the next layer's QKV projection over owner `s`'s K slice of `xnext` (task `8 h + s`, one MFMA chain, one split of the regular decode GEMM), then each head's split-order sum, its per-head norm and RoPE as the prologue runs them, into `q` / `k` / `v`. |
 | xcopy, rcopy, rsum | `handoff` | The split's hand-offs: the FFN input and the top-8 out to tensors (front); the routed local sum of the regular experts' routes (`expert_norm_combine`'s, bit for bit) into the owners' `red2` kind 1 (back). |
 
 `red` and `red2` are declared once in the plan. Every value passes from stage
@@ -77,7 +78,13 @@ each thread's registers, so it runs once per level, not once per register.
   attention output of the rank's 8 heads (`z`, BF16 `[rows, 1024]`) and its
   owned FP32 residual (`h`, `[rows, 1024]`). It writes the owned FP32
   residual after the layer (`h_out`) and the next layer's whole BF16 input
-  (`a_out`, `[rows, 8192]`), normed with the next layer's input gain.
+  (`a_out`, `[rows, 8192]`), normed with the next layer's input gain. A back
+  launch that folds the next layer's front writes that layer's BF16 `q`
+  (`[rows, 1024]`), `k` and `v` (`[rows, 128]`) instead of `a_out`
+  (`FrontOutputs`; its weights in `LayerWeights.front`, `pack_front`). It
+  folds only at `FRONT_FOLD_ROWS` (5-16), where the regular QKV GEMM
+  (`gluon_mm_a16w16_medium_gfx950`) splits K eight ways in 1024-wide
+  slices, so q, k and v are its and the prologue's bits.
 - The mailbox tag is `step * 64 + layer + 1`. The peer regions' copy is
   `layer & 1`. Layers 1 to 62 launch every step (an even count), so the copy
   alternates from one launch to the next, across steps too.
@@ -118,4 +125,9 @@ with the most local routes.
   cold weights. `--routing FILE --sample k` replays recorded production
   routing; `--from-rows N` takes the first rows of recorded steps of `N`
   rows. `split_trace.py` prints the split's stage timeline from the
-  launches' trace stamps.
+  launches' trace stamps. `front_bench.py` times the split followed by the
+  next layer's regular front (the QKV GEMM and the prologue) against the
+  folded one (the prologue's K/V write only), in ABBA rounds.
+- `test_ergo_front_gfx950.py` runs the qkv and heads stages on one GPU
+  against `mm` and `qk_norm_rope` with `torch.equal`; the 8-rank file
+  checks the folded front of the split and the served op.

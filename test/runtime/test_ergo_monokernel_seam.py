@@ -60,6 +60,8 @@ from tokenspeed.runtime.models.ergo_monokernel import (  # noqa: E402
     OTHER_SHAPES,
     RowGate,
     enable_decode_monokernels,
+    front_attention,
+    front_tensors,
     model_reasons,
     row_gate,
     takes_monokernels,
@@ -274,3 +276,51 @@ def test_a_model_the_kernels_cannot_pack_fails_startup() -> None:
         assert re.search(re.escape(reason) + r": layers 1, 2\b", message), message
     assert BOUNDARY_LAYER not in message
     assert all(layer.fused is None for layer in model.model.layers)
+
+
+def test_a_launch_folds_the_next_layers_front_unless_it_is_a_boundary() -> None:
+    """Layer i's launch takes layer i + 1's attention front (its wqkv shard,
+    per-head norm gains and RoPE table, None on a layer without RoPE) when
+    layer i + 1 launches too; the launch before the last layer folds none."""
+    model = _tiny_model().model
+    last = len(model.layers) - 1
+    for index in range(1, last):
+        front = front_tensors(model, index)
+        if index + 1 == last:
+            assert front is None, index
+            continue
+        attention = model.layers[index + 1].attention
+        assert front["qkv"] is attention.wqkv.weight
+        assert front["q_norm"] is attention.q_norm.weight
+        assert front["k_norm"] is attention.k_norm.weight
+        rotary = attention.attn.rotary_emb
+        if rotary is None:
+            assert front["cos_sin"] is None and front["neox"] is False
+        else:
+            assert front["cos_sin"] is rotary.cos_sin_cache
+            assert front["neox"] is rotary.is_neox_style
+
+
+def test_a_launch_folds_by_the_next_layers_attention() -> None:
+    """Whether a launch folds the next layer's front depends on the query
+    dtype of that layer's attention, which may differ from its own (a
+    sliding layer before a global one): the state keeps the next layer's
+    attention of every layer packed with its front, and of no other."""
+    from tokenspeed_kernel.ops.model.ergo.monokernel import FusedDecodeLayer
+
+    model = _tiny_model().model
+
+    def packed(front_rows: frozenset[int]) -> FusedDecodeLayer:
+        return FusedDecodeLayer(
+            decode=None,
+            allocate_buffers=None,
+            weights=None,
+            scratch_pairs=0,
+            front_rows=front_rows,
+        )
+
+    fused = {1: packed(frozenset(range(5, 15))), 2: packed(frozenset())}
+    attention = front_attention(model, fused)
+    assert list(attention) == [1]
+    assert attention[1] is model.layers[2].attention.attn
+    assert attention[1] is not model.layers[1].attention.attn

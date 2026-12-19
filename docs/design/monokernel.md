@@ -82,6 +82,17 @@ regular code, and how the peer copies alternate when a step's count of
 launches is odd (the regular layers' collectives between the last launch of
 a step and the first of the next keep the ranks within one launch).
 
+A launch may end with the next layer's attention front instead of the next
+layer's input: that layer's q, k and v after its QKV projection, per-head
+norm and RoPE, when the next layer launches too and the launch reproduces
+those bits at the step's rows. The next layer then writes k and v to its
+cache with `PagedAttention.store_prepared`, so the prologue stays the one
+cache writer ([`attention-prologue.md`](attention-prologue.md)), and attends
+instead of projecting its input. The fold is a parameter of the same launch,
+decided per forward from the rows and the attention backend's query dtype,
+and the next layer takes the front from the state the folding launch set
+(Ergo's kernel README gives its rows).
+
 **Same caches, same layouts.** A monokernel reads and writes the KV cache,
 the recurrent state pages, and the other per-request caches exactly as the
 regular decode path does. Prefill, the regular decode path, and the monokernel

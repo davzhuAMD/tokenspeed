@@ -70,6 +70,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import (
     attn_boundary,
     experts,
     ffn_boundary,
+    front,
     handoff,
     oproj,
     route,
@@ -79,9 +80,12 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.dims import (
     ATTN,
     EXPERT_INTER,
     EXPERTS,
+    HEAD_DIM,
     HIDDEN,
+    KV_HEADS,
     LOCAL_EXPERTS,
     OWNED,
+    Q_HEADS,
     TOP_K,
     WORLD,
 )
@@ -136,7 +140,21 @@ BASES = {
     "rsum": 0,
     # The split's back launch: shd's 128 tasks past rsum's.
     "shd": 128,
+    # The next layer's front in the back launch: the qkv tasks on CTAs
+    # 48-127, which at 7-14 rows hold only rsum tasks (or none) before them,
+    # so their weights stream from the launch's start; the heads past fb's
+    # CTAs.
+    "qkv": 48,
+    "heads": 240,
 }
+
+# The row counts whose back launch may fold the next layer's front: those
+# whose regular QKV GEMM (gluon_mm_a16w16_medium_gfx950, the [1280, 8192]
+# decode configs in gemm/fp16/mm.py) splits K eight ways in 1024-wide
+# slices, one MFMA chain each, so the folded q, k and v are its bits. At 1-4
+# rows another GEMM serves the projection; at 17-32 rows the decode config
+# splits K four ways.
+FRONT_FOLD_ROWS = frozenset(range(5, 17))
 
 
 # The split's two plans lay the scratch out alike: the back launch reads
@@ -156,6 +174,7 @@ def _regions(check_parity: bool, experts_stages: bool) -> tuple[tuple[str, int],
         + tuple(r for r in shared.regions() if r[0] != "red2")
         + expert_regions
         + ffn_boundary.regions()
+        + front.regions()
         + ((("parity", 1),) if check_parity else ())
     )
 
@@ -280,6 +299,7 @@ def back_plan(
     rows: int,
     chain: int,
     check_parity: bool,
+    fold_front: bool,
     poll_check: int = DEFAULT_POLL_CHECK,
     poll_timeout_shift: int = DEFAULT_POLL_TIMEOUT_SHIFT,
 ) -> Plan:
@@ -288,11 +308,26 @@ def back_plan(
     then the FFN boundary. It reads
     the front launch's ``red2`` kind 0 and ``hp``. ``check_parity`` lays the
     scratch out as the front plan does (the back launch shares the front
-    launch's peer copy and checks no parity itself)."""
+    launch's peer copy and checks no parity itself).
+
+    ``fold_front``: the launch ends with the next layer's attention front
+    (:mod:`front`) instead of copying the next input to ``a_out`` (xout);
+    only at :data:`FRONT_FOLD_ROWS`."""
+    if fold_front and rows not in FRONT_FOLD_ROWS:
+        raise ValueError(
+            f"the back launch folds the next layer's front at "
+            f"{min(FRONT_FOLD_ROWS)}-{max(FRONT_FOLD_ROWS)} rows, not {rows}"
+        )
+    tail = (
+        front.stages(BASES["qkv"], BASES["heads"])
+        if fold_front
+        else ffn_boundary.xout_stages(BASES["xout"], rows, _blocks(rows))
+    )
     stages = (
         shared.down_stages(BASES["shd"])
         + handoff.back_stages(BASES["rsum"], rows)
-        + _back_stages(rows)
+        + ffn_boundary.stages({"fb": BASES["fb"]}, rows, _blocks(rows))
+        + tail
     )
     return _plan(
         stages,
@@ -321,12 +356,15 @@ def gluon_ergo_layer_gfx950(
     expert_ops,
     ffn_ops,
     split_ops,
+    front_ops,
     trace_buf,
     stuck_rec,
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
     CHECK_PARITY: gl.constexpr,
     EXPERT_SCALE_TILES: gl.constexpr,
+    FRONT_ROPE: gl.constexpr,
+    FRONT_NEOX: gl.constexpr,
 ):
     """The post-attention half of one decode step of one layer on rank
     ``RANK``, or the part of it in ``PLAN``: the whole half
@@ -347,6 +385,9 @@ def gluon_ergo_layer_gfx950(
     ``split_ops``: the split's hand-offs (``x_out``, ``topk_ids``,
     ``topk_weights``, ``routes``, ``sorted_routes``, ``expert_starts``,
     ``tile_ends``; :mod:`handoff`).
+    ``front_ops``: the next layer's front (:func:`front.heads_stage`), read
+    when ``PLAN`` has its stages; ``FRONT_ROPE`` and ``FRONT_NEOX``: the next
+    layer's rotation.
     ``code_offset``, ``code_quads``: this binary's ``code_warm.text_range``.
 
     A stage of more tasks than CTAs (rsum past 32 rows) runs in rounds: a CTA
@@ -458,7 +499,7 @@ def gluon_ergo_layer_gfx950(
                 "rsum",
             )
     if schedule.has_stage(PLAN, "fb1"):
-        h_out, shared_gain, post_gain2, branch_coef2, stream_coef2, next_gain, a_out = (
+        h_out, shared_gain, post_gain2, branch_coef2, stream_coef2, next_gain, _ = (
             ffn_ops
         )
         task, active = schedule.stage_task(PLAN, "fb1")
@@ -474,6 +515,15 @@ def gluon_ergo_layer_gfx950(
                 next_gain,
                 RANK,
             )
+    if schedule.has_stage(PLAN, "qkv"):
+        task, active = schedule.stage_task(PLAN, "qkv")
+        if active:
+            front.qkv_stage(mb, task, front_ops[0], "qkv")
+        task, active = schedule.stage_task(PLAN, "heads")
+        if active:
+            front.heads_stage(mb, task, front_ops, FRONT_ROPE, FRONT_NEOX)
+    if schedule.has_stage(PLAN, "xout"):
+        a_out = ffn_ops[6]
         task, active = schedule.stage_task(PLAN, "xout")
         if active:
             ffn_boundary.xout_stage(mb, task, a_out, "xout")
@@ -481,10 +531,87 @@ def gluon_ergo_layer_gfx950(
 
 
 @dataclass(frozen=True)
+class FrontWeights:
+    """The next layer's attention front that a back launch folds
+    (:func:`pack_front`), on one rank.
+
+    Attributes:
+        qkv: The next layer's ``wqkv`` shard, BF16 ``[1280, 8192]`` in
+            ``weights.bf16_tiles`` order.
+        q_norm, k_norm: Its per-head RMSNorm gains ``[128]``.
+        cos_sin: Its FP32 RoPE table ``[positions, 128]`` (cosines, then
+            sines), or None for a layer without RoPE.
+        neox: The table rotates NeoX halves, not GPT-J pairs.
+    """
+
+    qkv: torch.Tensor
+    q_norm: torch.Tensor
+    k_norm: torch.Tensor
+    cos_sin: torch.Tensor | None
+    neox: bool
+
+
+@dataclass(frozen=True)
+class FrontOutputs:
+    """Where a folding back launch puts the next layer's attention inputs:
+    the rows' ``positions`` and BF16 ``q`` ``[rows, 1024]``, ``k`` and ``v``
+    ``[rows, 128]``, which the next layer's ``store_prepared`` takes."""
+
+    positions: torch.Tensor
+    q: torch.Tensor
+    k: torch.Tensor
+    v: torch.Tensor
+
+
+def pack_front(
+    *,
+    qkv: torch.Tensor,
+    q_norm: torch.Tensor,
+    k_norm: torch.Tensor,
+    cos_sin: torch.Tensor | None,
+    neox: bool,
+) -> FrontWeights:
+    """Pack the next layer's attention front from its regular tensors.
+
+    Args:
+        qkv: BF16 ``[1280, 8192]``, the next layer's rank shard of ``wqkv``
+            (8 query heads, then the key and the value head).
+        q_norm, k_norm: Its per-head RMSNorm gains ``[128]`` (Ergo's norms
+            take no weight offset, eps 1e-12).
+        cos_sin: Its FP32 ``[positions, 128]`` RoPE table, or None.
+        neox: The rotation pairs NeoX halves instead of GPT-J pairs.
+    """
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import bf16_tiles
+
+    rows = (int(Q_HEADS) + 2 * int(KV_HEADS)) * int(HEAD_DIM)
+    if qkv.dtype != torch.bfloat16 or qkv.shape != (rows, int(HIDDEN)):
+        raise ValueError(f"qkv: BF16 [{rows}, {int(HIDDEN)}]")
+    for name, t in (("q_norm", q_norm), ("k_norm", k_norm)):
+        if t.shape != (int(HEAD_DIM),) or not t.is_contiguous():
+            raise ValueError(f"{name}: contiguous [{int(HEAD_DIM)}]")
+    if cos_sin is not None and (
+        cos_sin.dtype != torch.float32
+        or cos_sin.ndim != 2
+        or cos_sin.shape[1] != int(HEAD_DIM)
+        or cos_sin.stride(1) != 1
+    ):
+        raise ValueError(f"cos_sin: FP32 [positions, {int(HEAD_DIM)}], rows contiguous")
+    return FrontWeights(
+        qkv=bf16_tiles(qkv),
+        q_norm=q_norm,
+        k_norm=k_norm,
+        cos_sin=cos_sin,
+        neox=neox,
+    )
+
+
+@dataclass(frozen=True)
 class LayerWeights:
     """One layer's operands on one rank, packed once after loading
     (:func:`pack_layer`). Gains and gate coefficients hold the rank's owned
-    columns, FP32 ``[1024]``."""
+    columns, FP32 ``[1024]``. ``front`` is the next layer's attention front
+    when the layer's back launch may fold it (:func:`pack_front`), else
+    None."""
 
     rank: int
     oproj: torch.Tensor
@@ -503,6 +630,7 @@ class LayerWeights:
     post_ffn_gain: torch.Tensor
     ffn_branch: torch.Tensor
     ffn_stream: torch.Tensor
+    front: FrontWeights | None
 
 
 def _owned(rank: int, t: torch.Tensor, name: str) -> torch.Tensor:
@@ -535,6 +663,7 @@ def pack_layer(
     post_ffn_gain: torch.Tensor,
     ffn_branch: torch.Tensor,
     ffn_stream: torch.Tensor,
+    front: FrontWeights | None,
 ) -> LayerWeights:
     """Pack one layer of rank ``rank`` from the regular path's tensors.
 
@@ -562,6 +691,8 @@ def pack_layer(
             what the regular path passes to ``rms_norm_gated_residual`` at
             the FFN boundary (shared-norm gain, post-FFN gain, the gate's
             coefficients).
+        front: The next layer's attention front (:func:`pack_front`) when
+            the next layer launches too, else None.
     """
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import bf16_tiles
 
@@ -615,6 +746,7 @@ def pack_layer(
         post_ffn_gain=_owned(rank, post_ffn_gain, "post_ffn_gain"),
         ffn_branch=_owned(rank, ffn_branch, "ffn_branch"),
         ffn_stream=_owned(rank, ffn_stream, "ffn_stream"),
+        front=front,
     )
 
 
@@ -623,12 +755,51 @@ def _check(name: str, t: torch.Tensor, dtype: torch.dtype, shape: tuple) -> None
         raise ValueError(f"{name}: contiguous {dtype} {list(shape)}")
 
 
+def _front_ops(
+    w: LayerWeights, outputs: FrontOutputs | None
+) -> tuple[tuple, bool, bool]:
+    """The kernel's ``front_ops`` bundle and its ``FRONT_ROPE`` and
+    ``FRONT_NEOX`` for a back launch that folds the next layer's front into
+    ``outputs``, or placeholders (not read) without ``outputs``."""
+    if outputs is None:
+        g = w.post_attn_gain
+        return (w.oproj, g, g, g, 0, g, g, g, g), False, False
+    f = w.front
+    if f is None:
+        raise ValueError("this layer was packed without the next layer's front")
+    rows = outputs.q.shape[0]
+    head, q_width = int(HEAD_DIM), int(Q_HEADS) * int(HEAD_DIM)
+    _check("q", outputs.q, torch.bfloat16, (rows, q_width))
+    _check("k", outputs.k, torch.bfloat16, (rows, head))
+    _check("v", outputs.v, torch.bfloat16, (rows, head))
+    if outputs.positions.shape != (rows,) or outputs.positions.dtype not in (
+        torch.int32,
+        torch.int64,
+    ):
+        raise ValueError(f"positions: int32 or int64 [{rows}]")
+    rope = f.cos_sin is not None
+    cos_sin = f.cos_sin if rope else f.q_norm
+    ops = (
+        f.qkv,
+        f.q_norm,
+        f.k_norm,
+        cos_sin,
+        cos_sin.stride(0) if rope else 0,
+        outputs.positions,
+        outputs.q,
+        outputs.k,
+        outputs.v,
+    )
+    return ops, rope, f.neox and rope
+
+
 def _launch(
     weights: LayerWeights,
     plan: Plan,
     attn: tuple,
     ffn: tuple,
     split: tuple,
+    front_outputs: FrontOutputs | None,
     scratch: torch.Tensor,
     step: torch.Tensor,
     peer_bases: torch.Tensor,
@@ -645,6 +816,9 @@ def _launch(
     if scratch.dtype != torch.int64 or scratch.numel() < plan.scratch_pairs:
         raise ValueError(f"scratch: int64 [>= {plan.scratch_pairs}]")
     w = weights
+    if (front_outputs is not None) != plan.has_stage("qkv"):
+        raise ValueError("front outputs go with a plan that folds the front")
+    front_ops, front_rope, front_neox = _front_ops(w, front_outputs)
 
     def args(code: tuple[int, int]) -> tuple:
         return (
@@ -660,12 +834,15 @@ def _launch(
             w.experts,
             ffn,
             split,
+            front_ops,
             trace_buf,
             stuck_rec,
             plan.key,
             w.rank,
             check_parity,
             w.expert_scale_layout is Relu2ScaleLayout.TILES,
+            front_rope,
+            front_neox,
         )
 
     kernel = gluon_ergo_layer_gfx950.warmup(
@@ -768,6 +945,7 @@ def launch_gluon_ergo_layer_gfx950(
         _ffn_ops(weights, h_out, a_out, next_gain),
         # No hand-offs in one launch: placeholders.
         (a_out, z, h, a_out, z, z, z),
+        None,
         scratch,
         step,
         peer_bases,
@@ -908,6 +1086,7 @@ def launch_gluon_ergo_layer_front_gfx950(
         # No FFN boundary in the front launch: placeholders.
         (h, w.shared_gain, w.post_ffn_gain, w.ffn_branch, w.ffn_stream, h, z),
         _split_ops(buffers, rows),
+        None,
         scratch,
         step,
         peer_bases,
@@ -959,6 +1138,7 @@ def launch_gluon_ergo_layer_back_gfx950(
     h_out: torch.Tensor,
     a_out: torch.Tensor,
     next_gain: torch.Tensor,
+    front_outputs: FrontOutputs | None,
     scratch: torch.Tensor,
     step: torch.Tensor,
     peer_bases: torch.Tensor,
@@ -978,13 +1158,22 @@ def launch_gluon_ergo_layer_back_gfx950(
     Args:
         buffers: The front launch's :class:`SplitBuffers`, after
             :func:`launch_split_experts_gfx950`.
+        front_outputs: Fold the next layer's attention front into these
+            outputs (``weights.front`` holds its weights; the rows must be in
+            :data:`FRONT_FOLD_ROWS`) instead of writing ``a_out``; None
+            writes ``a_out``.
         check_parity: As the front launch's: it lays the scratch out alike.
             The back launch shares the front launch's peer copy and checks no
             parity itself.
         The other arguments are :func:`launch_gluon_ergo_layer_gfx950`'s.
     """
     rows = h_out.shape[0]
-    plan = back_plan(rows=rows, chain=chain, check_parity=check_parity)
+    plan = back_plan(
+        rows=rows,
+        chain=chain,
+        check_parity=check_parity,
+        fold_front=front_outputs is not None,
+    )
     w = weights
     _launch(
         weights,
@@ -1001,6 +1190,7 @@ def launch_gluon_ergo_layer_back_gfx950(
         ),
         _ffn_ops(weights, h_out, a_out, next_gain),
         _split_ops(buffers, rows),
+        front_outputs,
         scratch,
         step,
         peer_bases,
@@ -1014,6 +1204,9 @@ def launch_gluon_ergo_layer_back_gfx950(
 
 __all__ = [
     "BASES",
+    "FRONT_FOLD_ROWS",
+    "FrontOutputs",
+    "FrontWeights",
     "GRID",
     "LayerWeights",
     "MAX_ROWS",
@@ -1029,6 +1222,7 @@ __all__ = [
     "launch_gluon_ergo_layer_gfx950",
     "launch_split_experts_gfx950",
     "layer_plan",
+    "pack_front",
     "pack_layer",
     "split_buffers",
 ]
