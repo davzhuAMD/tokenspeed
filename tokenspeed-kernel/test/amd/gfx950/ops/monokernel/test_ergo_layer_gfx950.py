@@ -105,6 +105,7 @@ from tokenspeed_kernel.ops.model.ergo.monokernel import (  # noqa: E402
     prepare_ergo_layer,
 )
 from tokenspeed_kernel.ops.moe import (  # noqa: E402
+    block_relu2_moe_weights,
     expert_norm_combine,
     relu2_moe_routes,
     relu2_moe_scale_tiles,
@@ -254,29 +255,21 @@ class Weights:
         )
 
 
-def mfma_blocks(weights: torch.Tensor) -> torch.Tensor:
-    """Packed MXFP4 expert weights ``[E, N, K / 2]`` in
-    ``Relu2WeightLayout.BLOCKS`` order, as the in-launch projections read
-    them: 1 KiB blocks of 16 rows by 64 bytes, 16-row groups major, byte
-    ``256 g + 16 r + 4 m + b`` of a block holding byte ``16 m + 4 g + b`` of
-    the chunk in row ``r``."""
-    e, n, kb = weights.shape
-    return (
-        weights.reshape(e, n // 16, 16, kb // 64, 4, 4, 4)
-        .permute(0, 1, 3, 5, 2, 4, 6)
-        .contiguous()
-        .view(e, n, kb)
-    )
-
-
 def in_launch_packed(packed: layer.LayerWeights) -> layer.LayerWeights:
-    """``packed`` with its experts' weights in the MFMA-block order (its
-    scales must be tiled): what the back launch's in-launch projections
-    read."""
+    """``packed`` with its experts' weights in the MFMA-block order
+    (``Relu2WeightLayout.BLOCKS``, new copies): what the back launch's
+    in-launch projections read, with tiled scales."""
     up, up_scale, down, down_scale, gain = packed.experts
     return dataclasses.replace(
         packed,
-        experts=(mfma_blocks(up), up_scale, mfma_blocks(down), down_scale, gain),
+        experts=(
+            block_relu2_moe_weights(up),
+            up_scale,
+            block_relu2_moe_weights(down),
+            down_scale,
+            gain,
+        ),
+        expert_weight_layout=Relu2WeightLayout.BLOCKS,
     )
 
 

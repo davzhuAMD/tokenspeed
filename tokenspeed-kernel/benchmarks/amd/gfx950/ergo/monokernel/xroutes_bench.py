@@ -22,19 +22,25 @@
 (``xroutes``) against the split around the regular projections, on 8 ranks:
 CUDA-graph time per layer on cold weights, in same-session ABBA rounds.
 
-Both arms run, for each of ``LAYERS`` layers with their own weights, the
+Every arm runs, for each of ``LAYERS`` layers with their own weights, the
 split as the gold configuration serves it at 5-16 rows: tiled expert scales
 and the back launch folding the next layer's attention front.
 
 * ``split``: the front launch, the regular EP8 up and down projections
-  (``launch_split_experts_gfx950``), the back launch: four launches a layer.
+  (``launch_split_experts_gfx950``) on checkpoint-order weights, the back
+  launch: four launches a layer (R8 gold).
+* ``splitb``: the same on weights in the MFMA-block order
+  (``Relu2WeightLayout.BLOCKS``), which the projections load into registers
+  (``gluon_relu2_moe_routes_blocks_gfx950``): four launches.
 * ``inlaunch``: the front launch, then the back launch running the
-  projections itself on weights in the MFMA-block order: two launches.
+  projections itself on the same MFMA-block weights, with the same K loop:
+  two launches.
 
-A round times ``split, inlaunch, inlaunch, split``; each figure is the median
-replay per layer of ``REPLAYS`` replays, max over the ranks. The delta of a
-round is the mean of its two in-launch figures minus the mean of its two
-split ones. Before timing, one eager pass of each arm must leave the same
+So ``splitb - split`` is the projections' kernel, ``inlaunch - splitb`` the
+launch structure. A round times ``split, splitb, inlaunch, inlaunch, splitb,
+split``; each figure is the median replay per layer of ``REPLAYS`` replays,
+max over the ranks. A delta of a round is the difference of the two arms'
+means in it. Before timing, one eager pass of each arm must leave the same
 residual and next-layer q, k and v, bit for bit.
 
 ``--routing FILE`` routes each launch's rows as a recorded production step
@@ -77,8 +83,9 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import layer  # noqa: E402
 
 WORLD, HIDDEN, OWNED, ATTN, HEAD_DIM = 8, 8192, 1024, 1024, 128
-ARMS = ("split", "inlaunch")
-ORDER = ("split", "inlaunch", "inlaunch", "split")
+ARMS = ("split", "splitb", "inlaunch")
+ORDER = ("split", "splitb", "inlaunch", "inlaunch", "splitb", "split")
+LAUNCHES = {"split": 4, "splitb": 4, "inlaunch": 2}
 
 
 def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> None:
@@ -141,10 +148,8 @@ def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> Non
                 )
                 for i in range(LAYERS)
             ]
-            packed = {
-                "split": folded,
-                "inlaunch": [in_launch_packed(p) for p in folded],
-            }
+            blocks = [in_launch_packed(p) for p in folded]
+            packed = {"split": folded, "splitb": blocks, "inlaunch": blocks}
             positions = torch.randint(
                 0, POSITIONS, (rows,), generator=torch.Generator().manual_seed(rows)
             ).to(device)
@@ -190,7 +195,7 @@ def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> Non
                         # An empty route table: the projections compile only.
                         bufs.expert_starts.zero_()
                         bufs.tile_ends.zero_()
-                    if arm == "split":
+                    if arm != "inlaunch":
                         layer.launch_split_experts_gfx950(w, bufs)
                     layer.launch_gluon_ergo_layer_back_gfx950(
                         w,
@@ -222,7 +227,9 @@ def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> Non
                 torch.cuda.synchronize()
                 dist.barrier()
             bits = all(
-                torch.equal(a, b) for a, b in zip(written("split"), written("inlaunch"))
+                torch.equal(a, b)
+                for other in ("splitb", "inlaunch")
+                for a, b in zip(written("split"), written(other))
             )
             graphs = {}
             for arm in ARMS:
@@ -270,18 +277,31 @@ def _report(rows: int, routing: str, times: list[float], bits: bool) -> None:
     def mean_of(r: list[float], a: str) -> float:
         return statistics.fmean(r[j] for j, b in enumerate(ORDER) if b == a)
 
-    delta = [mean_of(r, "inlaunch") - mean_of(r, "split") for r in rounds]
-    ratio = [mean_of(r, "inlaunch") / mean_of(r, "split") for r in rounds]
+    def compare(a: str, b: str) -> str:
+        delta = [mean_of(r, a) - mean_of(r, b) for r in rounds]
+        ratio = [mean_of(r, a) / mean_of(r, b) for r in rounds]
+        return (
+            f"{a} - {b} {statistics.median(delta):+.2f} us per layer (rounds "
+            f"{min(delta):+.2f} .. {max(delta):+.2f}), ratio "
+            f"{statistics.median(ratio):.4f} ({min(ratio):.4f} .. "
+            f"{max(ratio):.4f})"
+        )
+
     med = {a: statistics.median(v) for a, v in arm.items()}
     print(
         f"BENCH8X rows={rows} ({routing} routing, chain {VERIFY_ROWS}, folded "
         f"front, tiled scales, {len(rounds)} ABBA rounds x {REPLAYS} replays): "
-        f"split (4 launches) {med['split']:.2f} us, in-launch experts (2 "
-        f"launches) {med['inlaunch']:.2f} us per layer (medians, max over "
-        f"ranks); in-launch - split {statistics.median(delta):+.2f} us per "
-        f"layer (rounds {min(delta):+.2f} .. {max(delta):+.2f}), ratio "
-        f"{statistics.median(ratio):.4f} ({min(ratio):.4f} .. {max(ratio):.4f}); "
-        f"bits equal: {bits}",
+        + ", ".join(f"{a} ({LAUNCHES[a]} launches) {med[a]:.2f} us" for a in ARMS)
+        + " per layer (medians, max over ranks); "
+        + "; ".join(
+            compare(a, b)
+            for a, b in (
+                ("inlaunch", "split"),
+                ("inlaunch", "splitb"),
+                ("splitb", "split"),
+            )
+        )
+        + f"; bits equal: {bits}",
         flush=True,
     )
 

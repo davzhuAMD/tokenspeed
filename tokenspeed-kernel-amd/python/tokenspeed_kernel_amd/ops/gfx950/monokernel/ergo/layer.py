@@ -1239,6 +1239,8 @@ def launch_gluon_ergo_layer_back_gfx950(
     """
     rows = h_out.shape[0]
     if experts_in_launch:
+        if weights.expert_weight_layout is not Relu2WeightLayout.BLOCKS:
+            raise ValueError("the in-launch expert projections read BLOCKS weights")
         if weights.expert_scale_layout is not Relu2ScaleLayout.TILES:
             raise ValueError("the in-launch expert projections read TILES scales")
         if int(ROUTE_BLOCK_ROWS) != int(xroutes.BLOCK_M):

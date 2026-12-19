@@ -31,7 +31,11 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from test_ergo_layer_gfx950 import Weights, layer_tensors  # noqa: E402
+from test_ergo_layer_gfx950 import (  # noqa: E402
+    Weights,
+    in_launch_packed,
+    layer_tensors,
+)
 from tokenspeed_kernel.ops.model.ergo.monokernel import (  # noqa: E402
     prepare_ergo_layer,
 )
@@ -180,17 +184,21 @@ def test_prepare_with_the_next_front_reports_the_fold_rows():
     assert fused.front_rows == layer.FRONT_FOLD_ROWS
 
 
-def test_the_in_launch_experts_refuse_checkpoint_order_scales():
-    """The back launch's in-launch projections read tiled scales only: a
-    layer packed with checkpoint-order scales fails before any launch."""
+@pytest.mark.parametrize(
+    "blocks, match", [(False, "BLOCKS weights"), (True, "TILES scales")]
+)
+def test_the_in_launch_experts_refuse_other_layouts(blocks: bool, match: str):
+    """The back launch's in-launch projections read MFMA-block weights and
+    tiled scales only: a layer packed otherwise fails before any launch."""
     device = torch.device("cuda")
     w = Weights(0, 3, None, device, "rows")
+    packed = in_launch_packed(w.packed) if blocks else w.packed
     rows = 7
     buffers = layer.split_buffers(rows, device)
     plan = layer.front_plan(rows=rows, chain=rows, check_parity=False)
-    with pytest.raises(ValueError, match="TILES scales"):
+    with pytest.raises(ValueError, match=match):
         layer.launch_gluon_ergo_layer_back_gfx950(
-            w.packed,
+            packed,
             buffers=buffers,
             h_out=torch.zeros(rows, OWNED, device=device),
             a_out=torch.zeros(rows, 8192, dtype=torch.bfloat16, device=device),

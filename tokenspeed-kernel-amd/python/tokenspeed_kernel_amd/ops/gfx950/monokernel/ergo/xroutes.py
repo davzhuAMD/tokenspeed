@@ -35,9 +35,10 @@ The weights are in ``Relu2WeightLayout.BLOCKS`` order: 1 KiB blocks of 16
 rows by 128 inputs, whose 16-byte lane slots are a wave's MFMA operand
 registers for four MFMAs. They load straight into registers, non-temporal
 (``sc0 nt``). The scales are in ``Relu2ScaleLayout.TILES`` order and the input
-tile goes through LDS; ``STAGES`` K steps are in flight. This is round 8's
-H018 tile (the H013 load path on 8 waves a CTA): 0.837x / 0.941x the regular
-projections' time at 7 / 14 rows, run as a persistent grid.
+tile goes through LDS; ``STAGES`` K steps are in flight. The K loop is
+``gluon_relu2_moe_routes_blocks_gfx950``'s (``_block_pipeline``) on twice its
+columns a CTA (8 waves): round 8's H018 tile, which ran 1.004x / 1.121x the
+time of that kernel's prototype at 7 / 14 rows as a persistent grid.
 
 * xup: CTA ``c`` runs tasks ``c, c + G, ...`` of the tile-major list of
   (tile, 128 intermediate columns), 16 columns a wave. A task stores the BF16
@@ -65,9 +66,10 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._extern import wave_uniform_i32
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (
-    _accumulate,
+    _block_offsets,
+    _block_pipeline,
+    _block_regs_layout,
     _input_layouts,
-    _log2,
     _mfma_layout,
     _scale_copy_layout,
     _scale_layout,
@@ -118,266 +120,6 @@ def stages(grid: int) -> tuple[Stage, ...]:
     )
 
 
-@gluon.constexpr_function
-def _weight_regs_layout(block_n, block_bytes, num_warps):
-    """``[RG, Q, 64, 16]`` bytes of a tile's BLOCKS weights in registers: 16
-    contiguous bytes a lane, one 1 KiB block a wave load, the waves over the
-    first row groups, the registers over the 128-input chunks ``Q`` and the
-    other row groups."""
-    rg_bits = _log2(block_n // 16)
-    warp_bits = _log2(num_warps)
-    return gl.DistributedLinearLayout(
-        [[0, 0, 0, 1 << i] for i in range(4)]
-        + [[0, 1 << i, 0, 0] for i in range(_log2(block_bytes // 64))]
-        + [[num_warps << i, 0, 0, 0] for i in range(rg_bits - warp_bits)],
-        [[0, 0, 1 << i, 0] for i in range(6)],
-        [[1 << i, 0, 0, 0] for i in range(warp_bits)],
-        [],
-        [block_n // 16, block_bytes // 64, 64, 16],
-    )
-
-
-@gluon.jit
-def _put(buffers, i: gl.constexpr, value, STAGES: gl.constexpr):
-    """``buffers`` with entry ``i`` replaced by ``value`` (a register buffer
-    a stage)."""
-    if STAGES == 2:
-        if i == 0:
-            r = (value, buffers[1])
-        else:
-            r = (buffers[0], value)
-    else:
-        if i == 0:
-            r = (value, buffers[1], buffers[2], buffers[3])
-        elif i == 1:
-            r = (buffers[0], value, buffers[2], buffers[3])
-        elif i == 2:
-            r = (buffers[0], buffers[1], value, buffers[3])
-        else:
-            r = (buffers[0], buffers[1], buffers[2], value)
-    return r
-
-
-@gluon.jit
-def _issue(
-    X,
-    x_offsets,
-    x_cols_ok,
-    x_slot,
-    s_base,
-    s_offsets,
-    s_slot,
-    w_base,
-    w_offsets,
-    step,
-    BLOCK_K: gl.constexpr,
-    W_STEP: gl.constexpr,
-    S_STEP: gl.constexpr,
-    X_CACHE: gl.constexpr,
-):
-    """Start K step ``step``: its scales and input tile copy into their LDS
-    slots (the input with cache modifier ``X_CACHE``), its weights load into
-    registers (returned)."""
-    gl.amd.cdna4.async_copy.buffer_load_to_shared(
-        s_slot, s_base, s_offsets + step * S_STEP
-    )
-    gl.amd.cdna4.async_copy.buffer_load_to_shared(
-        x_slot,
-        X,
-        x_offsets + step * BLOCK_K,
-        mask=x_cols_ok[None, :],
-        cache_modifier=X_CACHE,
-    )
-    return gl.amd.cdna4.buffer_load(w_base + step * W_STEP, w_offsets, cache=W_CACHE)
-
-
-@gluon.jit
-def _step(
-    acc,
-    w,
-    s_slot,
-    x_slot,
-    BLOCK_N: gl.constexpr,
-    BLOCK_BYTES: gl.constexpr,
-    DOT_PACKED: gl.constexpr,
-    SCALES: gl.constexpr,
-    DOT_X: gl.constexpr,
-):
-    """One K step: relabel the BLOCKS registers as the packed MFMA operand
-    (row ``16 g16 + r``, byte ``64 c + 16 m + 4 g + b``; the layouts match,
-    so no data moves), upcast with the scales and accumulate."""
-    t = w.reshape([BLOCK_N // 16, BLOCK_BYTES // 64, 4, 16, 4, 4]).permute(
-        [0, 3, 1, 4, 2, 5]
-    )
-    packed = gl.convert_layout(t.reshape([BLOCK_N, BLOCK_BYTES]), DOT_PACKED)
-    return _accumulate(acc, packed, s_slot.load(SCALES), x_slot.load(DOT_X))
-
-
-@gluon.jit
-def _k_loop(
-    X,
-    x_offsets,
-    x_cols_ok,
-    x_smem,
-    s_base,
-    s_offsets,
-    s_smem,
-    w_base,
-    w_offsets,
-    W_REGS: gl.constexpr,
-    MFMA: gl.constexpr,
-    DOT_PACKED: gl.constexpr,
-    SCALES: gl.constexpr,
-    DOT_X: gl.constexpr,
-    BLOCK_N: gl.constexpr,
-    BLOCK_K: gl.constexpr,
-    K: gl.constexpr,
-    S_STEP: gl.constexpr,
-    STAGES: gl.constexpr,
-    COPY_FIRST: gl.constexpr,
-    X_CACHE: gl.constexpr,
-):
-    """A tile's K loop: a ring of ``STAGES`` steps, the input tiles and
-    scales in LDS and the weights in registers, loaded ``STAGES - 1`` steps
-    ahead. Returns the FP32 accumulator ``[BLOCK_N, BLOCK_M]``."""
-    K_BLOCKS: gl.constexpr = K // BLOCK_K
-    BLOCK_BYTES: gl.constexpr = BLOCK_K // 2
-    W_STEP: gl.constexpr = (BLOCK_K // 128) * 1024
-    gl.static_assert(K % BLOCK_K == 0 and K_BLOCKS % STAGES == 0)
-    gl.static_assert(STAGES == 2 or STAGES == 4)
-    shape: gl.constexpr = [BLOCK_N // 16, BLOCK_BYTES // 64, 64, 16]
-    # One register buffer a stage, the loop unrolled by STAGES so each stays
-    # in place: moving a just-loaded tile between registers would wait for
-    # its load. Each starts from its own value (a loop-carried value that
-    # starts as another's is dropped from the loop).
-    if STAGES == 2:
-        wb = (gl.zeros(shape, gl.uint8, W_REGS), gl.full(shape, 1, gl.uint8, W_REGS))
-    else:
-        wb = (
-            gl.zeros(shape, gl.uint8, W_REGS),
-            gl.full(shape, 1, gl.uint8, W_REGS),
-            gl.full(shape, 2, gl.uint8, W_REGS),
-            gl.full(shape, 3, gl.uint8, W_REGS),
-        )
-    for stage in gl.static_range(STAGES - 1):
-        w = _issue(
-            X,
-            x_offsets,
-            x_cols_ok,
-            x_smem.index(stage),
-            s_base,
-            s_offsets,
-            s_smem.index(stage),
-            w_base,
-            w_offsets,
-            stage,
-            BLOCK_K,
-            W_STEP,
-            S_STEP,
-            X_CACHE,
-        )
-        wb = _put(wb, stage, w, STAGES)
-        gl.amd.cdna4.async_copy.commit_group()
-    acc = gl.zeros([BLOCK_N, BLOCK_M], gl.float32, MFMA)
-    for outer in range(K_BLOCKS // STAGES - 1):
-        for u in gl.static_range(STAGES):
-            step = outer * STAGES + u
-            nxt = (u + STAGES - 1) % STAGES  # the slot of step + STAGES - 1
-            # The scheduling fences keep the loads into a buffer below its
-            # last use; hoisted above it they would force a full vmcnt wait.
-            gl.amd.hint.sched_barrier()
-            # A commit group counts its register loads too, so this also
-            # waits for this step's weights; the barrier the compiler puts
-            # after it covers the slot the next copies overwrite.
-            gl.amd.cdna4.async_copy.wait_group(STAGES - 2)
-            if COPY_FIRST:
-                w = _issue(
-                    X,
-                    x_offsets,
-                    x_cols_ok,
-                    x_smem.index(nxt),
-                    s_base,
-                    s_offsets,
-                    s_smem.index(nxt),
-                    w_base,
-                    w_offsets,
-                    step + STAGES - 1,
-                    BLOCK_K,
-                    W_STEP,
-                    S_STEP,
-                    X_CACHE,
-                )
-                wb = _put(wb, nxt, w, STAGES)
-                gl.amd.cdna4.async_copy.commit_group()
-            acc = _step(
-                acc,
-                wb[u],
-                s_smem.index(u),
-                x_smem.index(u),
-                BLOCK_N,
-                BLOCK_BYTES,
-                DOT_PACKED,
-                SCALES,
-                DOT_X,
-            )
-            gl.amd.hint.sched_barrier()
-            if not COPY_FIRST:
-                w = _issue(
-                    X,
-                    x_offsets,
-                    x_cols_ok,
-                    x_smem.index(nxt),
-                    s_base,
-                    s_offsets,
-                    s_smem.index(nxt),
-                    w_base,
-                    w_offsets,
-                    step + STAGES - 1,
-                    BLOCK_K,
-                    W_STEP,
-                    S_STEP,
-                    X_CACHE,
-                )
-                wb = _put(wb, nxt, w, STAGES)
-                gl.amd.cdna4.async_copy.commit_group()
-    # The last STAGES steps; only the first issues (the last step's loads).
-    for u in gl.static_range(STAGES):
-        if u == 0:
-            gl.amd.cdna4.async_copy.wait_group(STAGES - 2)
-            w = _issue(
-                X,
-                x_offsets,
-                x_cols_ok,
-                x_smem.index(STAGES - 1),
-                s_base,
-                s_offsets,
-                s_smem.index(STAGES - 1),
-                w_base,
-                w_offsets,
-                K_BLOCKS - 1,
-                BLOCK_K,
-                W_STEP,
-                S_STEP,
-                X_CACHE,
-            )
-            wb = _put(wb, STAGES - 1, w, STAGES)
-            gl.amd.cdna4.async_copy.commit_group()
-        else:
-            gl.amd.cdna4.async_copy.wait_group(STAGES - 1 - u)
-        acc = _step(
-            acc,
-            wb[u],
-            s_smem.index(u),
-            x_smem.index(u),
-            BLOCK_N,
-            BLOCK_BYTES,
-            DOT_PACKED,
-            SCALES,
-            DOT_X,
-        )
-    return acc
-
-
 @gluon.jit
 def _project(
     mb,
@@ -416,7 +158,9 @@ def _project(
     # A K step reads one scale block's inputs and BLOCK_N / S_TILE_N blocks'
     # rows; a block's K steps lie S_STEP bytes apart.
     S_STEP: gl.constexpr = S_TILE_N * GROUPS
+    K_BLOCKS: gl.constexpr = K // BLOCK_K
     gl.static_assert(S_TILE_K == BLOCK_K and BLOCK_N % S_TILE_N == 0)
+    gl.static_assert(K % BLOCK_K == 0 and K_BLOCKS % STAGES == 0)
     gl.static_assert(N % BLOCK_N == 0 and XUPF_PAIRS % UP_BLOCKS == 0)
     TILES_A_COPY: gl.constexpr = XUPF_PAIRS // UP_BLOCKS
     lookup: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
@@ -430,7 +174,7 @@ def _project(
     dot_x: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=8)
     input_layouts: gl.constexpr = _input_layouts(BLOCK_K, BLOCK_M, NUM_WARPS)
     scale_layout: gl.constexpr = _scale_layout(BLOCK_N, GROUPS, 16, NUM_WARPS)
-    w_regs: gl.constexpr = _weight_regs_layout(BLOCK_N, BLOCK_BYTES, NUM_WARPS)
+    w_regs: gl.constexpr = _block_regs_layout(BLOCK_N, BLOCK_BYTES, NUM_WARPS)
     x_load: gl.constexpr = input_layouts[0]
     s_load: gl.constexpr = _scale_copy_layout(BLOCK_N, GROUPS, NUM_WARPS)
     # Four consecutive columns of one route a lane.
@@ -443,29 +187,8 @@ def _project(
         [STAGES, BLOCK_N, GROUPS],
         gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0]),
     )
-    w_rg = gl.arange(
-        0,
-        BLOCK_N // 16,
-        layout=gl.SliceLayout(1, gl.SliceLayout(2, gl.SliceLayout(3, w_regs))),
-    )
-    w_q = gl.arange(
-        0,
-        BLOCK_BYTES // 64,
-        layout=gl.SliceLayout(0, gl.SliceLayout(2, gl.SliceLayout(3, w_regs))),
-    )
-    w_lane = gl.arange(
-        0, 64, layout=gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(3, w_regs)))
-    )
-    w_byte = gl.arange(
-        0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(2, w_regs)))
-    )
     # Byte offsets in the tile's BLOCKS weights from its first block.
-    w_offsets = (
-        w_rg[:, None, None, None] * ((K // 128) * 1024)
-        + w_q[None, :, None, None] * 1024
-        + w_lane[None, None, :, None] * 16
-        + w_byte[None, None, None, :]
-    )
+    w_offsets = _block_offsets(K, BLOCK_N, BLOCK_BYTES, w_regs)
     s_rows = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, s_load))
     s_groups = gl.arange(0, GROUPS, layout=gl.SliceLayout(0, s_load))
     x_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(0, x_load))
@@ -512,7 +235,7 @@ def _project(
         # A split launch holds at most 56 rows (448 routes): input offsets
         # fit int32.
         x_offsets = (x_route // ROUTES_PER_INPUT)[None, :] * K + x_k[:, None]
-        acc = _k_loop(
+        acc = _block_pipeline(
             X,
             x_offsets,
             x_cols_ok,
@@ -527,12 +250,14 @@ def _project(
             dot_packed,
             scale_layout,
             dot_x,
+            BLOCK_M,
             BLOCK_N,
             BLOCK_K,
-            K,
-            S_STEP,
+            K_BLOCKS,
             STAGES,
             COPY_FIRST,
+            S_STEP,
+            W_CACHE,
             X_CACHE,
         )
         if APPLY_RELU2:
