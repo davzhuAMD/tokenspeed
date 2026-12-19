@@ -166,6 +166,9 @@ if platform.is_amd:
         gluon_mm_a16w16_decode_num_counters_gfx950 as _mm_a16w16_decode_counters,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
+        gluon_mm_a16w16_decode_pair_num_counters_gfx950 as _mm_a16w16_decode_pair_counters,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         launch_gluon_bmm_a16w16_gfx950 as _bmm_a16w16_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
@@ -175,10 +178,16 @@ if platform.is_amd:
         launch_gluon_mm_a16w16_decode_gfx950 as _mm_a16w16_decode_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
+        launch_gluon_mm_a16w16_decode_pair_gfx950 as _mm_a16w16_decode_pair_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         supports_gluon_grouped_mm_a16w16_decode_gfx950 as _supports_grouped_decode,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         supports_gluon_mm_a16w16_decode_gfx950 as _supports_mm_a16w16_decode,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
+        supports_gluon_mm_a16w16_decode_pair_gfx950 as _supports_mm_a16w16_decode_pair,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         supports_gluon_mm_a16w16_decode_weight_gfx950 as _supports_decode_weight,
@@ -724,6 +733,65 @@ if platform.is_amd:
             ``[M, N]`` output in ``x``'s dtype.
         """
         return _mm_a16w16_skinny_impl(x, weight, relu2=relu2, out=out)
+
+    def _supports_mm_pair_problem(m: int, n: int, k: int, n1: int) -> bool:
+        return _supports_mm_a16w16_decode_pair(m, n, n1, k)
+
+    @register_kernel(
+        "gemm",
+        "mm_pair",
+        name="gluon_mm_a16w16_decode_pair_gfx950",
+        solution="gluon",
+        capability=_GFX950_CAPABILITY,
+        signatures=frozenset(
+            {
+                format_signature(
+                    a=dense_tensor_format(torch.bfloat16),
+                    b0=dense_tensor_format(torch.bfloat16),
+                    b1=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        # m, n, k describe the first GEMM; n1 is the second's width.
+        traits={
+            "problem_filter": frozenset(
+                {traits_problem_filter(_supports_mm_pair_problem, "m", "n", "k", "n1")}
+            ),
+        },
+    )
+    def gluon_mm_a16w16_decode_pair_gfx950(
+        a: torch.Tensor,
+        b0: torch.Tensor,
+        b1: torch.Tensor,
+        out_dtype0: torch.dtype,
+        out_dtype1: torch.dtype,
+        *,
+        relu2_0: bool,
+        relu2_1: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``a @ b0.T`` and ``a @ b1.T`` in one gfx950 launch of the decode GEMM.
+
+        Each output is bitwise the decode GEMM's own launch with that weight,
+        dtype and ``relu2`` (``launch_gluon_mm_a16w16_decode_pair_gfx950``).
+        """
+        m, k = a.shape
+        counters = zeroed_state(
+            max(1, _mm_a16w16_decode_pair_counters(m, b0.shape[0], b1.shape[0], k)),
+            dtype=torch.int32,
+            device=a.device,
+        )
+        return _mm_a16w16_decode_pair_impl(
+            a,
+            b0,
+            b1,
+            out_dtype0,
+            out_dtype1,
+            relu2_0=relu2_0,
+            relu2_1=relu2_1,
+            counters=counters,
+            warm_variants=is_warming_up(),
+        )
 
     @register_kernel(
         "gemm",

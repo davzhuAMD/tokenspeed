@@ -243,15 +243,22 @@ class ErgoRoutedExperts(nn.Module):
         """
         return self.mapping.has_ep and not self.mapping.has_tp
 
-    def local_sum(self, x: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
+    def router_logits(self, x: torch.Tensor) -> torch.Tensor:
+        """Return the FP32 [tokens, experts] router logits of BF16 ``x``."""
+        return mm(x, self.gate_kernel, out_dtype=torch.float32)
+
+    def local_sum(
+        self, x: torch.Tensor, logits: torch.Tensor, out: torch.Tensor | None
+    ) -> torch.Tensor:
         """Return the FP32 [tokens, hidden] weighted sum of normalized experts.
 
+        ``logits`` are ``router_logits(x)``, which a caller may compute in one
+        launch with another projection of ``x`` (``ErgoMoE._joint_forward``).
         When ``sums_over_ep``, the sum covers this rank's experts and still
         needs the reduction over ``mapping.tp_ep_group``. ``out`` is an
         optional contiguous FP32 [tokens, hidden] destination, such as memory
         that reduction reads in place.
         """
-        logits = mm(x, self.gate_kernel, out_dtype=torch.float32)
         # Sigmoid, biased top-k, gather and renormalization in one launch.
         weights, ids = sigmoid_bias_topk_fp32(
             logits, self.router_bias, self.top_k, self.routed_scaling_factor, x.dtype
@@ -287,7 +294,7 @@ class ErgoRoutedExperts(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        output = self.local_sum(x, None)
+        output = self.local_sum(x, self.router_logits(x), None)
         if self.sums_over_ep:
             # The layer boundary rounds the FP32 sum to BF16 itself, which
             # spares a separate cast launch.

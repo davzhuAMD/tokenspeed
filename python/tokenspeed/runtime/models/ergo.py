@@ -26,7 +26,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.attention.prologue import HeadNorm
-from tokenspeed_kernel.ops.gemm import mm
+from tokenspeed_kernel.ops.gemm import mm, mm_pair
 from tokenspeed_kernel.ops.residual import rms_norm_gated_residual
 from torch import nn
 
@@ -414,10 +414,19 @@ class ErgoMoE(nn.Module):
             x.new_empty(0, dtype=torch.float32),
             self.joint_group,
         )
-        activated = self.shared.up_relu2(x)
+        # The router and the shared expert's up projection both read x: one
+        # launch where a kernel runs both (gfx950 decode rows), each bitwise
+        # its own GEMM's output (mm_pair).
+        logits, activated = mm_pair(
+            x,
+            self.routed.gate_kernel,
+            self.shared.up.weight,
+            out_dtypes=(torch.float32, x.dtype),
+            activations=(None, "relu2"),
+        )
         # The shared expert is BF16, so its down projection is a plain GEMM.
         mm(activated, self.shared.down.weight, out_dtype=torch.float32, out=partials[0])
-        self.routed.local_sum(x, partials[1])
+        self.routed.local_sum(x, logits, partials[1])
         shared, routed = all_reduce(partials, self.joint_group).unbind(0)
         return routed, shared
 
