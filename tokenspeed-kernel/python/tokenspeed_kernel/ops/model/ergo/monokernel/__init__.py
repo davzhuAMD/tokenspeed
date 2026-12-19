@@ -136,7 +136,9 @@ def prepare_ergo_layer(
             ``routed_scaling``, the routed experts' ``up_proj``,
             ``up_proj_scale``, ``down_proj``, ``down_proj_scale``,
             ``expert_output_norm`` and ``expert_start`` (EP8: the rank's 32
-            experts, MXFP4 in checkpoint layout, the scales in
+            experts, MXFP4 in ``expert_weight_layout`` order: ``"rows"``,
+            the checkpoint's, or ``"blocks"`` as
+            ``relu2_moe_routes_weight_blocks`` reads them; the scales in
             ``expert_scale_layout`` order: ``"rows"`` as ``relu2_moe_routes``
             reads them, ``"tiles"`` as ``relu2_moe_routes_tiled_scales``
             does), ``shared_up``, ``shared_down``, ``shared_gain``,

@@ -29,6 +29,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.finalize import (
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (
     Relu2ScaleLayout,
+    Relu2WeightLayout,
     launch_gluon_relu2_moe_routes_gfx950,
     relu2_routes_scale_tiles,
 )
@@ -50,6 +51,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.sqrt_softplus_topk import (
 
 __all__ = [
     "Relu2ScaleLayout",
+    "Relu2WeightLayout",
     "gluon_moe_finalize_add_shared_supported_gfx950",
     "launch_gluon_expert_norm_combine_gfx950",
     "launch_gluon_moe_finalize_add_shared_gfx950",
