@@ -142,7 +142,11 @@ def prepare_ergo_layer(
             ``expert_scale_layout`` order: ``"rows"`` as ``relu2_moe_routes``
             reads them, ``"tiles"`` as ``relu2_moe_routes_tiled_scales``
             does), ``shared_up``, ``shared_down``, ``shared_gain``,
-            ``post_ffn_gain``, ``ffn_branch`` and ``ffn_stream``; and
+            ``post_ffn_gain``, ``ffn_branch`` and ``ffn_stream``;
+            ``experts_in_launch``: whether the launch runs the routed
+            experts' projections itself rather than as separate launches
+            (``--decode-monokernel-experts-in-launch``; needs ``"blocks"``
+            weights and ``"tiles"`` scales; the same bits); and
             ``next_front``: the next layer's attention front when its launch
             may fold it (a dict of ``qkv`` BF16 ``[1280, 8192]``, the rank's
             ``wqkv`` shard; the per-head norm gains ``q_norm`` and ``k_norm``;

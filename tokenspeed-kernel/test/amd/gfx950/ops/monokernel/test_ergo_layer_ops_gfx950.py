@@ -24,6 +24,8 @@ through the ops against the regular path on 8 ranks."""
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 import torch
 from utils import is_cdna4
@@ -34,6 +36,7 @@ if not is_cdna4():
 from test_ergo_layer_gfx950 import (  # noqa: E402
     Weights,
     in_launch_packed,
+    in_launch_tensors,
     layer_tensors,
 )
 from tokenspeed_kernel.ops.model.ergo.monokernel import (  # noqa: E402
@@ -192,7 +195,11 @@ def test_the_in_launch_experts_refuse_other_layouts(blocks: bool, match: str):
     tiled scales only: a layer packed otherwise fails before any launch."""
     device = torch.device("cuda")
     w = Weights(0, 3, None, device, "rows")
-    packed = in_launch_packed(w.packed) if blocks else w.packed
+    packed = (
+        in_launch_packed(w.packed)
+        if blocks
+        else dataclasses.replace(w.packed, experts_in_launch=True)
+    )
     rows = 7
     buffers = layer.split_buffers(rows, device)
     plan = layer.front_plan(rows=rows, chain=rows, check_parity=False)
@@ -204,7 +211,6 @@ def test_the_in_launch_experts_refuse_other_layouts(blocks: bool, match: str):
             a_out=torch.zeros(rows, 8192, dtype=torch.bfloat16, device=device),
             next_gain=torch.ones(OWNED, device=device),
             front_outputs=None,
-            experts_in_launch=True,
             scratch=torch.zeros(plan.scratch_pairs, dtype=torch.int64, device=device),
             step=torch.zeros(1, dtype=torch.int32, device=device),
             peer_bases=torch.zeros(WORLD, dtype=torch.int64, device=device),
@@ -215,3 +221,27 @@ def test_the_in_launch_experts_refuse_other_layouts(blocks: bool, match: str):
             check_parity=False,
             compile_only=True,
         )
+
+
+def test_prepare_packs_the_in_launch_experts_on_blocks_and_tiles_only():
+    """A layer whose back launch runs the expert projections packs with
+    MFMA-block weights and tiled scales; prepare refuses it on checkpoint-
+    order weights or scales, before any launch."""
+    device = torch.device("cuda")
+    rows_w = Weights(0, 3, None, device, "rows")
+    tiles_w = Weights(0, 3, None, device, "tiles")
+    with pytest.raises(ValueError, match="BLOCKS weights"):
+        prepare_ergo_layer(
+            16, {**layer_tensors(tiles_w, None), "experts_in_launch": True}, WORLD, 3
+        )
+    with pytest.raises(ValueError, match="TILES scales"):
+        prepare_ergo_layer(16, in_launch_tensors(layer_tensors(rows_w, None)), WORLD, 3)
+    fused = prepare_ergo_layer(
+        16, in_launch_tensors(layer_tensors(tiles_w, None)), WORLD, 3
+    )
+    assert fused.weights.experts_in_launch
+    # Its back launch lays the scratch out as the front launch does.
+    assert fused.scratch_pairs == max(
+        layer.front_plan(rows=r, chain=1, check_parity=False).scratch_pairs
+        for r in range(1, 17)
+    )

@@ -883,6 +883,11 @@ class ServerArgs:
     # (Ergo: 2 requests, 16 rows). Only models whose seam reads it accept it
     # (Ergo).
     decode_monokernel_max_rows: int | None = None
+    # Run Ergo's routed-expert projections inside the decode monokernel's
+    # back launch instead of as two launches between its two launches (the
+    # same bits, two launches a layer fewer). Needs decode_monokernel and
+    # ergo_expert_weight_blocks. Off by default.
+    decode_monokernel_experts_in_launch: bool = False
     # A directory for each rank's decode monokernel stuck-poll record file
     # (None: the records stay in pinned memory).
     monokernel_stuck_record_dir: str | None = None
@@ -1557,6 +1562,18 @@ class ServerArgs:
                 and self.decode_monokernel_max_rows < 1
             ):
                 raise ValueError("--decode-monokernel-max-rows must be at least 1")
+        # The in-launch projections read the MFMA-block weights, which apply
+        # to Ergo only (checked above).
+        if self.decode_monokernel_experts_in_launch:
+            if not self.decode_monokernel:
+                raise ValueError(
+                    "--decode-monokernel-experts-in-launch needs --decode-monokernel"
+                )
+            if not self.ergo_expert_weight_blocks:
+                raise ValueError(
+                    "--decode-monokernel-experts-in-launch needs "
+                    "--ergo-expert-weight-blocks"
+                )
         if architectures is not None:
             for flag, value in self._draft_quantization_options():
                 if value == "none":
@@ -5919,6 +5936,18 @@ class ServerArgs:
                 "that takes the monokernels (a DSpark-6 verify is 7 rows a "
                 "request), up to 8 requests; larger steps keep the regular "
                 "path. Default: at most 2 requests and 16 rows. Ergo only."
+            ),
+        )
+        parser.add_argument(
+            "--decode-monokernel-experts-in-launch",
+            action=argparse.BooleanOptionalAction,
+            default=ServerArgs.decode_monokernel_experts_in_launch,
+            help=(
+                "With --decode-monokernel: run Ergo's routed-expert "
+                "projections inside each layer's second monokernel launch "
+                "instead of as two launches between its two launches "
+                "(bit-identical outputs; two launches a layer fewer). Needs "
+                "--ergo-expert-weight-blocks. Ergo only."
             ),
         )
         parser.add_argument(

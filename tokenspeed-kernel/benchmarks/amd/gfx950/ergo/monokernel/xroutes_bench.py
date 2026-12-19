@@ -149,7 +149,13 @@ def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> Non
                 for i in range(LAYERS)
             ]
             blocks = [in_launch_packed(p) for p in folded]
-            packed = {"split": folded, "splitb": blocks, "inlaunch": blocks}
+            packed = {
+                "split": folded,
+                "splitb": [
+                    dataclasses.replace(p, experts_in_launch=False) for p in blocks
+                ],
+                "inlaunch": blocks,
+            }
             positions = torch.randint(
                 0, POSITIONS, (rows,), generator=torch.Generator().manual_seed(rows)
             ).to(device)
@@ -195,7 +201,7 @@ def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> Non
                         # An empty route table: the projections compile only.
                         bufs.expert_starts.zero_()
                         bufs.tile_ends.zero_()
-                    if arm != "inlaunch":
+                    if not w.experts_in_launch:
                         layer.launch_split_experts_gfx950(w, bufs)
                     layer.launch_gluon_ergo_layer_back_gfx950(
                         w,
@@ -204,7 +210,6 @@ def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> Non
                         a_out=a_out,
                         next_gain=nxt[i].input_gain[own].contiguous(),
                         front_outputs=fronts[arm][i],
-                        experts_in_launch=arm == "inlaunch",
                         **shared_args,
                     )
                     if compile_only:

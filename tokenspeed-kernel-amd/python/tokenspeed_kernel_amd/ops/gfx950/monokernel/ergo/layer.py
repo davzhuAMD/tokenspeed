@@ -660,7 +660,9 @@ class LayerWeights:
     (:func:`pack_layer`). Gains and gate coefficients hold the rank's owned
     columns, FP32 ``[1024]``. ``front`` is the next layer's attention front
     when the layer's back launch may fold it (:func:`pack_front`), else
-    None."""
+    None. ``experts_in_launch``: the split's back launch runs the expert
+    projections itself (:mod:`xroutes`) instead of
+    :func:`launch_split_experts_gfx950` between the launches."""
 
     rank: int
     oproj: torch.Tensor
@@ -676,6 +678,7 @@ class LayerWeights:
     experts: tuple[torch.Tensor, ...]
     expert_scale_layout: Relu2ScaleLayout
     expert_weight_layout: Relu2WeightLayout
+    experts_in_launch: bool
     shared_gain: torch.Tensor
     post_ffn_gain: torch.Tensor
     ffn_branch: torch.Tensor
@@ -709,6 +712,7 @@ def pack_layer(
     expert_down_scale: torch.Tensor,
     expert_scale_layout: Relu2ScaleLayout,
     expert_weight_layout: Relu2WeightLayout,
+    experts_in_launch: bool,
     expert_gain: torch.Tensor,
     shared_gain: torch.Tensor,
     post_ffn_gain: torch.Tensor,
@@ -740,6 +744,9 @@ def pack_layer(
         expert_weight_layout: The byte order of the experts' packed weights,
             as the regular path reads them. The split's projections read
             either; the single launch's expert stages read ROWS only.
+        experts_in_launch: The split's back launch runs the expert
+            projections itself (:mod:`xroutes`; two launches a layer instead
+            of four), on BLOCKS weights and TILES scales only.
         expert_gain: FP32 ``[32, 8192]``, the rank's experts' output-norm
             gains.
         shared_gain, post_ffn_gain, ffn_branch, ffn_stream: FP32 ``[8192]``,
@@ -751,6 +758,8 @@ def pack_layer(
     """
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import bf16_tiles
 
+    if experts_in_launch:
+        _check_in_launch_layouts(expert_weight_layout, expert_scale_layout)
     hidden, owned = int(HIDDEN), int(OWNED)
     for name, t, shape in (
         ("o_proj", o_proj, (hidden, int(ATTN))),
@@ -798,12 +807,22 @@ def pack_layer(
         ),
         expert_scale_layout=expert_scale_layout,
         expert_weight_layout=expert_weight_layout,
+        experts_in_launch=experts_in_launch,
         shared_gain=_owned(rank, shared_gain, "shared_gain"),
         post_ffn_gain=_owned(rank, post_ffn_gain, "post_ffn_gain"),
         ffn_branch=_owned(rank, ffn_branch, "ffn_branch"),
         ffn_stream=_owned(rank, ffn_stream, "ffn_stream"),
         front=front,
     )
+
+
+def _check_in_launch_layouts(
+    weight_layout: Relu2WeightLayout, scale_layout: Relu2ScaleLayout
+) -> None:
+    if weight_layout is not Relu2WeightLayout.BLOCKS:
+        raise ValueError("the in-launch expert projections read BLOCKS weights")
+    if scale_layout is not Relu2ScaleLayout.TILES:
+        raise ValueError("the in-launch expert projections read TILES scales")
 
 
 def _check(name: str, t: torch.Tensor, dtype: torch.dtype, shape: tuple) -> None:
@@ -1169,6 +1188,8 @@ def launch_split_experts_gfx950(weights: LayerWeights, buffers: SplitBuffers) ->
     builds that op's gfx950 plan, so its gfx950 projections are the ones
     that take it.
     """
+    if weights.experts_in_launch:
+        raise ValueError("this layer's back launch runs its expert projections")
     up, up_scale, down, down_scale, _ = weights.experts
     rows = buffers.x.shape[0]
     if relu2_routes_block_rows(rows * int(TOP_K)) != ROUTE_BLOCK_ROWS:
@@ -1202,7 +1223,6 @@ def launch_gluon_ergo_layer_back_gfx950(
     a_out: torch.Tensor,
     next_gain: torch.Tensor,
     front_outputs: FrontOutputs | None,
-    experts_in_launch: bool,
     scratch: torch.Tensor,
     step: torch.Tensor,
     peer_bases: torch.Tensor,
@@ -1221,13 +1241,10 @@ def launch_gluon_ergo_layer_back_gfx950(
 
     Args:
         buffers: The front launch's :class:`SplitBuffers`: after
-            :func:`launch_split_experts_gfx950`, or with
-            ``experts_in_launch`` right after the front launch.
-        experts_in_launch: The launch first runs the rank's expert
-            projections itself (:mod:`xroutes`, the bits of
-            :func:`launch_split_experts_gfx950`'s), on weights in
-            ``Relu2WeightLayout.BLOCKS`` order and scales in
-            ``Relu2ScaleLayout.TILES`` order; two launches fewer a layer.
+            :func:`launch_split_experts_gfx950`, or right after the front
+            launch when ``weights.experts_in_launch``: the launch then first
+            runs the rank's expert projections itself (:mod:`xroutes`, the
+            bits of :func:`launch_split_experts_gfx950`'s).
         front_outputs: Fold the next layer's attention front into these
             outputs (``weights.front`` holds its weights; the rows must be in
             :data:`FRONT_FOLD_ROWS`) instead of writing ``a_out``; None
@@ -1238,11 +1255,12 @@ def launch_gluon_ergo_layer_back_gfx950(
         The other arguments are :func:`launch_gluon_ergo_layer_gfx950`'s.
     """
     rows = h_out.shape[0]
+    experts_in_launch = weights.experts_in_launch
     if experts_in_launch:
-        if weights.expert_weight_layout is not Relu2WeightLayout.BLOCKS:
-            raise ValueError("the in-launch expert projections read BLOCKS weights")
-        if weights.expert_scale_layout is not Relu2ScaleLayout.TILES:
-            raise ValueError("the in-launch expert projections read TILES scales")
+        # A packing replaced after pack_layer is checked again here.
+        _check_in_launch_layouts(
+            weights.expert_weight_layout, weights.expert_scale_layout
+        )
         if int(ROUTE_BLOCK_ROWS) != int(xroutes.BLOCK_M):
             raise ValueError("rplan's row tiles differ from the in-launch tiles")
     plan = back_plan(

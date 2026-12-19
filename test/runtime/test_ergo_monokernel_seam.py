@@ -23,6 +23,7 @@ and the startup refusal. CPU only."""
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -60,6 +61,7 @@ from tokenspeed.runtime.models.ergo_monokernel import (  # noqa: E402
     OTHER_SHAPES,
     RowGate,
     enable_decode_monokernels,
+    experts_in_launch_switch,
     front_attention,
     front_tensors,
     model_reasons,
@@ -69,6 +71,7 @@ from tokenspeed.runtime.models.ergo_monokernel import (  # noqa: E402
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
 from tokenspeed.runtime.utils.server_args import (  # noqa: E402
+    ServerArgs,
     decode_monokernel_refusal,
 )
 
@@ -324,3 +327,46 @@ def test_a_launch_folds_by_the_next_layers_attention() -> None:
     assert list(attention) == [1]
     assert attention[1] is model.layers[2].attention.attn
     assert attention[1] is not model.layers[1].attention.attn
+
+
+def _ergo_args(tmp_path, **flags) -> ServerArgs:
+    (tmp_path / "config.json").write_text(
+        json.dumps({"architectures": ["ErgoForCausalLM"]})
+    )
+    args = ServerArgs(model="x")
+    args.model = str(tmp_path)
+    for name, value in flags.items():
+        setattr(args, name, value)
+    return args
+
+
+def test_experts_in_launch_needs_the_monokernel_and_weight_blocks(tmp_path) -> None:
+    """--decode-monokernel-experts-in-launch runs the experts in the
+    monokernel's launch on MFMA-block weights: startup refuses it without
+    either."""
+    with pytest.raises(ValueError, match="needs --decode-monokernel$"):
+        _ergo_args(
+            tmp_path,
+            decode_monokernel_experts_in_launch=True,
+            ergo_expert_scale_tiles=True,
+            ergo_expert_weight_blocks=True,
+        ).resolve_model_defaults()
+    with pytest.raises(ValueError, match="needs --ergo-expert-weight-blocks"):
+        _ergo_args(
+            tmp_path,
+            decode_monokernel=True,
+            decode_monokernel_experts_in_launch=True,
+            ergo_expert_scale_tiles=True,
+        ).resolve_model_defaults()
+
+
+def test_the_experts_in_launch_switch_reads_the_flag(monkeypatch) -> None:
+    """The layers pack the in-launch experts exactly when the flag is set."""
+    monkeypatch.setitem(
+        global_server_args_dict, "decode_monokernel_experts_in_launch", False
+    )
+    assert experts_in_launch_switch() is False
+    monkeypatch.setitem(
+        global_server_args_dict, "decode_monokernel_experts_in_launch", True
+    )
+    assert experts_in_launch_switch() is True

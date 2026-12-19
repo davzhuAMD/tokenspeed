@@ -96,6 +96,9 @@ if _ergo_layer is not None:
             # relu2_moe_routes(_tiled_scales) or
             # relu2_moe_routes_weight_blocks reads them.
             expert_weight_layout=Relu2WeightLayout(t["expert_weight_layout"]),
+            # The back launch runs the expert projections itself (BLOCKS
+            # weights, TILES scales) instead of the split's two launches.
+            experts_in_launch=bool(t["experts_in_launch"]),
             expert_gain=t["expert_output_norm"],
             shared_gain=t["shared_gain"],
             post_ffn_gain=t["post_ffn_gain"],
@@ -170,11 +173,13 @@ if _ergo_layer is not None:
         front: Any,
         compile_only: bool,
     ) -> None:
-        # Serving runs the half as two launches around the regular path's
-        # expert projections (layer.py: the split), which outpace the
-        # in-launch expert stages at every measured row count but one row.
-        # The front launch writes the projections' inputs and route table
-        # into the persistent buffers; the back launch reads their routes.
+        # Serving runs the half as two launches (layer.py: the split). The
+        # front launch writes the expert projections' inputs and route table
+        # into the persistent buffers. The regular path's projections then
+        # run as their own launches, which outpace the single launch's
+        # expert stages at every measured row count but one row; or, packed
+        # with experts_in_launch, the back launch runs them itself. The back
+        # launch reads their routes.
         rows = z.shape[0]
         hand_off = buffers.head(rows)
         common = dict(
@@ -194,13 +199,14 @@ if _ergo_layer is not None:
         _ergo_layer.launch_gluon_ergo_layer_front_gfx950(
             weights, z=z, h=h, buffers=hand_off, **common
         )
-        if compile_only:
-            # Compile the expert projections too, so no rank compiles them
-            # between its two launches while its peers poll. An empty route
-            # table gives them no tile.
-            hand_off.expert_starts.zero_()
-            hand_off.tile_ends.zero_()
-        _ergo_layer.launch_split_experts_gfx950(weights, hand_off)
+        if not weights.experts_in_launch:
+            if compile_only:
+                # Compile the expert projections too, so no rank compiles
+                # them between its two launches while its peers poll. An
+                # empty route table gives them no tile.
+                hand_off.expert_starts.zero_()
+                hand_off.tile_ends.zero_()
+            _ergo_layer.launch_split_experts_gfx950(weights, hand_off)
         _ergo_layer.launch_gluon_ergo_layer_back_gfx950(
             weights,
             buffers=hand_off,
@@ -214,6 +220,5 @@ if _ergo_layer is not None:
                     positions=front.positions, q=front.q, k=front.k, v=front.v
                 )
             ),
-            experts_in_launch=False,
             **common,
         )

@@ -314,7 +314,6 @@ def _worker(me: int, port: int, rows_list, routing, sample, from_rows, results) 
                         a_out=a_out[i],
                         next_gain=sets[(i + 1) % LAYERS].input_gain[own].contiguous(),
                         front_outputs=None,
-                        experts_in_launch=False,
                         **shared_args,
                     )
                     if compile_only:

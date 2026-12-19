@@ -257,7 +257,6 @@ def _worker(
                     a_out=a_out[i],
                     next_gain=sets[(i + 1) % LAYERS].input_gain[own].contiguous(),
                     front_outputs=fronts[i] if fold else None,
-                    experts_in_launch=in_launch,
                     trace_buf=traces[i][1],
                     **common,
                 )
