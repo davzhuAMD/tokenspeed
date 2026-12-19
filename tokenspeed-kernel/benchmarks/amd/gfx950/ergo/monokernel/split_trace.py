@@ -367,6 +367,12 @@ def main() -> None:
         action="store_true",
         help="the half runs as one launch with the expert projections in it",
     )
+    parser.add_argument(
+        "--per-layer",
+        action="store_true",
+        help="also print each layer's first start and last end of the expert, "
+        "shared-down, rsum and fb1 stages and the launch spans, per rank",
+    )
     parser.add_argument("rows", type=int)
     args = parser.parse_args()
     with mp.Manager() as manager:
@@ -407,6 +413,18 @@ def main() -> None:
                 float(torch.tensor(c).median()) for c in zip(*layers)
             )
             print(f"   {name:16s} {first:8.1f} {last:8.1f} {took:8.1f} {wait:8.1f}")
+    if args.per_layer:
+        # One line a rank, layer and stage: first start, last end (us).
+        stages = ("xup", "xdown", "shd", "rplan", "rsum", "fb1")
+        for rank, table in enumerate(per_layer):
+            for name, layers in table.items():
+                if name.split()[-1] not in stages and not name.startswith("="):
+                    continue
+                for i, (first, last, _, _) in enumerate(layers):
+                    print(
+                        f"PER rank {rank} layer {i} {name.strip('= ')} "
+                        f"{first:.1f} {last:.1f}"
+                    )
     # Spans are durations on one GPU's clock, so they compare across ranks
     # (the GPUs' clocks do not). Per layer the slowest rank's, then the
     # median over the layers.
