@@ -134,9 +134,14 @@ class Relu2WeightCopies(enum.IntEnum):
     LONE_NONTEMPORAL = 2
 
 
-# The weight copies' cache policy for each row-tile height, both projections.
+# The weight copies' cache policy for each row-tile height, both projections,
+# measured on recorded routing with cold weights (MI350X). 16-row tiles give
+# most experts one tile, which reads each weight byte once, so they stream
+# the weights past L2 (NONTEMPORAL / CACHED time: 0.95 at 7 rows, 0.96
+# at 56). 32- and 64-row tiles keep cached copies: the tiles of a hot expert
+# share its weights in L2, and non-temporal copies gained nothing at 448 rows.
 _WEIGHT_COPIES = {
-    16: Relu2WeightCopies.CACHED,
+    16: Relu2WeightCopies.NONTEMPORAL,
     32: Relu2WeightCopies.CACHED,
     64: Relu2WeightCopies.CACHED,
 }
