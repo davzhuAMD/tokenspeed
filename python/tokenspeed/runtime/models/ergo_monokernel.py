@@ -74,11 +74,20 @@ input norm).
 (layers 1-61's launches; layer 62's next is a boundary layer), a launch of
 the fold rows (``FusedDecodeLayer.front_rows``: those whose regular QKV
 projection it reproduces bit for bit) ends with the next layer's QKV
-projection, per-head norm and RoPE, into the state's ``front_q`` / ``front_k``
-/ ``front_v``, and writes no ``a_out``. The next layer then writes them to its
-cache with ``PagedAttention.store_prepared`` (the prologue stays the cache
-writer) and attends, instead of running its projection and prologue
-(:attr:`ErgoMonokernelState.front_ready`).
+projection, per-head norm and RoPE, into the state's ``front_query`` /
+``front_k`` / ``front_v``, and writes no ``a_out``. The next layer then writes
+them to its cache with ``PagedAttention.store_prepared`` (the prologue stays the
+cache writer) and attends, instead of running its projection and prologue
+(:attr:`ErgoMonokernelState.front_query`). With ``--ergo-monokernel-kv-write``
+the launch also writes the next layer's key and value rows into that layer's
+cache (``PagedAttention.write_target``: its padded write slots, native BF16 or
+unit-scale FP8 caches), and the next layer attends without ``store_prepared``:
+one launch less a layer (``attention-prologue.md``, "Who writes the KV cache").
+A launch folds only where the next layer gets the regular front's bits
+(:func:`front_folds`): under an FP8 cache, whose decode reads FP8 queries, the
+launch rounds q, k and v once to FP8 as the prologue's store does, so it folds
+there only with the KV write (``store_prepared`` would convert BF16 k and v
+rows a second time).
 """
 
 from __future__ import annotations
@@ -88,6 +97,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.ops.attention.prologue.types import HeadKVCache, KVCacheFormat
 
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.models.monokernel import (
@@ -141,6 +151,24 @@ OTHER_CONSTANTS = "model constants other than the kernels'"
 NOT_MOE = "the layer's feed-forward is not an expert block"
 NOT_MXFP4 = "the routed experts are not MXFP4"
 NO_JOINT = "the shared and routed partials are not one joint FP32 all-reduce"
+
+
+def front_folds(query_dtype: torch.dtype, target: HeadKVCache | None) -> bool:
+    """Whether a launch folding the next layer's attention front gives that
+    layer the regular front's bits. The launch rounds q once to
+    ``query_dtype``, the dtype the next layer's attention reads, and with the
+    KV write (``target``, that layer's cache target) k and v once to the
+    cache's dtype, as the prologue's store converts them: native BF16 or
+    unit-scale FP8 rows. Without the KV write (``target`` None) the next
+    layer's ``store_prepared`` takes the launch's BF16 rows, so only a BF16
+    query folds."""
+    if target is None:
+        return query_dtype == torch.bfloat16
+    if target.format is KVCacheFormat.NATIVE:
+        return target.k_cache.dtype == torch.bfloat16 and query_dtype == torch.bfloat16
+    if target.format is KVCacheFormat.FP8:
+        return query_dtype in (torch.bfloat16, target.k_cache.dtype)
+    return False
 
 
 def model_reasons(config, mapping) -> list[str]:
@@ -350,6 +378,9 @@ class ErgoMonokernelState(MonokernelState):
             (:func:`whole_rows_layers`).
         front_attention: The next layer's attention of each layer packed
             with its front (:func:`front_attention`).
+        kv_write: A folding launch also writes the next layer's K/V into its
+            cache (``--ergo-monokernel-kv-write``); otherwise that layer's
+            ``store_prepared`` does.
         group, cpu_group: The TP8 device process group and its CPU twin.
         rank: This process's rank in ``group``.
     """
@@ -360,6 +391,7 @@ class ErgoMonokernelState(MonokernelState):
         max_rows: int,
         whole_rows: frozenset,
         front_attention: dict[int, torch.nn.Module],
+        kv_write: bool,
         tp_group,
         group: dist.ProcessGroup,
         cpu_group: dist.ProcessGroup,
@@ -388,10 +420,13 @@ class ErgoMonokernelState(MonokernelState):
                 next(iter(fused.values())), max_rows, device
             )
             # The next layer's q, k and v that a launch folding its front
-            # writes (one set: each layer's store_prepared reads them before
-            # its own launch writes the next layer's).
-            self.front_q = torch.empty(
-                max_rows, Q_WIDTH, dtype=torch.bfloat16, device=device
+            # writes (one set: each layer reads them before its own launch
+            # writes the next layer's). The query's bytes hold it in the
+            # dtype that layer's attention reads (front_query).
+            self.front_q_bytes = torch.empty(
+                max_rows * Q_WIDTH * torch.bfloat16.itemsize,
+                dtype=torch.uint8,
+                device=device,
             )
             self.front_k = torch.empty(
                 max_rows, HEAD_DIM, dtype=torch.bfloat16, device=device
@@ -402,6 +437,7 @@ class ErgoMonokernelState(MonokernelState):
         self.fused = fused
         self.whole_rows = whole_rows
         self.front_attention = front_attention
+        self.kv_write = kv_write
         # The TP8 group (Mapping's rank tuple) that gathers whole rows, and
         # the CPU group where ranks meet after compiling a launch.
         self.tp_group = tp_group
@@ -415,24 +451,41 @@ class ErgoMonokernelState(MonokernelState):
         # The owned residual columns that the last launch wrote, while the
         # next layer launches too. start_step resets it.
         self.owned: torch.Tensor | None = None
-        # Whether the last launch folded the next layer's attention front
-        # into front_q / front_k / front_v. start_step resets it.
-        self.front_ready = False
+        # The query the last launch folded for the next layer (None when it
+        # folded nothing), whether that launch also wrote the layer's K/V
+        # into its cache. start_step resets them.
+        self.front_query: torch.Tensor | None = None
+        self.front_wrote_kv = False
 
     def start_step(self) -> None:
         super().start_step()
         self.owned = None
-        self.front_ready = False
+        self.front_query = None
+        self.front_wrote_kv = False
 
-    def front(self, positions: torch.Tensor, rows: int):
-        """Where a launch of ``rows`` rows folds the next layer's front."""
+    def front(
+        self,
+        positions: torch.Tensor,
+        rows: int,
+        query_dtype: torch.dtype,
+        cache: HeadKVCache | None,
+    ):
+        """Where a launch of ``rows`` rows folds the next layer's front: the
+        query in ``query_dtype`` (BF16, or the FP8 query an FP8 cache's
+        decode reads) in the leading bytes of ``front_q_bytes``; ``cache``:
+        the next layer's write target the launch also fills
+        (``PagedAttention.write_target``), or None."""
         from tokenspeed_kernel.ops.model.ergo.monokernel import ErgoFront
 
+        size = rows * Q_WIDTH * query_dtype.itemsize
+        if size > self.front_q_bytes.numel():
+            raise ValueError(f"{rows} rows of an {query_dtype} query")
         return ErgoFront(
             positions=positions[:rows],
-            q=self.front_q[:rows],
+            q=self.front_q_bytes[:size].view(query_dtype).view(rows, Q_WIDTH),
             k=self.front_k[:rows],
             v=self.front_v[:rows],
+            cache=cache,
         )
 
     @staticmethod
@@ -492,12 +545,19 @@ class ErgoMonokernelLayer(MonokernelLayer):
 
         state = self.monokernel_state
         rows = hidden_states.shape[0]
-        if state.front_ready:
+        if state.front_wrote_kv:
             # The last launch computed this layer's q, k and v (the QKV
-            # projection, norm and RoPE, bit for bit the regular front's):
-            # write them to the cache and attend.
+            # projection, norm and RoPE, bit for bit the regular front's)
+            # and wrote k and v into this layer's cache: attend (a decode
+            # takes only the query; the backend reads K/V from the cache).
+            z = self.attention.attn.attend(state.front_query, None, None, ctx).reshape(
+                rows, self.attention.q_size
+            )
+        elif state.front_query is not None:
+            # The last launch computed this layer's q, k and v: write them to
+            # the cache and attend.
             prepared = self.attention.attn.store_prepared(
-                state.front_q[:rows], state.front_k[:rows], state.front_v[:rows], ctx
+                state.front_query, state.front_k[:rows], state.front_v[:rows], ctx
             )
             z = self.attention.attn.attend(
                 prepared.q, prepared.k, prepared.v, ctx
@@ -505,17 +565,17 @@ class ErgoMonokernelLayer(MonokernelLayer):
         else:
             z = self.attention.core(hidden_states, positions, ctx)
         # Fold the next layer's front where this launch reproduces its bits:
-        # at the fold rows, and while that layer's attention reads BF16
-        # queries (the launch rounds q to BF16; an FP8 query would round it
-        # twice).
-        fold = rows in self.fused.front_rows and (
-            ctx.attn_backend.query_dtype(
-                state.front_attention[self.layer_id],
-                ctx.forward_mode,
-                torch.bfloat16,
+        # at the fold rows, for the query and cache dtypes front_folds takes.
+        front = None
+        if rows in self.fused.front_rows:
+            following = state.front_attention[self.layer_id]
+            query_dtype = ctx.attn_backend.query_dtype(
+                following, ctx.forward_mode, torch.bfloat16
             )
-            == torch.bfloat16
-        )
+            target = following.write_target(rows, ctx) if state.kv_write else None
+            if front_folds(query_dtype, target):
+                front = state.front(positions, rows, query_dtype, target)
+        fold = front is not None
         h = (
             residual[:, owned_columns(state.rank)].contiguous()
             if state.owned is None
@@ -535,7 +595,7 @@ class ErgoMonokernelLayer(MonokernelLayer):
             layer_index=self.layer_id,
             chain=chain,
             buffers=state.buffers,
-            front=state.front(positions, rows) if fold else None,
+            front=front,
         )
         key = (self.layer_id, rows, chain, fold)
         if key not in state.compiled:
@@ -546,7 +606,8 @@ class ErgoMonokernelLayer(MonokernelLayer):
             dist.barrier(group=state.cpu_group)
             state.compiled.add(key)
         ergo_layer_decode(self.fused, **operands)
-        state.front_ready = fold
+        state.front_query = None if front is None else front.q
+        state.front_wrote_kv = fold and state.kv_write
         if state.returns_whole_rows(self.layer_id):
             state.owned = None
             return all_gather(h_out, state.tp_group, dim=-1), a_out
@@ -605,6 +666,8 @@ def prepare_monokernel_state(
     device process group; ``cpu_group`` its CPU twin, ``rank`` this
     process's rank in it). Call once, after the Iris collectives are
     prepared and before graph capture."""
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
     if model.monokernel_state is not None:
         return
     fused = launching_layers(model)
@@ -614,6 +677,7 @@ def prepare_monokernel_state(
         max(model.layers[index].gate.rows for index in fused),
         whole_rows,
         front_attention(model, fused),
+        global_server_args_dict["ergo_monokernel_kv_write"],
         model.mapping.attn.tp_group,
         group,
         cpu_group,
@@ -628,7 +692,14 @@ def prepare_monokernel_state(
         f"Ergo decode monokernels: {len(fused)} launching layers; "
         + (
             f"layers {folding[0]}-{folding[-1]} fold the next layer's attention "
-            f"front at {rows[0]}-{rows[-1]} rows while attention reads BF16 queries"
+            f"front at {rows[0]}-{rows[-1]} rows"
+            + (
+                " while attention reads BF16 queries, or FP8 ones over a unit-scale "
+                "FP8 cache, and write its K/V into its cache"
+                if state.kv_write
+                else " while attention reads BF16 queries (its store_prepared writes "
+                "the K/V)"
+            )
             if folding
             else "none folds the next layer's attention front"
         )

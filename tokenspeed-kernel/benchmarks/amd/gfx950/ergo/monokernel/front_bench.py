@@ -34,27 +34,38 @@ left out.
   write, the BF16 query), as ``PagedAttention.forward`` does.
 * ``folded``: the back launch ends with the next layer's q, k and v; the
   prologue only writes K/V, as ``PagedAttention.store_prepared`` does.
-* ``split``: the split alone, writing ``a_out``: the reference that the two
+* ``kv``: as ``folded``, and the back launch also writes the next layer's K/V
+  into its cache (``--ergo-monokernel-kv-write``): no prologue launch.
+* ``split``: the split alone, writing ``a_out``: the reference that the
   fronts' cost is read against.
 
-A round times ``regular, folded, split, split, folded, regular``; each figure
-is the median replay per layer of ``REPLAYS`` replays, max over the ranks. The
-delta of a round is the mean of its two folded figures minus the mean of its
-two regular ones. Before timing, one eager pass of each arm must leave the
-same query and K/V cache rows, bit for bit. After the timed replays one replay
-of each must leave them again. ``--stress N`` then runs N rounds that each
-move every row's routing to another row (a seeded permutation of the rows'
-one-hot inputs, the same on every rank) and replay the regular and the
-folded graph ``--stress-replays`` times back to back (the tags advancing,
-the ranks drifting apart between replays); after each round both must hold
-the same bits.
+``--experts-in-launch`` runs every arm's routed experts in the back launch
+(V1b-lite, MFMA-block weights) instead of the split's expert launches.
+
+``--kv-dtype fp8`` gives the next layer a unit-scale FP8 (E4M3) cache, whose
+decode reads FP8 queries: ``regular`` runs the prologue with an FP8 query,
+``kv`` folds into an FP8 query and cache (R9-H045). ``folded`` has no FP8 form
+(``store_prepared`` would convert the BF16 k and v rows a second time).
+
+``--arms A,B`` picks the pair (default ``regular,folded``); a round times
+``A, B, split, split, B, A``; each figure is the median replay per layer of
+``REPLAYS`` replays, max over the ranks. The delta of a round is the mean of
+its two B figures minus the mean of its two A ones. Before timing, one eager
+pass of each arm must leave the same query and K/V cache rows, bit for
+bit. After the timed replays one replay of each must leave them again.
+``--stress N`` then runs N rounds that each move every row's routing to
+another row (a seeded permutation of the rows' one-hot inputs, the same on
+every rank) and replay the A and the B graph ``--stress-replays`` times back
+to back (the tags advancing, the ranks drifting apart between replays); after
+each round both must hold the same bits.
 
 ``--routing FILE`` routes each launch's rows as a recorded production step
 and layer did (``layer_bench``). The GPUs must be otherwise idle.
 
 Run from ``tokenspeed-kernel/`` on 8 GPUs:
 ``python3 benchmarks/amd/gfx950/ergo/monokernel/front_bench.py --scale-layout
-{rows,tiles} [--routing FILE] [--rounds N] [rows ...]``.
+{rows,tiles} [--arms A,B] [--experts-in-launch] [--kv-dtype {bf16,fp8}]
+[--routing FILE] [--rounds N] [--stress N] [--stress-replays R] [rows ...]``.
 """
 
 from __future__ import annotations
@@ -75,7 +86,12 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 
 from layer_bench import LAYERS, _recorded, _routed  # noqa: E402
-from test_ergo_layer_gfx950 import Weights, front_tensors, rope_table  # noqa: E402
+from test_ergo_layer_gfx950 import (  # noqa: E402
+    Weights,
+    front_tensors,
+    in_launch_packed,
+    rope_table,
+)
 from tokenspeed_kernel.ops.attention.prologue import gqa_prologue  # noqa: E402
 from tokenspeed_kernel.ops.attention.prologue.types import (  # noqa: E402
     HeadKVCache,
@@ -95,8 +111,13 @@ VERIFY_ROWS = 7  # DSpark's verify rows a request: the launches' chain
 POSITIONS = 4096
 CACHE_SLOTS = 4096
 REPLAYS = 100
-ARMS = ("regular", "folded", "split")
-ORDER = ("regular", "folded", "split", "split", "folded", "regular")
+FRONTS = ("regular", "folded", "kv")
+
+
+def _order(arms: tuple[str, str]) -> tuple[str, ...]:
+    """One round's arms: ``A, B, split, split, B, A``."""
+    a, b = arms
+    return (a, b, "split", "split", b, a)
 
 
 def _median_us(graph: torch.cuda.CUDAGraph) -> float:
@@ -126,6 +147,9 @@ def _worker(
     routing,
     rounds: int,
     scale_layout: str,
+    arms: tuple[str, str],
+    experts_in_launch: bool,
+    kv_dtype: torch.dtype,
     stress: int,
     stress_replays: int,
     results,
@@ -195,15 +219,21 @@ def _worker(
                 )
                 for i in range(LAYERS)
             ]
+            plain_packed = [sets[i].packed for i in range(LAYERS)]
+            if experts_in_launch:
+                folded_packed = [in_launch_packed(p) for p in folded_packed]
+                plain_packed = [in_launch_packed(p) for p in plain_packed]
             positions = torch.randint(
                 0, POSITIONS, (rows,), generator=torch.Generator().manual_seed(rows)
             ).to(device)
             fronts = [
                 layer.FrontOutputs(
                     positions=positions,
-                    q=torch.empty(rows, ATTN, dtype=torch.bfloat16, device=device),
+                    # The query in the dtype the next layer's attention reads.
+                    q=torch.empty(rows, ATTN, dtype=kv_dtype, device=device),
                     k=torch.empty(rows, HEAD_DIM, dtype=torch.bfloat16, device=device),
                     v=torch.empty(rows, HEAD_DIM, dtype=torch.bfloat16, device=device),
+                    cache=None,
                 )
                 for _ in range(LAYERS)
             ]
@@ -211,10 +241,10 @@ def _worker(
             caches = [
                 HeadKVCache(
                     k_cache=torch.zeros(
-                        CACHE_SLOTS, 1, HEAD_DIM, dtype=torch.bfloat16, device=device
+                        CACHE_SLOTS, 1, HEAD_DIM, dtype=kv_dtype, device=device
                     ),
                     v_cache=torch.zeros(
-                        CACHE_SLOTS, 1, HEAD_DIM, dtype=torch.bfloat16, device=device
+                        CACHE_SLOTS, 1, HEAD_DIM, dtype=kv_dtype, device=device
                     ),
                     scales=None,
                     slots=slots,
@@ -236,6 +266,17 @@ def _worker(
                 Rotary(table, positions, RopeStyle.GPTJ, None) if n.rope else None
                 for n in nxt
             ]
+            # The kv arm's fronts: the same outputs, and the cache the folded
+            # arm's prologue writes.
+            kv_fronts = [
+                dataclasses.replace(
+                    f,
+                    cache=layer.FrontCache(
+                        k_cache=c.k_cache, v_cache=c.v_cache, slots=c.slots
+                    ),
+                )
+                for f, c in zip(fronts, caches)
+            ]
             bufs = layer.split_buffers(rows, device)
 
             def forward(arm: str, compile_only: bool) -> list[torch.Tensor]:
@@ -243,7 +284,9 @@ def _worker(
                 prepared query (none for ``split``)."""
                 queries = []
                 for i in range(LAYERS):
-                    packed = folded_packed[i] if arm == "folded" else sets[i].packed
+                    packed = (
+                        folded_packed[i] if arm in ("folded", "kv") else plain_packed[i]
+                    )
                     shared_args = dict(
                         scratch=scratch,
                         step=step,
@@ -262,14 +305,19 @@ def _worker(
                         # An empty route table: the projections compile only.
                         bufs.expert_starts.zero_()
                         bufs.tile_ends.zero_()
-                    layer.launch_split_experts_gfx950(packed, bufs)
+                    if not packed.experts_in_launch:
+                        layer.launch_split_experts_gfx950(packed, bufs)
                     layer.launch_gluon_ergo_layer_back_gfx950(
                         packed,
                         buffers=bufs,
                         h_out=h_outs[i],
                         a_out=a_out[i],
                         next_gain=nxt[i].input_gain[own].contiguous(),
-                        front_outputs=fronts[i] if arm == "folded" else None,
+                        front_outputs=(
+                            fronts[i]
+                            if arm == "folded"
+                            else kv_fronts[i] if arm == "kv" else None
+                        ),
                         **shared_args,
                     )
                     if compile_only:
@@ -281,6 +329,10 @@ def _worker(
                     elif arm == "folded":
                         q, k, v = fronts[i].q, fronts[i].k, fronts[i].v
                         norm, rotary = None, None
+                    elif arm == "kv":
+                        # The launch wrote the cache: the query is the front's.
+                        queries.append(kv_fronts[i].q)
+                        continue
                     else:
                         continue
                     out = gqa_prologue(
@@ -290,7 +342,7 @@ def _worker(
                         norm=norm,
                         rotary=rotary,
                         cache=caches[i],
-                        query_dtype=torch.bfloat16,
+                        query_dtype=kv_dtype,
                         return_kv=False,
                         solution=None,
                         override=None,
@@ -299,25 +351,41 @@ def _worker(
                 step.add_(1)
                 return queries
 
+            def as_compared(t: torch.Tensor) -> torch.Tensor:
+                # FP8 values as their bytes, which indexing and torch.equal take.
+                return t.view(torch.uint8) if t.element_size() == 1 else t
+
             def written(queries: list[torch.Tensor]) -> list[torch.Tensor]:
                 """The prepared queries and the K/V cache rows, ``[rows, -1]``."""
                 rows_kv = [
-                    t[slots].reshape(rows, -1).clone()
+                    as_compared(t)[slots].reshape(rows, -1).clone()
                     for c in caches
                     for t in (c.k_cache, c.v_cache)
                 ]
-                return [q.reshape(rows, -1).clone() for q in queries] + rows_kv
+                return [
+                    as_compared(q).reshape(rows, -1).clone() for q in queries
+                ] + rows_kv
 
-            for arm in ARMS:
+            for arm in (*arms, "split"):
                 forward(arm, True)
                 dist.barrier()
             torch.cuda.synchronize()
             dist.barrier()
+
+            def cleared() -> None:
+                # Each eager pass writes the caches from zero, so a pass that
+                # writes nothing cannot pass on the other's rows.
+                for c in caches:
+                    c.k_cache.zero_()
+                    c.v_cache.zero_()
+
             # One eager pass of each arm: the fronts must write the same bits.
-            want = written(forward("regular", False))
+            cleared()
+            want = written(forward(arms[0], False))
             torch.cuda.synchronize()
             dist.barrier()
-            got = written(forward("folded", False))
+            cleared()
+            got = written(forward(arms[1], False))
             torch.cuda.synchronize()
             dist.barrier()
             bits = len(got) == len(want) and all(
@@ -327,7 +395,7 @@ def _worker(
             torch.cuda.synchronize()
             dist.barrier()
             graphs, graph_queries = {}, {}
-            for arm in ARMS:
+            for arm in (*arms, "split"):
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
                     graph_queries[arm] = forward(arm, False)
@@ -336,14 +404,16 @@ def _worker(
             dist.barrier()
             times = []
             for _ in range(rounds):
-                for arm in ORDER:
+                for arm in _order(arms):
                     times.append(_median_us(graphs[arm]))
 
             def replayed_bits(times_each: int) -> tuple[list, list]:
-                """Replay the regular, then the folded graph ``times_each``
-                times back to back; each one's queries and K/V rows."""
+                """Replay the A, then the B graph ``times_each`` times back to
+                back, each from cleared caches; each one's queries and K/V
+                rows."""
                 out = []
-                for arm in ("regular", "folded"):
+                for arm in arms:
+                    cleared()
                     for _ in range(times_each):
                         graphs[arm].replay()
                     torch.cuda.synchronize()
@@ -351,9 +421,9 @@ def _worker(
                 dist.barrier()
                 return out[0], out[1]
 
-            regular, folded = replayed_bits(1)
-            replayed = all(torch.equal(a, b) for a, b in zip(regular, want)) and all(
-                torch.equal(a, b) for a, b in zip(folded, want)
+            first, second = replayed_bits(1)
+            replayed = all(torch.equal(a, b) for a, b in zip(first, want)) and all(
+                torch.equal(a, b) for a, b in zip(second, want)
             )
             stressed = 0
             base = [h.clone() for h in hs]
@@ -363,9 +433,9 @@ def _worker(
                 ).to(device)
                 for h, b in zip(hs, base):
                     h.copy_(b[perm])
-                regular, folded = replayed_bits(stress_replays)
+                first, second = replayed_bits(stress_replays)
                 stressed += int(
-                    not all(torch.equal(a, b) for a, b in zip(regular, folded))
+                    not all(torch.equal(a, b) for a, b in zip(first, second))
                 )
             for h, b in zip(hs, base):
                 h.copy_(b)
@@ -399,6 +469,7 @@ def _port() -> int:
 def _report(
     rows: int,
     routing: str,
+    arms: tuple[str, str],
     times: list[float],
     bits: bool,
     replayed: bool,
@@ -407,29 +478,32 @@ def _report(
     stress_replays: int,
 ) -> None:
     """Print one row count's figures (``times``: the max over the ranks of
-    every measurement, in ``ORDER`` per round)."""
-    per = len(ORDER)
+    every measurement, in ``_order(arms)`` per round)."""
+    order = _order(arms)
+    a, b = arms
+    per = len(order)
     rounds = [times[i : i + per] for i in range(0, len(times), per)]
     arm = {
-        a: [r[j] for r in rounds for j, b in enumerate(ORDER) if b == a] for a in ARMS
+        x: [r[j] for r in rounds for j, y in enumerate(order) if y == x]
+        for x in (*arms, "split")
     }
 
-    def mean_of(r: list[float], a: str) -> float:
-        return statistics.fmean(r[j] for j, b in enumerate(ORDER) if b == a)
+    def mean_of(r: list[float], x: str) -> float:
+        return statistics.fmean(r[j] for j, y in enumerate(order) if y == x)
 
-    delta = [mean_of(r, "folded") - mean_of(r, "regular") for r in rounds]
-    ratio = [mean_of(r, "folded") / mean_of(r, "regular") for r in rounds]
-    med = {a: statistics.median(v) for a, v in arm.items()}
+    delta = [mean_of(r, b) - mean_of(r, a) for r in rounds]
+    ratio = [mean_of(r, b) / mean_of(r, a) for r in rounds]
+    med = {x: statistics.median(v) for x, v in arm.items()}
     print(
         f"BENCH8F rows={rows} ({routing} routing, chain {VERIFY_ROWS}, "
-        f"{len(rounds)} ABBA rounds x {REPLAYS} replays): regular front "
-        f"{med['regular']:.2f} us, folded {med['folded']:.2f} us, split alone "
-        f"{med['split']:.2f} us per layer (medians, max over ranks); folded - "
-        f"regular {statistics.median(delta):+.2f} us per layer (rounds "
+        f"{len(rounds)} ABBA rounds x {REPLAYS} replays): {a} front "
+        f"{med[a]:.2f} us, {b} {med[b]:.2f} us, split alone "
+        f"{med['split']:.2f} us per layer (medians, max over ranks); {b} - "
+        f"{a} {statistics.median(delta):+.2f} us per layer (rounds "
         f"{min(delta):+.2f} .. {max(delta):+.2f}), ratio "
         f"{statistics.median(ratio):.4f} ({min(ratio):.4f} .. {max(ratio):.4f}); "
-        f"front cost over the split: regular {med['regular'] - med['split']:.2f} "
-        f"us, folded {med['folded'] - med['split']:.2f} us; bits equal: {bits}, "
+        f"front cost over the split: {a} {med[a] - med['split']:.2f} "
+        f"us, {b} {med[b] - med['split']:.2f} us; bits equal: {bits}, "
         f"after the timed replays: {replayed}, stress {stress} rounds x "
         f"{stress_replays} replays an arm: {stressed} rounds with differing bits "
         f"(max over ranks)",
@@ -449,6 +523,22 @@ def main() -> None:
         help="the experts' scale order (serving: tiles with --ergo-expert-scale-tiles)",
     )
     parser.add_argument(
+        "--arms",
+        default="regular,folded",
+        help=f"the pair of fronts to time, A,B from {FRONTS}",
+    )
+    parser.add_argument(
+        "--experts-in-launch",
+        action="store_true",
+        help="the back launch runs the routed experts (V1b-lite)",
+    )
+    parser.add_argument(
+        "--kv-dtype",
+        choices=("bf16", "fp8"),
+        default="bf16",
+        help="the next layer's KV cache (fp8: unit-scale E4M3 with FP8 queries)",
+    )
+    parser.add_argument(
         "--stress",
         type=int,
         default=0,
@@ -462,6 +552,14 @@ def main() -> None:
     )
     parser.add_argument("rows", type=int, nargs="*", default=[7, 14])
     args = parser.parse_args()
+    if args.experts_in_launch and args.scale_layout != "tiles":
+        raise SystemExit("--experts-in-launch reads tiled scales: --scale-layout tiles")
+    arms = tuple(args.arms.split(","))
+    if len(arms) != 2 or arms[0] == arms[1] or not set(arms) <= set(FRONTS):
+        raise SystemExit(f"--arms: two different fronts of {FRONTS}, got {args.arms}")
+    kv_dtype = {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}[args.kv_dtype]
+    if kv_dtype != torch.bfloat16 and "folded" in arms:
+        raise SystemExit("--kv-dtype fp8: the folded front has no FP8 form; use kv")
     for rows in args.rows:
         if rows not in layer.FRONT_FOLD_ROWS or rows % VERIFY_ROWS:
             raise SystemExit(
@@ -469,6 +567,9 @@ def main() -> None:
                 f"in {min(layer.FRONT_FOLD_ROWS)}-{max(layer.FRONT_FOLD_ROWS)} rows"
             )
     routing = "random" if args.routing is None else f"{os.path.basename(args.routing)}"
+    if args.experts_in_launch:
+        routing += ", experts in the back launch"
+    routing += f", {args.kv_dtype} KV cache and query"
     with mp.Manager() as manager:
         results = manager.dict()
         mp.spawn(
@@ -479,6 +580,9 @@ def main() -> None:
                 args.routing,
                 args.rounds,
                 args.scale_layout,
+                arms,
+                args.experts_in_launch,
+                kv_dtype,
                 args.stress,
                 args.stress_replays,
                 results,
@@ -491,6 +595,7 @@ def main() -> None:
             _report(
                 rows,
                 routing,
+                arms,
                 times,
                 bits,
                 replayed,

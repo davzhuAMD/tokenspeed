@@ -30,6 +30,10 @@ import sys
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.attention.prologue.types import (
+    FP8TensorScales,
+    HeadKVCache,
+)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -63,6 +67,7 @@ from tokenspeed.runtime.models.ergo_monokernel import (  # noqa: E402
     enable_decode_monokernels,
     experts_in_launch_switch,
     front_attention,
+    front_folds,
     front_tensors,
     model_reasons,
     row_gate,
@@ -147,6 +152,29 @@ def test_the_row_gate_keeps_larger_steps_regular(monkeypatch) -> None:
     monkeypatch.setitem(global_server_args_dict, "decode_monokernel_max_rows", 57)
     with pytest.raises(ValueError, match="take 1-56 rows"):
         row_gate()
+
+
+def test_the_kv_write_flag_needs_ergo_and_the_monokernel(tmp_path) -> None:
+    """--ergo-monokernel-kv-write only changes Ergo's folding launches:
+    without --decode-monokernel, or on another checkpoint, startup fails
+    instead of the flag doing nothing."""
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    def resolve(architecture: str, monokernel: bool) -> None:
+        (tmp_path / "config.json").write_text(
+            json.dumps({"architectures": [architecture]})
+        )
+        args = ServerArgs(model="x")
+        args.model = str(tmp_path)
+        args.decode_monokernel = monokernel
+        args.ergo_monokernel_kv_write = True
+        args.resolve_model_defaults()
+
+    with pytest.raises(ValueError, match="needs --decode-monokernel"):
+        resolve("ErgoForCausalLM", False)
+    with pytest.raises(ValueError, match="applies to Ergo only"):
+        resolve("LlamaForCausalLM", False)
+    resolve("ErgoForCausalLM", True)
 
 
 def test_the_last_launch_and_tapped_launches_return_whole_rows() -> None:
@@ -327,6 +355,37 @@ def test_a_launch_folds_by_the_next_layers_attention() -> None:
     assert list(attention) == [1]
     assert attention[1] is model.layers[2].attention.attn
     assert attention[1] is not model.layers[1].attention.attn
+
+
+def _head_cache(dtype: torch.dtype, scales=None) -> HeadKVCache:
+    """A one-head cache target of 16 slots, the launch's 7 rows."""
+    return HeadKVCache(
+        k_cache=torch.zeros(16, 1, 128, dtype=dtype),
+        v_cache=torch.zeros(16, 1, 128, dtype=dtype),
+        scales=scales,
+        slots=torch.arange(7),
+    )
+
+
+def test_a_launch_folds_where_the_next_layer_gets_the_fronts_bits() -> None:
+    """A launch folds the next layer's front where it rounds q, k and v once
+    to the dtypes that layer reads, as the prologue's store does: a BF16
+    query (store_prepared then writes its BF16 rows), or with the KV write
+    an FP8 query into a unit-scale FP8 cache. An FP8 query without the KV
+    write (store_prepared would convert the BF16 k and v rows again) and a
+    scaled FP8 cache keep the regular front."""
+    fp8 = torch.float8_e4m3fn
+    bf16 = torch.bfloat16
+    assert front_folds(bf16, None)
+    assert not front_folds(fp8, None)
+    assert front_folds(bf16, _head_cache(bf16))
+    assert not front_folds(fp8, _head_cache(bf16))
+    assert front_folds(fp8, _head_cache(fp8))
+    assert front_folds(bf16, _head_cache(fp8))
+    assert not front_folds(torch.float8_e5m2, _head_cache(fp8))
+    scaled = _head_cache(fp8, FP8TensorScales(k=0.5, v=2.0))
+    assert not front_folds(fp8, scaled)
+    assert not front_folds(bf16, _head_cache(torch.float16))
 
 
 def _ergo_args(tmp_path, **flags) -> ServerArgs:

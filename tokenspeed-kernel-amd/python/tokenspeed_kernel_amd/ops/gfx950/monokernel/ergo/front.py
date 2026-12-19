@@ -53,7 +53,15 @@ TokenSpeed's regular kernels'.
     one) with the prologue's reduction layout and roundings
     (``ops/gfx950/attention/gqa_prologue.py``); the value head is copied.
   - Results go to ``q_out``, ``k_out`` and ``v_out``, which the next layer's
-    ``PagedAttention.store_prepared`` writes to its cache.
+    ``PagedAttention.store_prepared`` writes to its cache. With ``KV`` (the
+    launch writes the next layer's K/V, ``--ergo-monokernel-kv-write``) the
+    key and value heads also store their rows into that layer's cache slots,
+    as the prologue's store does (same values, addressing and padding rule),
+    and the next layer skips ``store_prepared``.
+  - Every store rounds once to its destination's dtype: BF16, or E4M3 for an
+    FP8 query (``q_out``) and a unit-scale FP8 cache, from the FP32 norm and
+    rotation as the prologue's store converts them (``_gqa_store_tile``; the
+    value head from its BF16 GEMM output).
   - No separate task polls for the partials.
   - The counter is a running count of arrivals: every folding launch adds
     exactly 8 a head, so the eighth arrival of a launch sees the count's low
@@ -138,7 +146,13 @@ def _completes_head(mb, h):
 
 @gluon.jit
 def qkv_stage(
-    mb, task, front_ops, ROPE: gl.constexpr, NEOX: gl.constexpr, STAGE: gl.constexpr
+    mb,
+    task,
+    front_ops,
+    ROPE: gl.constexpr,
+    NEOX: gl.constexpr,
+    KV: gl.constexpr,
+    STAGE: gl.constexpr,
 ):
     """qkv task ``task``: head ``task // 8``'s FP32 partial over K slice
     ``task % 8``, then the head's steps in its last task (see the module
@@ -149,7 +163,7 @@ def qkv_stage(
         task: The task index, ``0 .. QKV_TASKS - 1``.
         front_ops: (the next layer's ``wqkv`` shard, BF16 ``[1280, 8192]`` in
             ``weights.bf16_tiles`` order; then :func:`_head_steps`'s).
-        ROPE, NEOX: :func:`_head_steps`'s.
+        ROPE, NEOX, KV: :func:`_head_steps`'s.
         STAGE: The stage name in the plan.
     """
     w = front_ops[0]
@@ -194,7 +208,7 @@ def qkv_stage(
         "qkvp", at, values.to(gl.int32, bitcast=True), mask=(r < R) & (c >= 0)
     )
     if _completes_head(mb, h):
-        _head_steps(mb, h, front_ops, ROPE, NEOX)
+        _head_steps(mb, h, front_ops, ROPE, NEOX, KV)
     mb.stamp(STAGE, trace.END)
 
 
@@ -228,15 +242,19 @@ def _head_values(mb, h, R: gl.constexpr, RP: gl.constexpr):
     return total.to(gl.bfloat16)
 
 
+@gluon.constexpr_function
+def _row_layout(num_warps):
+    """``[rows]``: a head's rows where :func:`_pair_layout` has them."""
+    return gl.SliceLayout(1, gl.SliceLayout(2, _pair_layout(num_warps)))
+
+
 @gluon.jit
-def _norm_rope_store(
+def _norm_rope(
     y,
     weight,
     cos_sin,
     cos_sin_stride,
     positions,
-    dst,
-    dst_stride,
     R: gl.constexpr,
     ROPE: gl.constexpr,
     NEOX: gl.constexpr,
@@ -245,8 +263,9 @@ def _norm_rope_store(
     ``gluon_gqa_prologue_gfx950`` runs them: ``x * rsqrt(mean(x^2) + eps) *
     w`` with the mean square in that kernel's reduction layout, rounded to
     BF16; with ``ROPE`` the rotation ``o1 = fma(x1, cos, -x2 * sin)``, ``o2 =
-    fma(x2, cos, x1 * sin)`` of GPT-J pairs (or NeoX halves with ``NEOX``);
-    stored to ``dst + row * dst_stride`` in BF16."""
+    fma(x2, cos, x1 * sin)`` of GPT-J pairs (or NeoX halves with ``NEOX``).
+    Returns the FP32 halves ``o1``, ``o2`` and their columns ``i1``, ``i2``
+    for :func:`_store_rows`."""
     nw: gl.constexpr = gl.num_warps()
     RP: gl.constexpr = y.shape[0]
     PL: gl.constexpr = _pair_layout(nw)
@@ -286,21 +305,66 @@ def _norm_rope_store(
     else:
         o1 = x1
         o2 = x2
-    rows = dst + t.to(gl.int64)[:, None] * dst_stride
+    return o1, o2, i1, i2
+
+
+@gluon.jit
+def _store_rows(rows, ok, o1, o2, i1, i2, NEOX: gl.constexpr):
+    """Store one head's rotated FP32 halves (:func:`_norm_rope`), rounded
+    once to the rows' dtype (BF16, or E4M3 at unit scale as the prologue's
+    store converts them): row ``t`` at pointer ``rows[t]``
+    (:func:`_row_layout`) where ``ok[t]``."""
+    PL: gl.constexpr = _pair_layout(gl.num_warps())
+    dt = rows.dtype.element_ty
     if NEOX:
-        gl.store(rows + i1[None, :], o1.to(gl.bfloat16), mask=ok)
-        gl.store(rows + i2[None, :], o2.to(gl.bfloat16), mask=ok)
+        gl.store(rows[:, None] + i1[None, :], o1.to(dt), mask=ok[:, None])
+        gl.store(rows[:, None] + i2[None, :], o2.to(dt), mask=ok[:, None])
     else:
-        pairs = gl.convert_layout(gl.join(o1.to(gl.bfloat16), o2.to(gl.bfloat16)), PL)
+        pairs = gl.convert_layout(gl.join(o1.to(dt), o2.to(dt)), PL)
         j = gl.arange(0, 2, gl.SliceLayout(0, gl.SliceLayout(0, PL)))
         col = (2 * gl.arange(0, HALF, gl.SliceLayout(1, gl.SliceLayout(0, PL))))[
             :, None
         ] + j[None, :]
-        gl.store(rows[:, :, None] + col[None, :, :], pairs, mask=ok[:, :, None])
+        gl.store(rows[:, None, None] + col[None, :, :], pairs, mask=ok[:, None, None])
 
 
 @gluon.jit
-def _head_steps(mb, h, front_ops, ROPE: gl.constexpr, NEOX: gl.constexpr):
+def _norm_rope_store(
+    y,
+    weight,
+    cos_sin,
+    cos_sin_stride,
+    positions,
+    dst,
+    dst_stride,
+    R: gl.constexpr,
+    ROPE: gl.constexpr,
+    NEOX: gl.constexpr,
+):
+    """:func:`_norm_rope`, stored to ``dst + row * dst_stride`` in ``dst``'s
+    dtype (:func:`_store_rows`)."""
+    RP: gl.constexpr = y.shape[0]
+    o1, o2, i1, i2 = _norm_rope(
+        y, weight, cos_sin, cos_sin_stride, positions, R, ROPE, NEOX
+    )
+    t = gl.arange(0, RP, _row_layout(gl.num_warps()))
+    _store_rows(dst + t.to(gl.int64) * dst_stride, t < R, o1, o2, i1, i2, NEOX)
+
+
+@gluon.jit
+def _cache_rows(cache, slots, page_size, stride_p, stride_s, t, R: gl.constexpr):
+    """Pointers to row ``t``'s slot of a ``[slots, 1, 128]`` or ``[pages,
+    page_size, 1, 128]`` cache (this rank's one KV head), addressed as the
+    prologue's store addresses them, in 64-bit offsets. ``slots`` holds the
+    launch's ``R`` rows (graph padding rows land in the dummy slot 0)."""
+    slot = gl.load(slots + t, mask=t < R, other=0).to(gl.int64)
+    return cache + (slot // page_size) * stride_p + (slot % page_size) * stride_s
+
+
+@gluon.jit
+def _head_steps(
+    mb, h, front_ops, ROPE: gl.constexpr, NEOX: gl.constexpr, KV: gl.constexpr
+):
     """Head ``h`` (query heads 0-7, the key head 8, the value head 9) of every
     row from its 8 partials (see the module docstring); run by the head's
     last qkv task.
@@ -310,17 +374,41 @@ def _head_steps(mb, h, front_ops, ROPE: gl.constexpr, NEOX: gl.constexpr):
         h: The head, ``0 .. HEADS - 1``.
         front_ops: (the next layer's ``wqkv`` tiles, q-norm gain, k-norm gain,
             FP32 RoPE table ``[positions, 128]`` (cosines, then sines),
-            its row stride, the rows' positions, ``q_out`` BF16 ``[rows,
-            1024]``, ``k_out`` and ``v_out`` BF16 ``[rows, 128]``).
+            its row stride, the rows' positions, ``q_out`` ``[rows, 1024]``
+            in the query dtype the next layer's attention reads (BF16, or
+            E4M3 with ``KV``), ``k_out`` and ``v_out`` BF16 ``[rows, 128]``;
+            then the next layer's cache: its ``k_cache`` and ``v_cache`` of
+            this rank's KV head (BF16, or unit-scale E4M3), the rows' write
+            ``slots``, the page size
+            (1 for ``[slots, 1, 128]``) and each cache's page and slot
+            strides in elements).
         ROPE: The next layer rotates (a sliding layer); without it the table
             and positions are not read.
         NEOX: Rotate NeoX halves instead of GPT-J pairs.
+        KV: Also write the key and value rows into the cache slots; without
+            it the cache operands are not read.
     """
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
-    _, q_norm, k_norm, cos_sin, cos_sin_stride, positions, q_out, k_out, v_out = (
-        front_ops
-    )
+    (
+        _,
+        q_norm,
+        k_norm,
+        cos_sin,
+        cos_sin_stride,
+        positions,
+        q_out,
+        k_out,
+        v_out,
+        k_cache,
+        v_cache,
+        slots,
+        page_size,
+        k_stride_p,
+        k_stride_s,
+        v_stride_p,
+        v_stride_s,
+    ) = front_ops
     y = _head_values(mb, h, R, RP)
     if h < Q_HEADS:
         _norm_rope_store(
@@ -336,28 +424,38 @@ def _head_steps(mb, h, front_ops, ROPE: gl.constexpr, NEOX: gl.constexpr):
             NEOX,
         )
     elif h == Q_HEADS:
-        _norm_rope_store(
-            y,
-            k_norm,
-            cos_sin,
-            cos_sin_stride,
-            positions,
-            k_out,
-            HEAD_DIM,
-            R,
-            ROPE,
-            NEOX,
+        # Each branch names its own rows (tk, tv): a name assigned in both
+        # branches of a runtime if must keep one type (layout) across them.
+        o1, o2, i1, i2 = _norm_rope(
+            y, k_norm, cos_sin, cos_sin_stride, positions, R, ROPE, NEOX
         )
+        tk = gl.arange(0, RP, _row_layout(gl.num_warps()))
+        _store_rows(k_out + tk.to(gl.int64) * HEAD_DIM, tk < R, o1, o2, i1, i2, NEOX)
+        if KV:
+            k_rows = _cache_rows(
+                k_cache, slots, page_size, k_stride_p, k_stride_s, tk, R
+            )
+            _store_rows(k_rows, tk < R, o1, o2, i1, i2, NEOX)
     else:
-        # The value head: the GEMM's BF16 output, unchanged.
+        # The value head: the GEMM's BF16 output, unchanged (converted once
+        # into an FP8 cache, as the prologue's store converts the value rows).
         RL: gl.constexpr = _reduce_layout(gl.num_warps())
-        t = gl.arange(0, RP, gl.SliceLayout(1, RL))
+        tv = gl.arange(0, RP, gl.SliceLayout(1, RL))
         c = gl.arange(0, HEAD_DIM, gl.SliceLayout(0, RL))
         gl.store(
-            v_out + t.to(gl.int64)[:, None] * HEAD_DIM + c[None, :],
+            v_out + tv.to(gl.int64)[:, None] * HEAD_DIM + c[None, :],
             y,
-            mask=(t < R)[:, None],
+            mask=(tv < R)[:, None],
         )
+        if KV:
+            v_rows = _cache_rows(
+                v_cache, slots, page_size, v_stride_p, v_stride_s, tv, R
+            )
+            gl.store(
+                v_rows[:, None] + c[None, :],
+                y.to(v_cache.dtype.element_ty),
+                mask=(tv < R)[:, None],
+            )
 
 
 __all__ = [

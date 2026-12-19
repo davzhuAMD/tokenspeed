@@ -25,6 +25,7 @@ from __future__ import annotations
 from typing import Any
 
 import torch
+from tokenspeed_kernel.ops.attention.prologue.types import KVCacheFormat
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -121,6 +122,24 @@ if _ergo_layer is not None:
         )
         return weights, scratch_pairs, front_rows
 
+    def _front_cache(cache):
+        """The launch's view of the next layer's cache target
+        (``ErgoFront.cache``), or None. It writes native BF16 and unit-scale
+        FP8 (E4M3) rows only."""
+        if cache is None:
+            return None
+        if (
+            cache.format not in (KVCacheFormat.NATIVE, KVCacheFormat.FP8)
+            or cache.k_cache.dtype not in _ergo_layer.FRONT_CACHE_DTYPES
+        ):
+            raise ValueError(
+                "the launch writes native BF16 and unit-scale FP8 KV caches only, "
+                f"not {cache.format.name} ({cache.k_cache.dtype})"
+            )
+        return _ergo_layer.FrontCache(
+            k_cache=cache.k_cache, v_cache=cache.v_cache, slots=cache.slots
+        )
+
     def _front(next_front: dict[str, Any] | None):
         """The next layer's packed attention front, or None."""
         if next_front is None:
@@ -200,7 +219,11 @@ if _ergo_layer is not None:
             None
             if front is None
             else _ergo_layer.FrontOutputs(
-                positions=front.positions, q=front.q, k=front.k, v=front.v
+                positions=front.positions,
+                q=front.q,
+                k=front.k,
+                v=front.v,
+                cache=_front_cache(front.cache),
             )
         )
         if weights.experts_in_launch:

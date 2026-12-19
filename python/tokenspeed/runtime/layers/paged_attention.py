@@ -472,9 +472,18 @@ class PagedAttention(nn.Module):
     def _write_target(
         self, q: torch.Tensor, ctx: ForwardContext
     ) -> HeadKVCache | LatentKVCache:
-        slots = ctx.attn_backend.padded_write_locations(
-            self, ctx.forward_mode, q.shape[0]
-        )
+        return self.write_target(q.shape[0], ctx)
+
+    def write_target(
+        self, rows: int, ctx: ForwardContext
+    ) -> HeadKVCache | LatentKVCache:
+        """This layer's cache target for the ``rows`` a forward carries (one
+        padded write slot a row), as the prologue writes it. Only a producer
+        that writes the layer's K/V itself takes it: Ergo's decode
+        monokernel with ``--ergo-monokernel-kv-write``, whose launch folds
+        this layer's front (``attention-prologue.md``, "Who writes the KV
+        cache")."""
+        slots = ctx.attn_backend.padded_write_locations(self, ctx.forward_mode, rows)
         return self._local_target(slots, ctx)
 
     def _local_target(

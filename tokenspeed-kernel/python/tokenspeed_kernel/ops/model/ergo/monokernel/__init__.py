@@ -36,7 +36,9 @@ platform has no monokernel for the layer.
 A layer packed with the next layer's attention front (``next_front``) can
 end its launch with that layer's q, k and v (:class:`ErgoFront`): the next
 layer then writes them to its cache with ``store_prepared`` and runs its
-attention, instead of its QKV projection and prologue.
+attention, instead of its QKV projection and prologue. Given that layer's
+cache target (``ErgoFront.cache``), the launch also writes the key and value
+rows into its cache, and the next layer attends without ``store_prepared``.
 """
 
 from __future__ import annotations
@@ -45,6 +47,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from tokenspeed_kernel.ops.attention.prologue.types import HeadKVCache
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
@@ -91,16 +94,25 @@ class ErgoFront:
 
     Attributes:
         positions: The rows' positions ``[rows]`` (int32 or int64).
-        q: BF16 ``[rows, 1024]``: the rank's query heads, normalized and
-            rotated as the next layer's prologue does.
+        q: ``[rows, 1024]``: the rank's query heads, normalized and
+            rotated as the next layer's prologue does, in the dtype its
+            attention reads: BF16, or FP8 (E4M3) with an FP8 ``cache``.
         k: BF16 ``[rows, 128]``: its key head, the same way.
         v: BF16 ``[rows, 128]``: its value head.
+        cache: The next layer's cache target for these rows
+            (``PagedAttention.write_target``: native BF16 or unit-scale FP8
+            ``[slots, 1, 128]`` or ``[pages, page_size, 1, 128]`` caches of
+            this rank's KV head, one slot a row), which the launch also
+            writes k and v into, converted as the prologue's store converts
+            them; or None when the next layer's ``store_prepared`` writes
+            them.
     """
 
     positions: torch.Tensor
     q: torch.Tensor
     k: torch.Tensor
     v: torch.Tensor
+    cache: HeadKVCache | None
 
 
 def _select(mode: str, max_rows: int, world: int, solution: str | None):
