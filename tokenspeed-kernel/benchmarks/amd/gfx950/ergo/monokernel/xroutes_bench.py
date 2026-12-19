@@ -290,7 +290,8 @@ def _worker(
                 for arm in ARMS
                 for a, b in zip(written(arm), eager[arm])
             )
-            stressed = 0
+            # Rounds in which each arm but the split differs from the split.
+            stressed = [0] * (len(ARMS) - 1)
             base = [h.clone() for h in hs]
             for k in range(stress):
                 perm = torch.randperm(
@@ -303,30 +304,32 @@ def _worker(
                         graphs[arm].replay()
                     torch.cuda.synchronize()
                 dist.barrier()
-                stressed += int(
-                    not all(
-                        torch.equal(a, b)
-                        for other in ARMS[1:]
-                        for a, b in zip(written("split"), written(other))
+                for j, other in enumerate(ARMS[1:]):
+                    stressed[j] += int(
+                        not all(
+                            torch.equal(a, b)
+                            for a, b in zip(written("split"), written(other))
+                        )
                     )
-                )
             for h, b in zip(hs, base):
                 h.copy_(b)
             gathered = [
                 torch.empty(len(times), dtype=torch.float64) for _ in range(WORLD)
             ]
             dist.all_gather(gathered, torch.tensor(times, dtype=torch.float64))
-            ok = [torch.empty(3, dtype=torch.int32) for _ in range(WORLD)]
+            ok = [
+                torch.empty(2 + len(stressed), dtype=torch.int32) for _ in range(WORLD)
+            ]
             dist.all_gather(
                 ok,
-                torch.tensor([int(bits), int(replayed), stressed], dtype=torch.int32),
+                torch.tensor([int(bits), int(replayed), *stressed], dtype=torch.int32),
             )
             if me == 0:
                 results[rows] = (
                     torch.stack(gathered).max(dim=0).values.tolist(),
                     all(int(o[0]) for o in ok),
                     all(int(o[1]) for o in ok),
-                    max(int(o[2]) for o in ok),
+                    [max(int(o[2 + j]) for o in ok) for j in range(len(stressed))],
                 )
             del graphs
     finally:
@@ -345,7 +348,7 @@ def _report(
     times: list[float],
     bits: bool,
     replayed: bool,
-    stressed: int,
+    stressed: list[int],
     stress: int,
     stress_replays: int,
 ) -> None:
@@ -386,9 +389,10 @@ def _report(
                 ("splitb", "split"),
             )
         )
-        + f"; bits equal: {bits}, after the timed replays: {replayed}, stress "
-        f"{stress} rounds x {stress_replays} replays an arm: {stressed} rounds "
-        f"with differing bits (max over ranks)",
+        + f"; bits equal: {bits}, after the timed replays: {replayed}; stress "
+        f"{stress} rounds x {stress_replays} replays an arm, rounds with bits "
+        f"differing from the split's (max over ranks): "
+        + ", ".join(f"{a} {n}" for a, n in zip(ARMS[1:], stressed)),
         flush=True,
     )
 
