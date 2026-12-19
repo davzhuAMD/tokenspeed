@@ -87,7 +87,6 @@ contiguous 1 KiB load. This is the E2M1-activation counterpart of
 from __future__ import annotations
 
 import dataclasses
-import functools
 from dataclasses import dataclass
 
 import torch
@@ -97,6 +96,11 @@ from tokenspeed_kernel_amd._extern import (
     shared_store_i32_masked,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import (
+    NUM_XCDS,
+    next_power_of_2,
+    num_compute_units,
+)
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
     _n16_weight_offset,
     _n32_scale_offset,
@@ -113,7 +117,6 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
 
 _MXFP4_BLOCK = gl.constexpr(32)
 # gfx950 (MI350/MI355) dispatches workgroups round-robin over 8 XCDs.
-_NUM_XCDS = 8
 # Route sets up to this size are grouped by expert in one program of the
 # quantization launch, in 16-route panels for the decode stages or in route
 # blocks for the block stages; larger sets run the chunked sort
@@ -680,7 +683,7 @@ def gluon_mxfp4_a4w4_moe_apply_sort_gfx950(
     W: gl.constexpr = gl.num_warps()
     C: gl.constexpr = _SORT_CHUNKS
     TILE: gl.constexpr = 64
-    OWN: gl.constexpr = _next_power_of_2((E + C - 1) // C)
+    OWN: gl.constexpr = next_power_of_2((E + C - 1) // C)
     chunk = gl.program_id(0)
     # LDS (a power-of-two allocation): [0, EXPERT_PAD) this chunk's next
     # row per expert, then 64 spare counters invalid routes bump; [2, 3) *
@@ -2048,11 +2051,6 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_persistent_gfx950(
 # ---------------------------------------------------------------------------
 
 
-@gluon.constexpr_function
-def _next_power_of_2(n):
-    return triton.next_power_of_2(n)
-
-
 @gluon.jit
 def _decode_stage1_tokens(
     tile,
@@ -2272,7 +2270,7 @@ def gluon_mxfp4_a4w4_moe_apply_decode_stage1_gfx950(
     a, words = _decode_stage1_load_a(0, tok_a, tok_s, xq_ptr, xs_ptr, count, H, WARPS_N)
     a_smem = gl.allocate_shared_memory(
         gl.uint8,
-        [_next_power_of_2(NUM_K // 2), 16, 256],
+        [next_power_of_2(NUM_K // 2), 16, 256],
         gl.SwizzledSharedLayout(16, 1, 8, [1, 0]),
     )
     for j in gl.static_range(NUM_K // 2):
@@ -2721,10 +2719,10 @@ class _A4W4Config:
 # as well.
 _CONFIGS = {
     32: _A4W4Config(
-        32, 64, 1, 4, True, 1, 512, 1, 4, 128, _NUM_XCDS, False, 0, 0, "", ".cg"
+        32, 64, 1, 4, True, 1, 512, 1, 4, 128, NUM_XCDS, False, 0, 0, "", ".cg"
     ),
     64: _A4W4Config(
-        64, 128, 1, 4, True, 2, 512, 1, 4, 128, _NUM_XCDS, False, 0, 0, "", ".cg"
+        64, 128, 1, 4, True, 2, 512, 1, 4, 128, NUM_XCDS, False, 0, 0, "", ".cg"
     ),
 }
 # From _PERSISTENT_S2_ROUTES_PER_EXPERT, where the persistent stage 2 does
@@ -2874,13 +2872,6 @@ _DECODE_STREAM_CONFIG = _A4W4DecodeConfig(False, 64, 4, 1, 128, 4, ".cg")
 # skewed routing loses where uniform routing still gains: a popular
 # expert's weights are re-read by each of its 16-route panels.
 _DECODE_STREAM_MAX_ROUTES_PER_EXPERT = 5
-
-
-@functools.lru_cache(maxsize=None)
-def _num_cus(device: torch.device) -> int:
-    """Compute units of ``device`` (queried once a device: every launch
-    selects its schedule with it)."""
-    return torch.cuda.get_device_properties(device).multi_processor_count
 
 
 def _wide_resident_stage1(
@@ -3065,7 +3056,7 @@ def _grouped_routing(
         hidden=hidden,
         panel=panel,
         block_view=_reads_block_view(
-            num_routes, num_experts, hidden, inter, _num_cus(device)
+            num_routes, num_experts, hidden, inter, num_compute_units(device)
         ),
         xq=torch.empty((num_tokens, hidden // 2), dtype=torch.uint8, device=device),
         xs=torch.empty((num_tokens, hidden // 32), dtype=torch.uint8, device=device),
@@ -3552,7 +3543,11 @@ def _run_decode_stage1(
     num_tokens, hidden = shape.num_tokens, shape.hidden
     device = routing.xq.device
     cfg = _decode_config(
-        shape.num_routes, shape.num_experts, hidden, shape.inter, _num_cus(device)
+        shape.num_routes,
+        shape.num_experts,
+        hidden,
+        shape.inter,
+        num_compute_units(device),
     )
     # Rows of both stages: the shared expert's, then the grouped ones.
     tile = _DECODE_TILE.value
@@ -3799,9 +3794,7 @@ def _run_stage2(
         if route_rows is not None:
             raise ValueError("the persistent stage 2 writes token-order route rows")
         num_n = n_chunk // cfg.s2_block_n
-        num_cus = torch.cuda.get_device_properties(
-            route_out.device
-        ).multi_processor_count
+        num_cus = num_compute_units(route_out.device)
         # Ranges over the worst-case blocks; ranges past the valid blocks exit.
         num_ranges = max(
             1, min(stage1.num_blocks, num_cus * cfg.s2_programs_per_cu // num_n)

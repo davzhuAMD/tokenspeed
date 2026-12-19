@@ -236,7 +236,7 @@ def test_plan_scorer_scores_are_bitwise_equal_across_chunk_widths() -> None:
     plan = _plan(cache, (6000,), 2048, seed=10)
     width = 2048
     cols = plan["pool_workspace_slots"].numel()
-    units = sparse_mla._device_compute_units(torch.cuda.current_device())
+    units = sparse_mla.num_compute_units(torch.cuda.current_device())
     row_sets = (slice(0, 2048), slice(2040, 2048), slice(1000, 1100))
     chunk_widths = {
         sparse_mla._kpool_plan_layout(

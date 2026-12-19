@@ -29,9 +29,10 @@ from tokenspeed_kernel_amd.ops._kda_records import (
     kda_retained_panel,
     validate_kda_retained_verify,
 )
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 
 cdna5 = gl.amd.cdna5
-_NUM_XCDS = gl.constexpr(8)
+_NUM_XCDS = gl.constexpr(NUM_XCDS)
 
 
 def _kda_value_splits(batch: int) -> int:

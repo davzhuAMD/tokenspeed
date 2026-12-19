@@ -32,6 +32,8 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_COMPUTE_UNITS, NUM_XCDS
+from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 
 cdna4 = gl.amd.cdna4
 async_copy = gl.amd.cdna4.async_copy
@@ -42,8 +44,6 @@ LARGEM_BLOCK_K = 64
 LARGEM_NUM_WARPS = 8
 LARGEM_WARPS_M = 2
 LARGEM_WARPS_N = 4
-LARGEM_NUM_XCDS = 8
-LARGEM_NUM_CUS = 256
 LARGEM_GROUP_SIZE_M = 4
 LARGEM_K_TILE_PAIR = 2 * LARGEM_BLOCK_K
 LARGEM_MIN_K = 4 * LARGEM_BLOCK_K
@@ -122,19 +122,7 @@ def largem_get_pids(
     num_pid_n = gl.cdiv(N, BN)
 
     if NUM_XCDS != 1:
-        pids_per_xcd = (GRID_MN + NUM_XCDS - 1) // NUM_XCDS
-        tall_xcds = GRID_MN % NUM_XCDS
-        tall_xcds = NUM_XCDS if tall_xcds == 0 else tall_xcds
-        xcd = pid % NUM_XCDS
-        local_pid = pid // NUM_XCDS
-        if xcd < tall_xcds:
-            pid = xcd * pids_per_xcd + local_pid
-        else:
-            pid = (
-                tall_xcds * pids_per_xcd
-                + (xcd - tall_xcds) * (pids_per_xcd - 1)
-                + local_pid
-            )
+        pid = _remap_xcd(pid, GRID_MN, NUM_XCDS)
 
     if GROUP_SIZE_M == 1:
         pid_m = pid // num_pid_n
@@ -834,13 +822,13 @@ def supports_gluon_mm_a16w16_prefill_gfx950(M: int, N: int, K: int) -> bool:
     if M < 1 or (N, K) not in _PREFILL_SHAPES:
         return False
     workgroups = triton.cdiv(M, LARGEM_BLOCK_M) * triton.cdiv(N, LARGEM_BLOCK_N)
-    rounds = triton.cdiv(workgroups, LARGEM_NUM_CUS)
-    if workgroups < _PREFILL_MIN_CU_UTILIZATION * rounds * LARGEM_NUM_CUS:
+    rounds = triton.cdiv(workgroups, NUM_COMPUTE_UNITS)
+    if workgroups < _PREFILL_MIN_CU_UTILIZATION * rounds * NUM_COMPUTE_UNITS:
         return False
     return (
         K < _PREFILL_LONG_K
         or rounds <= _PREFILL_LONG_K_MAX_ROUNDS
-        or workgroups >= _PREFILL_LONG_K_MIN_CU_UTILIZATION * rounds * LARGEM_NUM_CUS
+        or workgroups >= _PREFILL_LONG_K_MIN_CU_UTILIZATION * rounds * NUM_COMPUTE_UNITS
     )
 
 
@@ -933,7 +921,7 @@ def launch_gluon_mm_a16w16_prefill_skip_rows_gfx950(
         WARPS_M=LARGEM_WARPS_M,
         WARPS_N=LARGEM_WARPS_N,
         GRID_MN=grid_mn,
-        NUM_XCDS=LARGEM_NUM_XCDS,
+        NUM_XCDS=NUM_XCDS,
         GROUP_SIZE_M=LARGEM_GROUP_SIZE_M,
         num_warps=LARGEM_NUM_WARPS,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
@@ -1059,7 +1047,7 @@ def launch_gluon_mm_a16w16_prefill_gfx950(
         WARPS_M=LARGEM_WARPS_M,
         WARPS_N=LARGEM_WARPS_N,
         GRID_MN=grid_mn,
-        NUM_XCDS=LARGEM_NUM_XCDS,
+        NUM_XCDS=NUM_XCDS,
         GROUP_SIZE_M=LARGEM_GROUP_SIZE_M,
         num_warps=LARGEM_NUM_WARPS,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),

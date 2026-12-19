@@ -25,6 +25,7 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import num_compute_units
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import gemv
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
     gluon_mm_a16w16_medium_gfx950,
@@ -542,9 +543,7 @@ def launch_gluon_linear_attnres_partials_gfx950(
         raise ValueError("AttnRes epsilon must be positive")
 
     if gemv_projection:
-        cus = torch.cuda.get_device_properties(
-            hidden_states.device
-        ).multi_processor_count
+        cus = num_compute_units(hidden_states.device)
         _, _, block_n, block_k, _, num_warps = gemv._config(
             num_tokens, output_size, 7168, cus
         )

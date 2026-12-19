@@ -26,11 +26,11 @@ from __future__ import annotations
 from typing import Optional
 
 import torch
+from tokenspeed_kernel_amd.ops._launch import NUM_COMPUTE_UNITS
 from tokenspeed_kernel_amd.ops.gfx950.moe._common import (
     RaggedTensorMetadata,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
-    _CDNA4_NUM_CUS,
     _NON_K_PRESHUFFLE_BLOCK_SIZE,
     _PERSISTENT_TILES_THRESHOLD,
     _extract_gluon_raw_s,
@@ -217,7 +217,7 @@ def gluon_mxfp_dispatch_swiglu(
             grid_m_upper, _ = _dense_grid_dims(M, block_m)
         persistent = (grid_m_upper * grid_n) >= _PERSISTENT_TILES_THRESHOLD
         if persistent and num_ctas is None:
-            num_ctas = _CDNA4_NUM_CUS
+            num_ctas = NUM_COMPUTE_UNITS
     group_m, xcd_swizzle, w_cache_cg, _ = _prefill_launch_tuning(
         "dispatch",
         m=M,
@@ -426,7 +426,7 @@ def gluon_mxfp_combine(
             grid_m_upper, _ = _dense_grid_dims(M, block_m)
         persistent = (grid_m_upper * grid_n) >= _PERSISTENT_TILES_THRESHOLD
         if persistent and num_ctas is None:
-            num_ctas = _CDNA4_NUM_CUS
+            num_ctas = NUM_COMPUTE_UNITS
     group_m, xcd_swizzle, w_cache_cg, use_narrow_n_store_layout = (
         _prefill_launch_tuning(
             "combine",

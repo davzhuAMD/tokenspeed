@@ -33,6 +33,8 @@ from typing import NamedTuple
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
+from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import _get_partial_scratch
 from tokenspeed_kernel_amd.ops.gfx950.gemm.splitk import check_splitk_counters
 
@@ -44,7 +46,6 @@ GROUP_K = 128
 _GROUP = gl.constexpr(GROUP_K)
 # MI350X/MI355X dispatch workgroups round-robin over 8 XCDs, each with its
 # own L2. Only placement depends on it, never correctness.
-_NUM_XCDS = 8
 _LDS_BYTES = 160 << 10
 # Row buckets: a launch compiles the configuration of the smallest bucket
 # covering M, so M stays a runtime argument within a bucket.
@@ -68,22 +69,6 @@ def _launch_metadata(grid, kernel, args):
         + 2 * m * n
         + (8 * splits * m * n if splits > 1 else 0),
     }
-
-
-@gluon.jit
-def _xcd_local_pid(pid, num_programs, NUM_XCDS: gl.constexpr):
-    """Renumber programs so consecutive ids run on one XCD and share its L2:
-    XCD ``x`` runs ids ``[x * per_xcd, (x + 1) * per_xcd)``."""
-    per_xcd = gl.cdiv(num_programs, NUM_XCDS)
-    tall_xcds = num_programs % NUM_XCDS
-    tall_xcds = NUM_XCDS if tall_xcds == 0 else tall_xcds
-    xcd = pid % NUM_XCDS
-    local = pid // NUM_XCDS
-    if xcd < tall_xcds:
-        pid = xcd * per_xcd + local
-    else:
-        pid = tall_xcds * per_xcd + (xcd - tall_xcds) * (per_xcd - 1) + local
-    return pid
 
 
 @gluon.jit
@@ -195,7 +180,7 @@ def gluon_mm_fp8_blockscale_midm_gfx950(
     pid = gl.program_id(axis=0)
     num_pid_m = gl.cdiv(M, BLOCK_M)
     num_pid_n = gl.cdiv(N, BLOCK_N)
-    pid = _xcd_local_pid(pid, num_pid_m * num_pid_n * SPLIT_K, NUM_XCDS)
+    pid = _remap_xcd(pid, num_pid_m * num_pid_n * SPLIT_K, NUM_XCDS)
     pid_m = pid % num_pid_m
     rest = pid // num_pid_m
     split = rest % SPLIT_K
@@ -643,7 +628,7 @@ def launch_gluon_mm_fp8_blockscale_midm_gfx950(
         WARPS_N=config.warps_n,
         STAGES=config.stages,
         SPLIT_K=config.split_k,
-        NUM_XCDS=_NUM_XCDS,
+        NUM_XCDS=NUM_XCDS,
         num_warps=config.warps_m * config.warps_n,
         **extern_compile_options(),
     )

@@ -37,6 +37,7 @@ from tokenspeed_kernel_amd._triton import (
     tl,
     triton,
 )
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 
 __all__ = ["gluon_dsv41_dense_prefill_sparse_gfx950"]
 
@@ -867,8 +868,7 @@ def gluon_dsv41_dense_prefill_sparse_gfx950(
     assert block_k in (32, 64)
     assert topk3.size(2) % block_k == 0
 
-    num_xcds = 8
-    grid = (num_xcds, triton.cdiv(h, 64), triton.cdiv(s, num_xcds))
+    grid = (NUM_XCDS, triton.cdiv(h, 64), triton.cdiv(s, NUM_XCDS))
     kernel = (
         gluon_dsv41_dense_prefill_sparse_k64_gfx950
         if block_k == 64
@@ -898,7 +898,7 @@ def gluon_dsv41_dense_prefill_sparse_gfx950(
         float(softmax_scale),
         BLOCK_H=64,
         BLOCK_D=512,
-        NUM_XCDS=num_xcds,
+        NUM_XCDS=NUM_XCDS,
         # Two values at most, so a workspace crossing 2 GiB compiles once more.
         KV_INT64=kv3.numel() * kv3.element_size() >= 2**31,
         num_warps=4,

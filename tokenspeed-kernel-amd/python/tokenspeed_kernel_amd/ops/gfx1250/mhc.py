@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._math import reciprocal
 
 __all__ = [
     "gluon_mhc_apply_pre_gfx1250",
@@ -360,13 +361,6 @@ def _mhc_mixes_reduce_metadata(grid, kernel, args):
     }
 
 
-@gluon.jit
-def _reciprocal(x):
-    return gl.inline_asm_elementwise(
-        "v_rcp_f32 $0, $1", "=v,v", [x], dtype=gl.float32, is_pure=True, pack=1
-    )
-
-
 @gluon.jit(
     launch_metadata=_mhc_mixes_reduce_metadata,
     do_not_specialize=("num_tokens", "n_splits"),
@@ -490,14 +484,14 @@ def gluon_mhc_mixes_reduce_gfx1250(
     row_max = gl.max(comb, axis=2)
     comb = gl.exp(comb - row_max[:, :, None])
     row_sum = gl.sum(comb, axis=2)
-    comb = comb * _reciprocal(row_sum)[:, :, None] + HC_EPS
+    comb = comb * reciprocal(row_sum)[:, :, None] + HC_EPS
     col_sum = gl.sum(comb, axis=1)
-    comb = comb * _reciprocal(col_sum + HC_EPS)[:, None, :]
+    comb = comb * reciprocal(col_sum + HC_EPS)[:, None, :]
     for _ in gl.static_range(1, SINKHORN_ITERS):
         row_sum = gl.sum(comb, axis=2)
-        comb = comb * _reciprocal(row_sum + HC_EPS)[:, :, None]
+        comb = comb * reciprocal(row_sum + HC_EPS)[:, :, None]
         col_sum = gl.sum(comb, axis=1)
-        comb = comb * _reciprocal(col_sum + HC_EPS)[:, None, :]
+        comb = comb * reciprocal(col_sum + HC_EPS)[:, None, :]
     gl.store(comb_mix + out_tokens * 16 + out_matrix, comb, mask=out_live)
 
 

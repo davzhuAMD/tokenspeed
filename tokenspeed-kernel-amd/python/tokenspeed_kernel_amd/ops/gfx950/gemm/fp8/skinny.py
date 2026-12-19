@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, tl
+from tokenspeed_kernel_amd.ops._launch import check_aligned
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import _get_partial_scratch
 
 cdna4 = gl.amd.cdna4
@@ -499,7 +500,15 @@ def launch_gluon_mm_fp8_skinny_gfx950(
         )
     split_k, _ = _SKINNY_FP8_CONFIGS[(N, K)]
     num_tiles = N // SKINNY_FP8_BLOCK_N
-    _check_aligned(A=A, A_scales=A_scales, B=B, B_scales=B_scales, out=out)
+    check_aligned(
+        "skinny FP8 GEMM",
+        _POINTER_ALIGN_BYTES.value,
+        A=A,
+        A_scales=A_scales,
+        B=B,
+        B_scales=B_scales,
+        out=out,
+    )
     partials = _get_partial_scratch(
         A.device, num_tiles, split_k, SKINNY_FP8_BLOCK_N, SKINNY_FP8_PARTIAL_M
     )
@@ -516,17 +525,6 @@ def launch_gluon_mm_fp8_skinny_gfx950(
         partials, A_scales, B_scales, out, M, *_reduce_constexprs(N, K), num_warps=4
     )
     return out
-
-
-def _check_aligned(**tensors: torch.Tensor) -> None:
-    # The kernels state this alignment instead of specializing on it.
-    align = _POINTER_ALIGN_BYTES.value
-    for name, tensor in tensors.items():
-        if tensor.data_ptr() % align:
-            raise ValueError(
-                f"skinny FP8 GEMM needs a {align}-byte aligned {name}; got "
-                f"{tensor.data_ptr():#x}"
-            )
 
 
 def _main_warps(row_tile: int) -> int:

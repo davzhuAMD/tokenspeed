@@ -32,6 +32,7 @@ reuse. See ``v9_beyond_hotloop`` in ROCm/gfx950-gluon-tutorials.
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 
 
 @gluon.jit
@@ -46,19 +47,7 @@ def get_pids(
     pid = gl.program_id(axis=0)
 
     if NUM_XCDS != 1:
-        pids_per_xcd = (GRID_MN + NUM_XCDS - 1) // NUM_XCDS
-        tall_xcds = GRID_MN % NUM_XCDS
-        tall_xcds = NUM_XCDS if tall_xcds == 0 else tall_xcds
-        xcd = pid % NUM_XCDS
-        local_pid = pid // NUM_XCDS
-        if xcd < tall_xcds:
-            pid = xcd * pids_per_xcd + local_pid
-        else:
-            pid = (
-                tall_xcds * pids_per_xcd
-                + (xcd - tall_xcds) * (pids_per_xcd - 1)
-                + local_pid
-            )
+        pid = _remap_xcd(pid, GRID_MN, NUM_XCDS)
 
     if GROUP_SIZE_M == 1:
         pid_m = pid // num_pid_n

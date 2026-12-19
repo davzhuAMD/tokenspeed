@@ -22,6 +22,22 @@ A `repr=` argument on the JIT decorator replaces the compiled symbol shown by
 profilers. Its base string must also match the kernel's `def` name; the
 appended constexpr suffix is allowed.
 
+### Shared helpers
+
+Use these instead of defining them again in a kernel file:
+
+- `_launch.py`, for both architectures: the XCD count and the compute units of
+  a whole GPU (`NUM_XCDS`, `NUM_COMPUTE_UNITS`), the compute units of the GPU a
+  launch runs on (`num_compute_units`), `next_power_of_2`, and `check_aligned`
+  for kernels that state their pointer alignment.
+- `_math.py`, for both architectures: `reciprocal`, the approximate
+  `v_rcp_f32`.
+- `gfx950/_xcd.py`: `_remap_xcd`, which gives each XCD a contiguous range of
+  program ids so that neighboring tiles share its L2.
+
+A kernel cannot read a plain Python global. One that needs `NUM_XCDS` takes it
+as a constexpr argument or wraps it in `gl.constexpr`.
+
 ### Barriers
 
 Do not add `gl.barrier()` for shared-memory (LDS) hazards that the compiler

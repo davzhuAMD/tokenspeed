@@ -32,8 +32,8 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_COMPUTE_UNITS, NUM_XCDS
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
-    _NUM_CUS,
     _largem_warp_pipeline_xcd_tile,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.mxfp8.decode_mm import (
@@ -41,7 +41,6 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.mxfp8.decode_mm import (
     _mxfp8_split_reduce_gfx1250,
 )
 
-_NUM_XCDS = 8
 _GROUP_M = 4
 _SCALE_BLOCK = 32
 _BK512 = 512
@@ -1399,7 +1398,7 @@ def _bk512_split_k(m: int, n: int, k: int) -> int:
         (
             s
             for s in range(k_tiles // 2, 1, -1)
-            if k_tiles % s == 0 and ctas * s <= _NUM_CUS
+            if k_tiles % s == 0 and ctas * s <= NUM_COMPUTE_UNITS
         ),
         1,
     )
@@ -1425,10 +1424,10 @@ def _cluster_mm_config(
         not fp32_scales
         and m >= _BK256_MIN_M
         and n % _BK256_TILE == 0
-        and triton.cdiv(m, 512) * triton.cdiv(n, 512) * 4 > _NUM_CUS // 2
+        and triton.cdiv(m, 512) * triton.cdiv(n, 512) * 4 > NUM_COMPUTE_UNITS // 2
     ):
         return _BK256_TILE, 2, 1
-    if triton.cdiv(m, 128) * triton.cdiv(n, 128) * 4 <= _NUM_CUS:
+    if triton.cdiv(m, 128) * triton.cdiv(n, 128) * 4 <= NUM_COMPUTE_UNITS:
         if m > 128:
             return 64, 2, 1
         return 64, 1, _bk512_split_k(m, n, k)
@@ -1488,7 +1487,7 @@ def _launch_cluster_mm(
             CLUSTER=cluster,
             SPLIT_K=split_k,
             GROUP_M=_GROUP_M,
-            NUM_XCDS=_NUM_XCDS,
+            NUM_XCDS=NUM_XCDS,
             FP32_SCALES=fp32_scales,
             SINGLE_K_TILE=k // split_k <= _BK512,
             num_warps=8,
@@ -1528,7 +1527,7 @@ def _launch_cluster_mm(
         k,
         CLUSTER=cluster,
         GROUP_M=_GROUP_M,
-        NUM_XCDS=_NUM_XCDS,
+        NUM_XCDS=NUM_XCDS,
         num_warps=8,
         num_ctas=cluster * cluster,
         waves_per_eu=2,

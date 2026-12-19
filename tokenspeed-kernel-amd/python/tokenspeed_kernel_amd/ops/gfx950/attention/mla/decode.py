@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     _INV_LN2,
     _mfma_unscaled_fp8,
@@ -2711,8 +2712,6 @@ def gluon_mla_decode_query_rows_reduce_gfx950(
 
 _WAVE_WORKGROUPS = 256
 
-_NUM_XCDS = 8
-
 _DEFAULT_SMALL_BATCH_TARGET_WORKGROUPS = {
     1: 256,
     2: 128,
@@ -2903,7 +2902,7 @@ def _gluon_mla_decode_gfx950(
             )
         block_h = 64
         block_n = 64
-        num_xcds = _NUM_XCDS
+        num_xcds = NUM_XCDS
         if batch_size % 64 != 0:
             raise NotImplementedError(
                 "gluon MLA decode (bh64) is large-batch only and requires "
@@ -3690,7 +3689,7 @@ def launch_gluon_mla_decode_query_rows_gfx950(
         main_bucket = 1
         split_bucket = min(16, triton.next_power_of_2(splits))
         splits = min(_QUERY_ROWS_SPLIT_CAP, work_target)
-        block = triton.cdiv(batch, _NUM_XCDS) * _NUM_XCDS
+        block = triton.cdiv(batch, NUM_XCDS) * NUM_XCDS
         item_blocks = triton.cdiv(work_target + batch, block)
         items = block * item_blocks
         batch_pad = 16 if batch <= 16 else _QUERY_ROWS_BALANCE_MAX_BATCH

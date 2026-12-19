@@ -23,6 +23,7 @@
 
 import torch
 from tokenspeed_kernel_amd._triton import triton
+from tokenspeed_kernel_amd.ops._launch import num_compute_units
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
     _BF16_DECODE_CHUNK_N,
     _BF16_DECODE_NUM_WARPS,
@@ -38,7 +39,6 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
     _ROWS_Q_FORMATS,
     _check_fp8_rows_scorer_inputs,
     _check_standard_decode_metadata,
-    _device_compute_units,
     _fp8_rows_buffer_load,
     _fp8_rows_decode_shape,
     _fp8_rows_decode_splits,
@@ -226,9 +226,6 @@ def launch_gluon_dsa_index_candidates_gfx950(
         rows, q.shape[1], q_fp8=True
     )
     chunks = triton.cdiv(width, _BF16_DECODE_CHUNK_N)
-    device_index = q.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
     mxfp4_groups = index_k_format == "mxfp4" and query_group_size > 1
     if mxfp4_groups:
         # Each program scans its share of the request's live span, so the
@@ -239,8 +236,7 @@ def launch_gluon_dsa_index_candidates_gfx950(
                 _MXFP4_GROUP_MIN_SPLITS,
                 triton.next_power_of_2(
                     triton.cdiv(
-                        _MXFP4_GROUP_PROGRAMS_PER_CU
-                        * _device_compute_units(device_index),
+                        _MXFP4_GROUP_PROGRAMS_PER_CU * num_compute_units(q.device),
                         requests,
                     )
                 ),
@@ -257,7 +253,7 @@ def launch_gluon_dsa_index_candidates_gfx950(
         # About one run per resident program, each program working out its
         # run; rounding up each request's last run adds at most one run per
         # request. One binary serves each bucket of request counts.
-        work_target = _device_compute_units(device_index) * waves
+        work_target = num_compute_units(q.device) * waves
         grid = (requests, triton.cdiv(work_target, requests) + 1)
         batch_pad = 16 if requests <= 16 else _BALANCE_MAX_REQUESTS
     gluon_dsa_decode_topk_fp8_rows_gfx950[grid](

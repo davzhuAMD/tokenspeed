@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops._launch import next_power_of_2
 
 cdna5 = gl.amd.cdna5
 
@@ -46,10 +47,6 @@ def _route_launch_metadata(grid, kernel, args):
         + experts * args["bias_ptr"].element_size()
         + tokens * topk * 8,
     }
-
-
-def _next_pow2(value: int) -> int:
-    return 1 << (max(1, value) - 1).bit_length()
 
 
 @gluon.jit(
@@ -221,8 +218,8 @@ def launch_gluon_sigmoid_bias_topk_route_gfx1250(
         weights.stride(1),
         E=experts,
         TOPK=topk,
-        EP=_next_pow2(experts),
-        TKP=_next_pow2(topk),
+        EP=next_power_of_2(experts),
+        TKP=next_power_of_2(topk),
         NORMALIZE_TOPK_WEIGHTS=normalize_topk_weights,
         ROUTED_SCALING_FACTOR=float(routed_scaling_factor),
         NUM_WARPS=num_warps,

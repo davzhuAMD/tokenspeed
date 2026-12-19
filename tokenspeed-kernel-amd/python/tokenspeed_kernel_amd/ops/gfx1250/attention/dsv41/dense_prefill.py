@@ -30,6 +30,8 @@ import math
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
+from tokenspeed_kernel_amd.ops.gfx1250.attention._common import _warp_split_row_layout
 
 __all__ = ["launch_gluon_dsv41_dense_prefill_gfx1250"]
 
@@ -38,7 +40,6 @@ _BLOCK_H = 16
 _NUM_WARPS = 4
 # Each wave owns 32 rows of a step: one K step of its PV WMMA.
 _WAVE_ROWS = 32
-_NUM_XCDS = 8
 
 
 def _prefill_launch_metadata(grid, kernel, args):
@@ -56,19 +57,6 @@ def _prefill_launch_metadata(grid, kernel, args):
         "bytes": tokens * grid[1] * width * (head_dim * 2 + 4)
         + 2 * q.numel() * q.element_size(),
     }
-
-
-@gluon.constexpr_function
-def _warp_split_row_layout(rows, num_warps, warp_size):
-    """Rows split into contiguous per-wave blocks, replicated across lanes."""
-    rows_per_warp = rows // num_warps
-    return gl.DistributedLinearLayout(
-        reg_bases=[[1 << i] for i in range(rows_per_warp.bit_length() - 1)],
-        lane_bases=[[0]] * (warp_size.bit_length() - 1),
-        warp_bases=[[rows_per_warp << i] for i in range(num_warps.bit_length() - 1)],
-        block_bases=[],
-        shape=[rows],
-    )
 
 
 @gluon.jit
@@ -554,7 +542,7 @@ def launch_gluon_dsv41_dense_prefill_gfx1250(
         BLOCK_H=_BLOCK_H,
         WAVE_ROWS=_WAVE_ROWS,
         HEAD_DIM=512,
-        NUM_XCDS=_NUM_XCDS,
+        NUM_XCDS=NUM_XCDS,
         num_warps=_NUM_WARPS,
     )
     return output

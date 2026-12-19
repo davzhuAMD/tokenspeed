@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import next_power_of_2
 
 cdna4 = gl.amd.cdna4
 _ROUTE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -37,10 +38,6 @@ _ROUTE_GL_DTYPE = {
     torch.bfloat16: gl.bfloat16,
     torch.float32: gl.float32,
 }
-
-
-def _next_pow2(x: int) -> int:
-    return 1 << (max(1, x) - 1).bit_length()
 
 
 @gluon.jit
@@ -382,7 +379,7 @@ def invoke_softmax_topk_route_gluon(
         (M, topk), dtype=torch.float32, device=router_logits.device
     )
     bias = correction_bias if correction_bias is not None else topk_weights
-    nw = min(_next_pow2(M), 4)
+    nw = min(next_power_of_2(M), 4)
     _softmax_topk_route_gluon_kernel[(1,)](
         router_logits,
         bias,
@@ -398,9 +395,9 @@ def invoke_softmax_topk_route_gluon(
         M=M,
         E=E,
         TOPK=topk,
-        MP=_next_pow2(M),
-        EP=_next_pow2(E),
-        TKP=_next_pow2(topk),
+        MP=next_power_of_2(M),
+        EP=next_power_of_2(E),
+        TKP=next_power_of_2(topk),
         HAS_BIAS=correction_bias is not None,
         NORMALIZE_TOPK_WEIGHTS=normalize_topk_weights,
         ROUTED_SCALING_FACTOR=float(routed_scaling_factor),
@@ -423,7 +420,7 @@ def _launch_sigmoid_bias_topk_route_gluon(
     topk_weights = torch.empty(
         (M, topk), dtype=torch.float32, device=router_logits.device
     )
-    nw = 1 if M == 1 else min(max(_next_pow2(M), 4), 8)
+    nw = 1 if M == 1 else min(max(next_power_of_2(M), 4), 8)
     _sigmoid_bias_topk_route_gluon_kernel[(1,)](
         router_logits,
         correction_bias,
@@ -439,9 +436,9 @@ def _launch_sigmoid_bias_topk_route_gluon(
         M,
         E=E,
         TOPK=topk,
-        MP=_next_pow2(M),
-        EP=_next_pow2(E),
-        TKP=_next_pow2(topk),
+        MP=next_power_of_2(M),
+        EP=next_power_of_2(E),
+        TKP=next_power_of_2(topk),
         NORMALIZE_TOPK_WEIGHTS=normalize_topk_weights,
         ROUTED_SCALING_FACTOR=float(routed_scaling_factor),
         X_DTYPE=_ROUTE_GL_DTYPE[router_logits.dtype],
@@ -751,8 +748,8 @@ def invoke_sigmoid_bias_topk_route_prefill_gluon(
         topk_weights.stride(1),
         E=experts,
         TOPK=topk,
-        EP=_next_pow2(experts),
-        TKP=_next_pow2(topk),
+        EP=next_power_of_2(experts),
+        TKP=next_power_of_2(topk),
         NORMALIZE_TOPK_WEIGHTS=normalize_topk_weights,
         ROUTED_SCALING_FACTOR=float(routed_scaling_factor),
         X_DTYPE=_ROUTE_GL_DTYPE[router_logits.dtype],

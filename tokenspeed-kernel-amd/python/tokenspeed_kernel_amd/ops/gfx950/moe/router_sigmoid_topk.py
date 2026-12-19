@@ -37,11 +37,10 @@ lower expert id, and the selected BF16 scores normalized and scaled in BF16
 
 from __future__ import annotations
 
-import functools
-
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import num_compute_units
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp4_gemm import (
     A4W4PreparedRouting,
     _group_routes_one_program,
@@ -411,11 +410,6 @@ ROUTER_TOPK_MAX_EXPERTS = 512
 _SMALL_TILE_WARPS = 4
 
 
-@functools.cache
-def _num_cus(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
 def _launch_shape(
     num_tokens: int, hidden: int, experts: int, num_cus: int
 ) -> tuple[int, int]:
@@ -492,7 +486,7 @@ def launch_gluon_router_sigmoid_bias_topk_gfx950(
     if hidden % 512:
         raise ValueError(f"hidden size {hidden} is not a multiple of 512")
     block_k, num_warps = _launch_shape(
-        num_tokens, hidden, experts, _num_cus(x.device.index)
+        num_tokens, hidden, experts, num_compute_units(x.device)
     )
     device = x.device
     topk_ids = torch.empty((num_tokens, top_k), dtype=torch.int32, device=device)

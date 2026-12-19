@@ -23,11 +23,11 @@
 from __future__ import annotations
 
 import builtins
-import functools
 from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops._launch import num_compute_units
 from tokenspeed_kernel_amd.ops.gfx1250.attention._common import (
     _INV_LN2_VALUE,
     _LN2,
@@ -1083,11 +1083,6 @@ def _cdiv(x: int, y: int) -> int:
     return (x + y - 1) // y
 
 
-@functools.cache
-def _num_cus(device: int) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
-
-
 def _causal_tiles(q_len: int, kv_len: int, block_m: int, block_n: int) -> list[int]:
     """Key tiles each causal query block attends to."""
     tiles = []
@@ -1119,7 +1114,7 @@ def get_config(
     waves_per_eu = 3 if is_fp8 else 1
     batch_size = cu_seqlens_q.numel() - 1
     num_q_blocks = _cdiv(max_seqlen_q, block_m)
-    split_programs = _num_cus(q.device.index) * waves_per_eu
+    split_programs = num_compute_units(q.device) * waves_per_eu
     max_splits = 1
     split_tiles = _SPLIT_MIN_TILES
     split_slots = 0

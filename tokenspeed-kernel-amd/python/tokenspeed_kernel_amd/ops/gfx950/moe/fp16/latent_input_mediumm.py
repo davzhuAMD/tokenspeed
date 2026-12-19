@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
     _mfma_lds_gload_layout_a,
     _mfma_lds_gload_layout_b,
@@ -72,7 +73,6 @@ _WARPS = {_BLOCK_M: (2, 4), _BLOCK_M_UPPER: (4, 2)}
 _NUM_BUFFERS = 3
 # Whether a row tile uses the per-XCD schedule and the pipelined K tail.
 _XCD_SCHEDULE = {_BLOCK_M: False, _BLOCK_M_UPPER: True}
-_NUM_XCDS = 8
 
 
 def _mediumm_launch_metadata(grid, kernel, args):
@@ -484,7 +484,7 @@ def launch_gluon_latent_input_mediumm_gfx950(
         BLOCK_N=_BLOCK_N,
         BLOCK_K=_BLOCK_K,
         NUM_BUFFERS=_NUM_BUFFERS,
-        NUM_XCDS=_NUM_XCDS,
+        NUM_XCDS=NUM_XCDS,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
     )
 

@@ -179,7 +179,7 @@ def _launch_scorer(
     programs: int,
 ) -> None:
     """Launch the scorer on ``programs`` programs with the launcher's tiles."""
-    rows = sparse_mla._next_power_of_two(q_len)
+    rows = sparse_mla.next_power_of_2(q_len)
     shape = sparse_mla._standard_decode_shape(rows, q_scales is not None)
     scale_arg = q_scales if q_scales is not None else weights
     gluon_dsa_decode_topk_standard_gfx950[(programs,)](
@@ -211,7 +211,7 @@ def _launch_scorer(
         WARPS_N=shape.warps_n,
         NUM_STAGES=sparse_mla._STANDARD_DECODE_NUM_STAGES,
         RUN_PAGES=sparse_mla._STANDARD_DECODE_RUN_PAGES,
-        BATCH_PAD=max(64, sparse_mla._next_power_of_two(seq_lens.numel())),
+        BATCH_PAD=max(64, sparse_mla.next_power_of_2(seq_lens.numel())),
         Q_IS_FP8=q_scales is not None,
         USE_BUFFER_STORE=True,
         num_warps=shape.warps_m * shape.warps_n,

@@ -480,7 +480,7 @@ def test_fp8_pages_decode_programs_follow_the_gpu_not_the_table_width() -> None:
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import sparse_mla
 
     device = torch.device(_DEVICE)
-    units = sparse_mla._device_compute_units(torch.cuda.current_device())
+    units = sparse_mla.num_compute_units(torch.cuda.current_device())
     for requests in (1, 4, 16, 32):
         wave = -(-4 * units // requests)
         for chunks in (8, 256, 1024, 4096, 16384):

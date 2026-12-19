@@ -28,6 +28,20 @@ _LN2_VALUE = 0.6931471805599453
 _LN2 = tl.constexpr(_LN2_VALUE)
 
 
+@gluon.constexpr_function
+def _warp_split_row_layout(rows, num_warps, warp_size):
+    """Rows split into contiguous per-warp blocks, replicated across lanes: TDM
+    gathers take lane-uniform row indices, so each warp gathers its own rows."""
+    rows_per_warp = rows // num_warps
+    return gl.DistributedLinearLayout(
+        reg_bases=[[1 << i] for i in range(rows_per_warp.bit_length() - 1)],
+        lane_bases=[[0]] * (warp_size.bit_length() - 1),
+        warp_bases=[[rows_per_warp << i] for i in range(num_warps.bit_length() - 1)],
+        block_bases=[],
+        shape=[rows],
+    )
+
+
 @gluon.jit
 def maximum(a, b, propagate_nan: gl.constexpr = tl.PropagateNan.ALL):
     return gl.maximum(a, b, propagate_nan=propagate_nan)

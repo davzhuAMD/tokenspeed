@@ -44,9 +44,10 @@ from __future__ import annotations
 import struct
 
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import trace
 
-XCDS = gl.constexpr(8)
+XCDS = gl.constexpr(NUM_XCDS)
 # The literal of the s_mov_b32 after the kernel's s_getpc_b64. It must occur
 # once in a kernel's .text: call code_pointer from one place.
 MARKER = 0x5EC0DE01

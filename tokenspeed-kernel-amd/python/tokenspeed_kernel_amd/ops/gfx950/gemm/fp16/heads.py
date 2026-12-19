@@ -52,7 +52,9 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.pipelined import _direct_load_layout
 
 cdna4 = gl.amd.cdna4
 async_copy = gl.amd.cdna4.async_copy
@@ -74,21 +76,6 @@ def _heads_launch_metadata(grid, kernel, args):
         "bytes": (column_tiles * m * k + row_tiles * n * k) * h * elem
         + m * h * n * out_elem,
     }
-
-
-@gluon.constexpr_function
-def _direct_load_layout(shared_layout, num_warps: int):
-    """Register layout whose waves each write one contiguous LDS span (see
-    the pipelined dense GEMM)."""
-    bases = [list(b) for b in shared_layout.offset_bases]
-    warp_bits = num_warps.bit_length() - 1
-    return gl.DistributedLinearLayout(
-        reg_bases=bases[0:3] + bases[9 + warp_bits :],
-        lane_bases=bases[3:9],
-        warp_bases=bases[9 : 9 + warp_bits],
-        block_bases=[],
-        shape=shared_layout.shape,
-    )
 
 
 @gluon.jit
@@ -492,7 +479,6 @@ _HEADS_CONFIGS: dict[tuple[int, int], _HeadsConfig] = {
     # MLA value projection (w_vc).
     (256, 512): _HeadsConfig(128, 256, 32, 2, 4, 3),
 }
-_NUM_XCDS = 8
 
 
 def supports_gluon_bmm_a16w16_heads_gfx950(n: int, k: int) -> bool:
@@ -603,7 +589,7 @@ def launch_gluon_bmm_a16w16_heads_gfx950(
         WARPS_M=config.warps_m,
         WARPS_N=config.warps_n,
         NUM_STAGES=config.num_stages,
-        NUM_XCDS=_NUM_XCDS,
+        NUM_XCDS=NUM_XCDS,
         QUANT_GROUP=quant_group,
         **fold.constexprs,
         num_warps=config.warps_m * config.warps_n,

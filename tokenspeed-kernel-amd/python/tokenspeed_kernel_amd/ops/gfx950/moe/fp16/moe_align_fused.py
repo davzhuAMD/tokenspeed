@@ -48,15 +48,12 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import next_power_of_2
 from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.moe_align_device import (
     _ZERO_BLOCK,
     _zero_block,
     _zero_target,
 )
-
-
-def _next_pow2(x: int) -> int:
-    return 1 << max(0, (x - 1)).bit_length()
 
 
 @gluon.jit(do_not_specialize=("G", "sentinel", "zero_numel"))
@@ -76,8 +73,8 @@ def _fused_align_kernel(
     em_max,
     zero_numel,  # 16-byte vectors to clear
     TOPK: gl.constexpr,
-    GP: gl.constexpr,  # next_pow2(G) == nb_max
-    EP: gl.constexpr,  # next_pow2(num_experts)
+    GP: gl.constexpr,  # next_power_of_2(G) == nb_max
+    EP: gl.constexpr,  # next_power_of_2(num_experts)
     EXPERT_START: gl.constexpr,
     INIT_TILE: gl.constexpr,
     ZERO_BLOCK: gl.constexpr,
@@ -189,10 +186,10 @@ def moe_align_block_size_fused(
     assert M <= block_m, f"fused small-M align needs M ({M}) <= block_m ({block_m})"
 
     # Bucket static bounds so changing live token counts reuses compiled code.
-    NB_MAX = _next_pow2(max(1, G))
+    NB_MAX = next_power_of_2(max(1, G))
     EM_MAX = NB_MAX * block_m
-    GP = _next_pow2(G)
-    EP = _next_pow2(num_experts)
+    GP = next_power_of_2(G)
+    EP = next_power_of_2(num_experts)
 
     ids = topk_ids.reshape(-1).to(torch.int32).contiguous()
     wts = topk_weights.reshape(-1).to(torch.float32).contiguous()

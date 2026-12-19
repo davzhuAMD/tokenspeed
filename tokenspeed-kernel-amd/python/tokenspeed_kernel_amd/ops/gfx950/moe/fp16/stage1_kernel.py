@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 from tokenspeed_kernel_amd.ops.gfx950.moe.fp16._grid import get_pids
 
 
@@ -409,7 +410,7 @@ def invoke_stage1(
     BLOCK_N: int,
     BLOCK_K: int | None = None,
     num_warps: int = 4,
-    num_xcds: int = 8,
+    num_xcds: int = NUM_XCDS,
     group_size_m: int = 8,
     split_k: int | None = None,
     w1_scale: torch.Tensor | None = None,

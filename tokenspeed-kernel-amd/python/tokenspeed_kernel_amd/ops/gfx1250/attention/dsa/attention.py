@@ -34,7 +34,11 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
-from tokenspeed_kernel_amd.ops.gfx1250.attention._common import _INV_LN2
+from tokenspeed_kernel_amd.ops._launch import NUM_COMPUTE_UNITS
+from tokenspeed_kernel_amd.ops.gfx1250.attention._common import (
+    _INV_LN2,
+    _warp_split_row_layout,
+)
 
 __all__ = [
     "launch_gluon_dsa_decode_gfx1250",
@@ -43,7 +47,6 @@ __all__ = [
 
 _REGISTERED_TOPK_WIDTHS = (512, 1024, 2048, 2049, 2050, 2051)
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
-_GFX1250_COMPUTE_UNITS = 256
 
 
 @gluon.constexpr_function
@@ -61,19 +64,6 @@ def _key_parallel_warp_bases(block_k, num_warps):
             bases.append([head_tiles, 0])
             head_tiles *= 2
     return bases
-
-
-@gluon.constexpr_function
-def _warp_split_slot_layout(block_k, num_warps, warp_size):
-    # TDM gathers take lane-uniform row indices; each warp gathers its own rows.
-    rows_per_warp = block_k // num_warps
-    return gl.DistributedLinearLayout(
-        reg_bases=[[1 << i] for i in range(rows_per_warp.bit_length() - 1)],
-        lane_bases=[[0]] * (warp_size.bit_length() - 1),
-        warp_bases=[[rows_per_warp << i] for i in range(num_warps.bit_length() - 1)],
-        block_bases=[],
-        shape=[block_k],
-    )
 
 
 @gluon.jit
@@ -226,7 +216,7 @@ def _dsa_selected_dense_wmma_kernel(
     k_rope_shared_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[ROPE_LAYOUT_DIM, K_WIDTH]], [BLOCK_K, ROPE_LAYOUT_DIM], [1, 0]
     )
-    slot_layout: gl.constexpr = _warp_split_slot_layout(BLOCK_K, NUM_WARPS, WARP_SIZE)
+    slot_layout: gl.constexpr = _warp_split_row_layout(BLOCK_K, NUM_WARPS, WARP_SIZE)
     slot_shared_layout: gl.constexpr = gl.SwizzledSharedLayout(
         vec=1, per_phase=1, max_phase=1, order=[1, 0]
     )
@@ -1094,7 +1084,7 @@ def _select_num_kv_splits(
         target_waves = 2
     else:
         target_waves = 4
-    target_ctas = _GFX1250_COMPUTE_UNITS * target_waves
+    target_ctas = NUM_COMPUTE_UNITS * target_waves
     occupancy_splits = max(1, target_ctas // base_ctas)
 
     # Cap split count where reduction overhead outweighs additional parallelism.
@@ -1136,7 +1126,7 @@ def _select_decode_block_h(
         kv_lora_rank=kv_lora_rank,
     )
     ctas = num_tokens * triton.cdiv(num_heads, 16) * num_kv_splits
-    return 16 if ctas >= _GFX1250_COMPUTE_UNITS else 8
+    return 16 if ctas >= NUM_COMPUTE_UNITS else 8
 
 
 def _run_dense(

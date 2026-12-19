@@ -33,6 +33,7 @@ from tokenspeed_kernel_amd._triton import (
     tl,
     triton,
 )
+from tokenspeed_kernel_amd.ops._launch import next_power_of_2, num_compute_units
 from tokenspeed_kernel_amd.ops.gfx1250.moe._common import (
     FP4,
     FnSpecs,
@@ -1791,10 +1792,6 @@ _ROUTE_GL_DTYPE = {
 }
 
 
-def _route_next_pow2(value: int) -> int:
-    return 1 << (max(1, value) - 1).bit_length()
-
-
 @gluon.jit
 def _precomputed_topk_route_m1_canonical_gfx1250_kernel(
     topk_ids_ptr,
@@ -2274,10 +2271,10 @@ def _precomputed_topk_route_small_m_gfx1250(
             topk_weights.stride(1),
             E=num_experts,
             TOPK=topk,
-            GP=_route_next_pow2(gates),
-            EP=_route_next_pow2(num_experts),
+            GP=next_power_of_2(gates),
+            EP=next_power_of_2(num_experts),
             MAX_BLOCKS=max_blocks,
-            MAX_BLOCKS_POW2=_route_next_pow2(max_blocks),
+            MAX_BLOCKS_POW2=next_power_of_2(max_blocks),
             NB=_ROUTE_NB,
             OUTPUT_DTYPE=_ROUTE_GL_DTYPE[topk_weights.dtype],
             NUM_WARPS=num_warps,
@@ -2305,11 +2302,11 @@ def _precomputed_topk_route_small_m_gfx1250(
             stride_bs=block_schedule.stride(0),
             E=num_experts,
             TOPK=topk,
-            GP=max(_route_next_pow2(gates), lanes),
+            GP=max(next_power_of_2(gates), lanes),
             # Bin E collects invalid ids and bin E + 1 padding rows.
-            EP=max(_route_next_pow2(num_experts + 2), lanes),
+            EP=max(next_power_of_2(num_experts + 2), lanes),
             CH=_SMALL_ROUTE_CHUNK,
-            MAX_BLOCKS_POW2=max(_route_next_pow2(max_blocks), lanes),
+            MAX_BLOCKS_POW2=max(next_power_of_2(max_blocks), lanes),
             NB=_ROUTE_NB,
             OUTPUT_DTYPE=_ROUTE_GL_DTYPE[topk_weights.dtype],
             NUM_WARPS=num_warps,
@@ -2674,7 +2671,7 @@ def _precomputed_topk_route_large_m_gfx1250(
     gates = tokens * topk
     num_programs = triton.cdiv(gates, _large_route_chunk(num_experts, gates))
     tokens_per_program = triton.cdiv(gates, num_programs)
-    route_block = _route_next_pow2(tokens_per_program)
+    route_block = next_power_of_2(tokens_per_program)
     device = topk_ids.device
     slice_sizes = torch.empty(num_experts, dtype=torch.int32, device=device)
     slice_offsets = torch.empty(num_experts + 1, dtype=torch.int32, device=device)
@@ -2701,7 +2698,7 @@ def _precomputed_topk_route_large_m_gfx1250(
         device=device,
     )
     expert_totals = torch.empty(num_experts, dtype=torch.int32, device=device)
-    expert_pad = _route_next_pow2(num_experts)
+    expert_pad = next_power_of_2(num_experts)
 
     _precomputed_topk_route_large_stage1_gfx1250_kernel[(num_programs,)](
         topk_ids,
@@ -2729,7 +2726,7 @@ def _precomputed_topk_route_large_m_gfx1250(
         expert_totals,
         E=num_experts,
         NUM_PROGRAMS=num_programs,
-        SCAN_BLOCK=_route_next_pow2(num_programs),
+        SCAN_BLOCK=next_power_of_2(num_programs),
         EXPERT_BLOCK=_LARGE_ROUTE_SCAN_EXPERTS,
         NUM_WARPS=_LARGE_ROUTE_SCAN_NUM_WARPS,
         num_warps=_LARGE_ROUTE_SCAN_NUM_WARPS,
@@ -3147,7 +3144,7 @@ def _decode_down_n_tiles(
     block_m = _resolve_block_m(True, rows, num_experts)
     n_tiles = triton.cdiv(n, block_n)
     programs = RaggedTensorMetadata.n_blocks(num_experts, rows, block_m) * n_tiles
-    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    cus = num_compute_units(device)
     if n_tiles % 2 == 0 and programs >= _DECODE_PAIR_N_TILES_PROGRAMS_PER_CU * cus:
         return 2
     return 1

@@ -40,6 +40,7 @@ import math
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops.gfx1250.attention._common import _warp_split_row_layout
 
 __all__ = ["launch_gluon_dsv41_selected_attention_gfx1250"]
 
@@ -150,19 +151,6 @@ def _staged_slots(slots_smem, smem_row, first, bound, capacity, TILE_K, LAYOUT):
     slot = slots_smem.index(smem_row).load(LAYOUT)
     valid = (positions < bound) & (slot >= 0) & (slot < capacity)
     return gl.where(valid, slot, 0), valid
-
-
-@gluon.constexpr_function
-def _warp_split_row_layout(tile_k, num_warps, warp_size):
-    # TDM gathers take lane-uniform row indices; each warp gathers its own rows.
-    rows_per_warp = tile_k // num_warps
-    return gl.DistributedLinearLayout(
-        reg_bases=[[1 << i] for i in range(rows_per_warp.bit_length() - 1)],
-        lane_bases=[[0]] * (warp_size.bit_length() - 1),
-        warp_bases=[[rows_per_warp << i] for i in range(num_warps.bit_length() - 1)],
-        block_bases=[],
-        shape=[tile_k],
-    )
 
 
 @gluon.jit

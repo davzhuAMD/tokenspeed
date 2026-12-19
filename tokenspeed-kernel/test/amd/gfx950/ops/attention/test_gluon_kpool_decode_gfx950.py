@@ -188,7 +188,7 @@ def _launch_scorer(
             warm_variants=False,
         )
         return
-    rows = kpool_decode._next_power_of_two(q_len)
+    rows = kpool_decode.next_power_of_2(q_len)
     shape = kpool_decode._scorer_shape(rows)
     kpool_decode.gluon_kpool_decode_topk_gfx950[(programs,)](
         q,
@@ -219,7 +219,7 @@ def _launch_scorer(
         TILE_PAGES=kpool_decode._TILE_KEYS // _PAGE,
         NUM_STAGES=kpool_decode._NUM_STAGES,
         RUN_PAGES=kpool_decode._RUN_PAGES,
-        BATCH_PAD=max(64, kpool_decode._next_power_of_two(seq_lens.numel())),
+        BATCH_PAD=max(64, kpool_decode.next_power_of_2(seq_lens.numel())),
         USE_BUFFER_STORE=True,
         num_warps=shape.warps_m * shape.warps_n,
         waves_per_eu=2,

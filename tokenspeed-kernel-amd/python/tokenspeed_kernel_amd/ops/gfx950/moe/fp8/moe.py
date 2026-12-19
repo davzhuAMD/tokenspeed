@@ -24,6 +24,7 @@ from collections.abc import Callable
 
 import torch
 from tokenspeed_kernel_amd._triton import triton
+from tokenspeed_kernel_amd.ops._launch import NUM_COMPUTE_UNITS, num_compute_units
 
 # Stage 1 leaves instruction order to LLVM. Unbounded SLP vectorizer
 # scheduling regroups its scale and epilogue math into long live ranges and
@@ -115,9 +116,7 @@ def launch_gluon_fp8_packed_moe_gfx950(
     num_experts, twice_intermediate, _ = w13_packed.shape
     intermediate_size = twice_intermediate // 2
     topk = topk_ids.shape[1]
-    compute_units = torch.cuda.get_device_properties(
-        hidden_states.device
-    ).multi_processor_count
+    compute_units = num_compute_units(hidden_states.device)
     schedule, split_count = _packed_schedule(
         num_tokens,
         hidden_size,
@@ -175,7 +174,7 @@ def launch_gluon_fp8_packed_moe_gfx950(
     x_fp8, x_scales = quantize_activation(hidden_states)
     em = ids.numel()
     use_reciprocal = (
-        compute_units == 256
+        compute_units == NUM_COMPUTE_UNITS
         and num_tokens * topk * intermediate_size // 128 >= 32 * compute_units
     )
     inter_fp8 = torch.empty(

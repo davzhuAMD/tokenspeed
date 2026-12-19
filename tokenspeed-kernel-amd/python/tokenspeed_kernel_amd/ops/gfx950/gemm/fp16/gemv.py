@@ -71,6 +71,7 @@ from collections.abc import Callable
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import next_power_of_2, num_compute_units
 
 cdna4 = gl.amd.cdna4
 
@@ -344,11 +345,6 @@ def _fma_tile(
 
 
 @gluon.constexpr_function
-def _next_power_of_2(n: int):
-    return triton.next_power_of_2(n)
-
-
-@gluon.constexpr_function
 def _younger_refills(chunk: int, chunks: int, stages: int):
     # Refills of chunks after ``chunk`` issued by the time it is read.
     return min(chunk - 1, chunks - stages - 1) - (chunk - stages)
@@ -379,7 +375,7 @@ def _staged_tile(
     register FMA tile at chunk 512."""
     CHUNK: gl.constexpr = _STAGED_CHUNK
     CHUNKS: gl.constexpr = (K + CHUNK - 1) // CHUNK
-    XCHUNKS: gl.constexpr = _next_power_of_2(CHUNKS)
+    XCHUNKS: gl.constexpr = next_power_of_2(CHUNKS)
     L3: gl.constexpr = _fma_layout(CHUNK, gl.num_warps())
     LW: gl.constexpr = gl.SliceLayout(2, L3)
     LX: gl.constexpr = gl.SliceLayout(0, L3)
@@ -695,11 +691,6 @@ def _gated_shared_layout(heads: int, rows: int, head_dim: int):
 
 
 @gluon.constexpr_function
-def _pow2_at_least(n: int) -> int:
-    return triton.next_power_of_2(n)
-
-
-@gluon.constexpr_function
 def _norm_rows_layout(block: int, num_warps: int):
     # [rows, block]: each row spread as rmsnorm_fused_parallel's one-row
     # program spreads it (Triton's 1-D layout: up to 8 values a lane, then the
@@ -766,7 +757,7 @@ def gluon_gated_norm_gemv_tile_gfx950(
     gl.amd.hint.sched_barrier()
     heads = gl.allocate_shared_memory(
         x_ptr.dtype.element_ty,
-        [_pow2_at_least(ITERS), KS, BLOCK_M, BLOCK_K],
+        [next_power_of_2(ITERS), KS, BLOCK_M, BLOCK_K],
         _gated_shared_layout(KS, BLOCK_M, BLOCK_K),
     )
     for it in gl.static_range(ITERS):
@@ -920,7 +911,7 @@ def gluon_rmsnorm_gemv_a16w16_gfx950(
     KITER: gl.constexpr = KS * BLOCK_K
     ITERS: gl.constexpr = K // KITER
     # The norm's power-of-two row block: whole K iterations, the last padded.
-    BLOCK_X: gl.constexpr = _pow2_at_least(ITERS) * KITER
+    BLOCK_X: gl.constexpr = next_power_of_2(ITERS) * KITER
     mfma: gl.constexpr = _mfma_layout(KS)
     a_l: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=8)
     b_l: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=8)
@@ -1275,7 +1266,7 @@ def launch_gluon_gemv_a16w16_gfx950(
         raise ValueError(f"out must be [{m}, {n}] and x and out row-major")
     if not supports_gluon_gemv_a16w16_gfx950(m, n, k):
         raise ValueError(f"decode GEMV does not support M={m}, N={n}, K={k}")
-    cus = torch.cuda.get_device_properties(x.device).multi_processor_count
+    cus = num_compute_units(x.device)
     rows, block_m, block_n, block_k, stages, num_warps = _config(m, n, k, cus)
     gluon_gemv_a16w16_gfx950[(triton.cdiv(n, rows),)](
         x,
@@ -1338,7 +1329,7 @@ def launch_gluon_gemv_a16w8_gfx950(
         raise ValueError(f"out must be [{m}, {n}] and x and out row-major")
     if not supports_gluon_gemv_a16w8_gfx950(m, n, k):
         raise ValueError(f"FP8-weight GEMV does not support M={m}, N={n}, K={k}")
-    cus = torch.cuda.get_device_properties(x.device).multi_processor_count
+    cus = num_compute_units(x.device)
     rows, block_m, block_n, block_k, num_warps = _a16w8_config(m, n, k, cus)
     gluon_gemv_a16w8_gfx950[(triton.cdiv(n, rows),)](
         x,
@@ -1388,7 +1379,7 @@ def warm_gluon_gemv_a16w16_gfx950(
         raise ValueError(
             f"decode GEMV does not support rows {row_counts}, N={n}, K={k}"
         )
-    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    cus = num_compute_units(device)
     rows_max = max(row_counts)
     x = torch.empty((rows_max, k), dtype=dtype, device=device)
     weight = torch.empty((n, k), dtype=dtype, device=device)
@@ -1438,7 +1429,7 @@ def warm_gluon_gemv_a16w8_gfx950(
         return
     if not supports_gluon_gemv_a16w8_gfx950(max_m, n, k):
         raise ValueError(f"FP8-weight GEMV does not support M={max_m}, N={n}, K={k}")
-    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    cus = num_compute_units(device)
     x = torch.empty((max_m, k), dtype=dtype, device=device)
     weight = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=device)
     scale = torch.empty((n,), dtype=torch.float32, device=device)
@@ -1587,7 +1578,7 @@ def gluon_gated_norm_gemv_a16w16_tiling_gfx950(
         ``BLOCK_K`` and ``NORM_M`` that :func:`gluon_gated_norm_gemv_tile_gfx950`
         takes.
     """
-    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    cus = num_compute_units(device)
     rows = triton.cdiv(n, cus)
     block_k, num_warps = _mfma_k_step(k)
     return (
@@ -1703,7 +1694,7 @@ def launch_gluon_rmsnorm_gemv_a16w16_gfx950(
         )
     if not supports_gluon_rmsnorm_gemv_a16w16_gfx950(m, n, k):
         raise ValueError(f"RMSNorm GEMV does not support M={m}, N={n}, K={k}")
-    cus = torch.cuda.get_device_properties(x.device).multi_processor_count
+    cus = num_compute_units(x.device)
     rows = triton.cdiv(n, cus)
     block_n = max(triton.next_power_of_2(rows), _MFMA_MIN_BLOCK_N)
     block_k, num_warps = _mfma_k_step(k)

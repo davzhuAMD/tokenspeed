@@ -71,6 +71,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import _n16_weight_offset
 
 # Both stages' wide tiles run the same 64 x 256 E2M1 GEMM.
@@ -82,8 +83,6 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
     a_operand_lds_layout,
     lds_copy_layout,
 )
-
-_NUM_XCDS = 8
 
 
 def _b_preshuffle_3d(b: torch.Tensor) -> torch.Tensor:
@@ -2309,7 +2308,7 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
             N=N,
             SORT_BLOCK_M=SORT_BLOCK_M,
             APPLY_ROUTED_WEIGHT=do_finalize,
-            NUM_XCDS=_NUM_XCDS,
+            NUM_XCDS=NUM_XCDS,
             num_warps=4,
         )
     else:
@@ -2355,7 +2354,7 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
             APPLY_ROUTED_WEIGHT=do_finalize,
             INPUT_SORTED=bool(input_sorted),
             A_FORMAT=a_format,
-            NUM_XCDS=_NUM_XCDS if _use_reduce else 1,
+            NUM_XCDS=NUM_XCDS if _use_reduce else 1,
             num_warps=NUM_WARPS,
             # Each tile sits just above a register occupancy step, which only
             # one scheduler meets. The default scheduler grows the 64-row

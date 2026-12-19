@@ -41,6 +41,7 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 
 __all__ = [
     "gluon_bf16_moe_routes_prefill_stage1_gfx950",
@@ -317,7 +318,7 @@ _BLOCK_N = 256
 _BIG_TILE_ROWS = 256
 _NUM_WARPS = 8
 _ZERO_BLOCK_ROUTES = 16
-NUM_XCDS = gl.constexpr(8)
+_NUM_XCDS = gl.constexpr(NUM_XCDS)
 GROUP_SIZE_M = gl.constexpr(4)
 
 
@@ -628,11 +629,11 @@ def _tile_ids(
     live = pid < grid_mn
     # Adjacent programs land on different XCDs; give each XCD a contiguous
     # range of tiles, then walk GROUP_SIZE_M route tiles per weight column.
-    pids_per_xcd = (grid_mn + NUM_XCDS - 1) // NUM_XCDS
-    tall_xcds = grid_mn % NUM_XCDS
-    tall_xcds = gl.where(tall_xcds == 0, NUM_XCDS, tall_xcds)
-    xcd = pid % NUM_XCDS
-    local_pid = pid // NUM_XCDS
+    pids_per_xcd = (grid_mn + _NUM_XCDS - 1) // _NUM_XCDS
+    tall_xcds = grid_mn % _NUM_XCDS
+    tall_xcds = gl.where(tall_xcds == 0, _NUM_XCDS, tall_xcds)
+    xcd = pid % _NUM_XCDS
+    local_pid = pid // _NUM_XCDS
     pid = gl.where(
         xcd < tall_xcds,
         xcd * pids_per_xcd + local_pid,

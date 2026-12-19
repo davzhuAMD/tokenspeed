@@ -38,6 +38,7 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import check_aligned
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 
 cdna4 = gl.amd.cdna4
@@ -281,16 +282,6 @@ def _options(N: int, K: int) -> dict[str, int]:
     )
 
 
-def _check_aligned(**tensors: torch.Tensor) -> None:
-    align = _POINTER_ALIGN_BYTES.value
-    for name, tensor in tensors.items():
-        if tensor.data_ptr() % align:
-            raise ValueError(
-                f"pipelined GEMM needs a {align}-byte aligned {name}; got "
-                f"{tensor.data_ptr():#x}"
-            )
-
-
 def compile_gluon_mm_a16w16_pipelined_gfx950(B: torch.Tensor) -> None:
     """Compile, without launching, the pipelined GEMM binary for a weight.
 
@@ -368,7 +359,9 @@ def launch_gluon_mm_a16w16_pipelined_gfx950(
             f"pipelined GEMM out must be a contiguous [{M}, {N}] BF16 tensor on "
             f"{A.device}"
         )
-    _check_aligned(activation=A, weight=B, output=out)
+    check_aligned(
+        "pipelined GEMM", _POINTER_ALIGN_BYTES.value, activation=A, weight=B, output=out
+    )
     config = _PIPELINED_CONFIGS[(N, K)]
     grid = triton.cdiv(M, config.block_m) * triton.cdiv(N, config.block_n)
     gluon_mm_a16w16_pipelined_gfx950[(grid,)](A, B, out, M, **_options(N, K))

@@ -26,6 +26,7 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._extern import wait_vmem
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops._launch import next_power_of_2
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
     _extract_gluon_raw_s,
     _extract_gluon_raw_w,
@@ -47,7 +48,6 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.pipelined_program import (
     _preshuffled_w_read_layout,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.routing import (
-    _route_next_pow2,
     gluon_route_supported,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
@@ -236,7 +236,7 @@ def _gluon_mxfp4_fp8_warp_decode_moe(
         TOPK=top_k,
         # EP/TKP: padded widths of the [tokens, experts] logits tile and the
         # top-k selection tile; >= 64*num_warps keeps the blocked layout valid.
-        EP=max(_route_next_pow2(n_experts), 64 * COOP_NUM_WARPS), TKP=64 * COOP_NUM_WARPS,
+        EP=max(next_power_of_2(n_experts), 64 * COOP_NUM_WARPS), TKP=64 * COOP_NUM_WARPS,
         BLOCK_K=COOP_BLOCK_K, BLOCK_N=COOP_BLOCK_N, BLOCK_M=16,
         NUM_BUFFERS=COOP_NUM_BUFFERS, NUM_WARPS=COOP_NUM_WARPS,
         W_LAYOUT=(W_LAYOUT_GDOT128 if w13_preshuffled else W_LAYOUT_LINEAR).value,

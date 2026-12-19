@@ -34,6 +34,7 @@ import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
 from tokenspeed_kernel_amd._scratch import scratch_region
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 
 cdna4 = gl.amd.cdna4
 async_copy = gl.amd.cdna4.async_copy
@@ -752,7 +753,6 @@ def launch_gluon_hyperconnection_mix_gfx950(
 # 4 x 32-column tiles keep three four-wave programs resident per CU, so one
 # program's epilogue overlaps the others' weight and activation slices.
 _PREFILL_UP_CONFIG = (128, 32, 32, 3, 2, 2)
-_NUM_XCDS = 8
 
 
 def supports_gluon_hyperconnection_mix_up_prefill_gfx950(
@@ -762,7 +762,7 @@ def supports_gluon_hyperconnection_mix_up_prefill_gfx950(
     _, block_h, block_k, stages, _, _ = _PREFILL_UP_CONFIG
     return (
         hc_count == 4
-        and hidden_size % (block_h * _NUM_XCDS) == 0
+        and hidden_size % (block_h * NUM_XCDS) == 0
         and lowrank % block_k == 0
         and lowrank // block_k >= stages
     )
@@ -838,7 +838,7 @@ def launch_gluon_hyperconnection_mix_up_prefill_gfx950(
         STAGES=stages,
         WARPS_M=warps_m,
         WARPS_N=warps_n,
-        NUM_XCDS=_NUM_XCDS,
+        NUM_XCDS=NUM_XCDS,
         num_warps=warps_m * warps_n,
     )
     return mixed

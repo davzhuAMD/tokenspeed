@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_COMPUTE_UNITS, NUM_XCDS
 
 _LARGEM_MIN_M = 512
 _LARGEM_BLOCK_M_CROSSOVER = 12288
@@ -36,14 +37,9 @@ _LARGEM_WARP_PIPELINE_MIN_N = 1536
 # A 2 x 2 CTA cluster multicasts each A and B panel to two CTAs, halving
 # their L2 reads; it measured best across the K3 shapes, ragged ones included.
 _LARGEM_WARP_PIPELINE_CLUSTER = (2, 2)
-# MI450 has eight XCDs, each with its own L2; workgroups are dispatched
-# round-robin over them.
-_LARGEM_NUM_XCDS = 8
 _DENSE_M64_MIN_M = 17
 _DENSE_MAX_M = 64
 _DENSE_M64_MAX_N = 8192
-# This package runs on gfx1250, and that part has 256 CUs.
-_NUM_CUS = 256
 _REDUCE_BLOCK_N = 512
 _MID_M_SPLIT_K = (5, 4, 2)
 _LDS_BYTES = 320 * 1024
@@ -458,7 +454,7 @@ def _dense_split_k(
         if (
             k_tiles % split == 0
             and k_tiles // split >= min_tiles
-            and ctas * split <= _NUM_CUS
+            and ctas * split <= NUM_COMPUTE_UNITS
         ):
             return split
     return 1
@@ -481,7 +477,7 @@ def _dense_num_buffers(
     padded layout adds 8 elements per K row.
     """
     stage_bytes = (block_m + block_n) * (block_k + 8) * 2
-    per_cta = _LDS_BYTES // min(triton.cdiv(ctas, _NUM_CUS), 2)
+    per_cta = _LDS_BYTES // min(triton.cdiv(ctas, NUM_COMPUTE_UNITS), 2)
     return max(2, min(requested, k_tiles, per_cta // stage_bytes))
 
 
@@ -1780,7 +1776,7 @@ def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
             CTA_N=cta_n,
             BLOCK_K=_LARGEM_BLOCK_K,
             GROUP_M=_LARGEM_WARP_PIPELINE_GROUP_M,
-            NUM_XCDS=_LARGEM_NUM_XCDS,
+            NUM_XCDS=NUM_XCDS,
             num_warps=8,
             waves_per_eu=2,
             num_ctas=cta_m * cta_n,
@@ -1831,7 +1827,11 @@ def _select_split_k(ctas: int, k_tiles: int, candidates: tuple[int, ...]) -> int
     """Return the first candidate that divides the K tiles, leaves at least
     two per split, and keeps the grid within one wave on the CUs."""
     for split in candidates:
-        if k_tiles % split == 0 and k_tiles // split >= 2 and ctas * split <= _NUM_CUS:
+        if (
+            k_tiles % split == 0
+            and k_tiles // split >= 2
+            and ctas * split <= NUM_COMPUTE_UNITS
+        ):
             return split
     return 1
 
@@ -1858,10 +1858,12 @@ def _mm_a16w16_tiles(
         split_k = _select_split_k(m_tiles * triton.cdiv(n, 32), k_tiles, _MID_M_SPLIT_K)
         return block_m, 32, block_k, 4, _WARP_BASES_4, split_k
     ctas = triton.cdiv(m, 128) * triton.cdiv(n, 64)
-    if ctas > _NUM_CUS:
+    if ctas > NUM_COMPUTE_UNITS:
         return None
     k_tiles = k // 128
-    split_k = 2 if k_tiles % 2 == 0 and k_tiles >= 16 and 2 * ctas <= _NUM_CUS else 1
+    split_k = (
+        2 if k_tiles % 2 == 0 and k_tiles >= 16 and 2 * ctas <= NUM_COMPUTE_UNITS else 1
+    )
     return 128, 64, 128, 4, _WARP_BASES_8, split_k
 
 
@@ -1873,7 +1875,9 @@ def _use_128_column_tiles(block_m: int, n: int) -> bool:
     128-row programs keep only two TDM buffers each.
     """
     tiles = triton.cdiv(n, 128)
-    return tiles > _NUM_CUS // 2 and (block_m < 128 or tiles <= _NUM_CUS)
+    return tiles > NUM_COMPUTE_UNITS // 2 and (
+        block_m < 128 or tiles <= NUM_COMPUTE_UNITS
+    )
 
 
 def _mm_a16w16_wide_tiles(

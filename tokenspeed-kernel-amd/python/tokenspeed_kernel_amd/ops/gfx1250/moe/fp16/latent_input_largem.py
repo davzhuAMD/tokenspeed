@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_COMPUTE_UNITS, NUM_XCDS
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
     _largem_warp_pipeline_xcd_tile,
 )
@@ -57,9 +58,6 @@ _GROUP_M = 4
 _SMALL_TILE_M = 128
 _SMALL_GROUP_M = 8
 _N_SLICES = 24
-_NUM_CUS = 256
-# MI450 places consecutive workgroups on its eight XCDs in turn.
-_NUM_XCDS = 8
 
 
 def _largem_launch_metadata(grid, kernel, args):
@@ -579,7 +577,7 @@ def launch_gluon_latent_input_largem_gfx1250(
     if beta <= 0.0 or (linear_beta is not None and linear_beta <= 0.0):
         raise ValueError("Kimi K3 SiTU beta values must be positive")
 
-    if triton.cdiv(tokens, _SMALL_TILE_M) * _N_SLICES <= _NUM_CUS:
+    if triton.cdiv(tokens, _SMALL_TILE_M) * _N_SLICES <= NUM_COMPUTE_UNITS:
         # One short wave: a per-K-tile cluster barrier costs more than the
         # multicast saves.
         cluster, tile_m, group_m = (1, 1), _SMALL_TILE_M, _SMALL_GROUP_M
@@ -636,7 +634,7 @@ def _launch_largem(
         TILE_M=tile_m,
         BLOCK_K=_BLOCK_K,
         GROUP_M=group_m,
-        NUM_XCDS=_NUM_XCDS,
+        NUM_XCDS=NUM_XCDS,
         ROUTER_N=_ROUTER_N,
         LATENT_N=_LATENT_N,
         SHARED_N=_SHARED_N,

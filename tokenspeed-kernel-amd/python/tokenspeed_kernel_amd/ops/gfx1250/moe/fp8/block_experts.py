@@ -52,6 +52,7 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import num_compute_units
 
 _MIN_SIZE = 512
 _MAX_INDEX_16_ROWS = 2**16 - 1
@@ -947,9 +948,7 @@ def _launch_down_persistent(
 ) -> None:
     num_routes, inter = intermediate.shape
     num_experts, hidden, _ = w2.shape
-    num_sms = torch.cuda.get_device_properties(
-        intermediate.device
-    ).multi_processor_count
+    num_sms = num_compute_units(intermediate.device)
     max_tiles = _row_tiles(num_routes, num_experts, cfg.block_m) * (
         hidden // cfg.block_n
     )
@@ -1139,7 +1138,7 @@ def launch_gluon_fp8_block_experts_gfx1250(
     if num_routes == 0:
         return
 
-    num_sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+    num_sms = num_compute_units(x.device)
     gate_up, down = _select_tiles(num_routes, num_experts, inter, num_sms)
     _launch_gate_up(
         gate_up,

@@ -45,10 +45,9 @@ groups exactly as in the KDA prefill (summary, chain, walk).
 
 from __future__ import annotations
 
-import functools
-
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon
+from tokenspeed_kernel_amd.ops._launch import num_compute_units
 from tokenspeed_kernel_amd.ops.gfx950.attention.kda.prefill import (
     _band_index,
     _mm_f32,
@@ -885,18 +884,13 @@ def gluon_gdn_chunk_prefill_chain_gfx950(
         offset = next_offset
 
 
-@functools.cache
-def _num_cus(device: int) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
-
-
 def _scan_groups(
     num_sequences: int, heads: int, num_chunks: int, block_value: int, value_dim: int
 ) -> int:
     """Time groups per sequence, so few long sequences still fill the GPU."""
     chunks_per_sequence = num_chunks // max(num_sequences, 1)
     planes = num_sequences * heads * (value_dim // block_value)
-    cus = _num_cus(torch.cuda.current_device())
+    cus = num_compute_units(torch.cuda.current_device())
     groups = min(cus // planes, chunks_per_sequence // 4, 32)
     unsplit_fills = num_sequences * heads * (value_dim // 32) >= 3 * cus // 4
     if (
@@ -1083,7 +1077,7 @@ def _launch_state_walk(
     initial_state = walk_args[6]
     device = initial_state.device
     planes = num_sequences * v_heads
-    cus = _num_cus(torch.cuda.current_device())
+    cus = num_compute_units(torch.cuda.current_device())
     chunk_limited = num_chunks // max(num_sequences, 1) // 4 < cus // planes
     split_block = value_dim // 2 if chunk_limited else value_dim
     groups = _scan_groups(num_sequences, v_heads, num_chunks, split_block, value_dim)

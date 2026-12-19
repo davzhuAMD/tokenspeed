@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import next_power_of_2
 from tokenspeed_kernel_amd.ops.gfx950.moe._common import (
     RaggedTensorMetadata,
     make_ragged_tensor_metadata,
@@ -322,7 +323,7 @@ SMALLM_MAX_M = 16
 GLUON_ROUTE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
-GLUON_ROUTE_MAX_E = 1024  # next_pow2(E) bins / EP-wide tiles stay bounded
+GLUON_ROUTE_MAX_E = 1024  # next_power_of_2(E) bins / EP-wide tiles stay bounded
 
 
 # Flat gate-count bound, where ``G = M*topk``. The stable-sort rank tile is
@@ -350,10 +351,10 @@ def _fused_topk(
     M,
     E: gl.constexpr,
     TOPK: gl.constexpr,
-    MP: gl.constexpr,  # next_pow2(M)
-    EP: gl.constexpr,  # next_pow2(E)
-    GP: gl.constexpr,  # next_pow2(M*topk)
-    TKP: gl.constexpr,  # next_pow2(topk)
+    MP: gl.constexpr,  # next_power_of_2(M)
+    EP: gl.constexpr,  # next_power_of_2(E)
+    GP: gl.constexpr,  # next_power_of_2(M*topk)
+    TKP: gl.constexpr,  # next_power_of_2(topk)
     X_DTYPE: gl.constexpr,  # gate element type (logits dtype)
     L1: gl.constexpr,  # 1D blocked layout used by the consuming kernel
     LT: gl.constexpr,  # 2D blocked layout for the [MP, EP] logits tile
@@ -567,12 +568,12 @@ def _fused_route_small_m(
     M,
     E: gl.constexpr,
     TOPK: gl.constexpr,
-    MP: gl.constexpr,  # next_pow2(M)
-    GP: gl.constexpr,  # next_pow2(M*topk)
-    EP: gl.constexpr,  # next_pow2(E)
-    TKP: gl.constexpr,  # next_pow2(topk)
+    MP: gl.constexpr,  # next_power_of_2(M)
+    GP: gl.constexpr,  # next_power_of_2(M*topk)
+    EP: gl.constexpr,  # next_power_of_2(E)
+    TKP: gl.constexpr,  # next_power_of_2(topk)
     MAXBLK,  # == M*topk
-    MAXBLKP: gl.constexpr,  # next_pow2(MAXBLK)
+    MAXBLKP: gl.constexpr,  # next_power_of_2(MAXBLK)
     NB_C: gl.constexpr,  # number of block-size rows (NB)
     X_DTYPE: gl.constexpr,  # gate element type (logits dtype)
     NW_C: gl.constexpr,  # num_warps (1 for the M<=2 decode hot path, else 4)
@@ -861,10 +862,6 @@ def _precomputed_topk_route_m1_flat(
 # ===========================================================================
 # Host wrappers for the small-M fused route
 # ===========================================================================
-def _route_next_pow2(x: int) -> int:
-    return 1 << (max(1, x) - 1).bit_length()
-
-
 def _route_small_m(logits, topk, dtype):
     """1-kernel stable-order fused route for bounded M and G=M*topk."""
     M, E = logits.shape
@@ -903,12 +900,12 @@ def _route_small_m(logits, topk, dtype):
         M=M,
         E=E,
         TOPK=topk,
-        MP=_route_next_pow2(M),
-        GP=_route_next_pow2(G),
-        EP=_route_next_pow2(E),
-        TKP=_route_next_pow2(topk),
+        MP=next_power_of_2(M),
+        GP=next_power_of_2(G),
+        EP=next_power_of_2(E),
+        TKP=next_power_of_2(topk),
         MAXBLK=maxblk,
-        MAXBLKP=_route_next_pow2(maxblk),
+        MAXBLKP=next_power_of_2(maxblk),
         NB_C=_ROUTE_NB,
         X_DTYPE=_ROUTE_GL_DTYPE[logits.dtype],
         NW_C=nw,
@@ -1008,8 +1005,8 @@ def gluon_precomputed_topk_flat_m1_route(
         topk_weights.stride(1),
         E=num_experts,
         TOPK=topk,
-        EP=_route_next_pow2(num_experts),
-        TKP=_route_next_pow2(topk),
+        EP=next_power_of_2(num_experts),
+        TKP=next_power_of_2(topk),
         NB_C=_ROUTE_NB,
         X_DTYPE=_ROUTE_GL_DTYPE[dtype],
         bo_stride=block_offs_data.stride(0),
@@ -1103,7 +1100,7 @@ def _precomputed_topk_route(
     bs_stride,
     E: gl.constexpr,
     TOPK: gl.constexpr,
-    EP: gl.constexpr,  # next_pow2(E + 1): bin E collects invalid ids
+    EP: gl.constexpr,  # next_power_of_2(E + 1): bin E collects invalid ids
     CH: gl.constexpr,
     FIRST_BLOCK_LOG2: gl.constexpr,
     bo_stride: gl.constexpr,
@@ -1297,7 +1294,7 @@ def _launch_precomputed_topk_route(
         block_schedule_data.stride(0),
         E=num_experts,
         TOPK=topk,
-        EP=_route_next_pow2(num_experts + 1),
+        EP=next_power_of_2(num_experts + 1),
         CH=chunk,
         FIRST_BLOCK_LOG2=RaggedTensorMetadata.block_sizes_log2()[0],
         bo_stride=block_offs_data.stride(0),
@@ -1439,13 +1436,13 @@ def _biased_grouped_route_small_m(
         EXPERTS_PER_GROUP=E // n_group,
         NORMALIZE_TOPK_WEIGHTS=normalize_topk_weights,
         ROUTED_SCALING_FACTOR=float(routed_scaling_factor),
-        MP=_route_next_pow2(M),
-        GP=_route_next_pow2(G),
-        EP=_route_next_pow2(E),
-        TKP=_route_next_pow2(topk),
-        NGP=_route_next_pow2(n_group),
+        MP=next_power_of_2(M),
+        GP=next_power_of_2(G),
+        EP=next_power_of_2(E),
+        TKP=next_power_of_2(topk),
+        NGP=next_power_of_2(n_group),
         MAXBLK=maxblk,
-        MAXBLKP=_route_next_pow2(maxblk),
+        MAXBLKP=next_power_of_2(maxblk),
         NB_C=_ROUTE_NB,
         X_DTYPE=_ROUTE_GL_DTYPE[logits.dtype],
         NW_C=nw,

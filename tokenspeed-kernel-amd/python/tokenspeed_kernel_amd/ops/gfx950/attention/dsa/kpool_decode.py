@@ -28,11 +28,11 @@ README, "gfx950 KPool decode selection").
 
 from __future__ import annotations
 
-from functools import cache
 from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import next_power_of_2, num_compute_units
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
     _MULTI_CTA_BLOCK_N,
     _MULTI_CTA_MAX_ROWS,
@@ -82,15 +82,6 @@ def _scorer_shape(rows: int) -> _ScorerShape:
         warps_m = min(rows, 2)
         return _ScorerShape(warps_m, 4 // warps_m, 2)
     return _ScorerShape(4, 2, 1)
-
-
-@cache
-def _device_compute_units(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
-def _next_power_of_two(value: int) -> int:
-    return 1 if value <= 1 else 1 << (value - 1).bit_length()
 
 
 @gluon.jit
@@ -847,9 +838,6 @@ def launch_gluon_kpool_decode_logits_gfx950(
     if logits.dtype != torch.float32 or logits.stride(1) != 1:
         raise ValueError("logits must be FP32 with contiguous columns")
     flat_cache = _check_index_cache(index_k_cache, page_size, q.shape[2])
-    device_index = q.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
     requests = seq_lens.numel()
     args = (
         q,
@@ -877,9 +865,7 @@ def launch_gluon_kpool_decode_logits_gfx950(
 
     def grid(rows: int) -> tuple[int]:
         # Sized to the GPU: programs split the batch's pages in equal runs.
-        return (
-            _scorer_shape(rows).programs_per_cu * _device_compute_units(device_index),
-        )
+        return (_scorer_shape(rows).programs_per_cu * num_compute_units(q.device),)
 
     def options(rows: int) -> dict:
         shape = _scorer_shape(rows)
@@ -894,14 +880,14 @@ def launch_gluon_kpool_decode_logits_gfx950(
             TILE_PAGES=_TILE_KEYS // page_size,
             NUM_STAGES=_NUM_STAGES,
             RUN_PAGES=_RUN_PAGES,
-            BATCH_PAD=max(64, _next_power_of_two(requests)),
+            BATCH_PAD=max(64, next_power_of_2(requests)),
             # Buffer stores take 32-bit offsets from the logits' base.
             USE_BUFFER_STORE=logits.shape[0] * logits.stride(0) * 4 < 2**31,
             num_warps=shape.warps_m * shape.warps_n,
             waves_per_eu=2,
         )
 
-    rows_bucket = _next_power_of_two(q_len_per_req)
+    rows_bucket = next_power_of_2(q_len_per_req)
     if warm_variants:
         for rows in (1, 2, 4, 8):
             if rows != rows_bucket:

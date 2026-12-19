@@ -40,6 +40,7 @@ import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
 from tokenspeed_kernel_amd._scratch import stream_scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.gemm.splitk import check_splitk_counters
 
 cdna4 = gl.amd.cdna4
@@ -142,26 +143,6 @@ def _scale_shared_layout(rows, groups):
         bases.append([r, 0])
         r *= 2
     return gl.SharedLinearLayout(offset_bases=bases)
-
-
-@gluon.jit
-def _remap_xcd(pid, num_programs, NUM_XCDS: gl.constexpr):
-    # Hardware dispatches program i to XCD i % NUM_XCDS; give each XCD a
-    # contiguous range of program ids instead.
-    pids_per_xcd = (num_programs + NUM_XCDS - 1) // NUM_XCDS
-    tall_xcds = num_programs % NUM_XCDS
-    tall_xcds = NUM_XCDS if tall_xcds == 0 else tall_xcds
-    xcd = pid % NUM_XCDS
-    local_pid = pid // NUM_XCDS
-    if xcd < tall_xcds:
-        pid = xcd * pids_per_xcd + local_pid
-    else:
-        pid = (
-            tall_xcds * pids_per_xcd
-            + (xcd - tall_xcds) * (pids_per_xcd - 1)
-            + local_pid
-        )
-    return pid
 
 
 @gluon.jit

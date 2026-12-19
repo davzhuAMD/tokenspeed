@@ -86,6 +86,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import _n16_weight_offset
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
     _mxfp4_quantize_tile,
@@ -96,8 +97,6 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
     CDNA4_SCALE_K_BLOCK,
     CDNA4_SCALE_N_BLOCK,
 )
-
-_NUM_XCDS = 8
 
 # W13 bank layouts (``B_LAYOUT``), numbered as the warp decode's ``W_LAYOUT``:
 # the (16, 16) MFMA-tile shuffle above, gdot128 128 x 128 tiles, and N16
@@ -3788,7 +3787,7 @@ def invoke_gluon_mxfp4_moe_stage1(
         A_FORMAT=a_format,
         OUTPUT_FP8=output_format == "e4m3",
         INPUT_SORTED=bool(input_sorted),
-        NUM_XCDS=_NUM_XCDS,
+        NUM_XCDS=NUM_XCDS,
         # Narrow tiles finish their A tile before the next one is issued, so
         # issuing it ahead of the MFMAs hides its latency. The 128-row tile
         # already overlaps it with its second half.

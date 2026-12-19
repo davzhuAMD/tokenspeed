@@ -30,7 +30,6 @@ of the cluster tile.
 
 from __future__ import annotations
 
-import torch
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
 
 tdm = gl.amd.cdna5.tdm
@@ -783,7 +782,3 @@ def warp_pipeline_launch_metadata(grid, kernel, args):
         + w_values // SCALE_BLOCK
         + y_values * y.element_size(),
     }
-
-
-def num_compute_units(device: torch.device) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count

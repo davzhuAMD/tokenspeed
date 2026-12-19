@@ -26,7 +26,7 @@ import contextlib
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from functools import cache, lru_cache, partial
+from functools import lru_cache, partial
 from threading import Lock
 from typing import NamedTuple
 
@@ -37,6 +37,11 @@ from tokenspeed_kernel_amd._extern import (
     wave_inclusive_sum_i32,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import (
+    NUM_XCDS,
+    next_power_of_2,
+    num_compute_units,
+)
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.indexing import (
     _check_packed_fp8_inputs,
     gluon_dsa_decode_topk_fp8_gfx950,
@@ -168,7 +173,6 @@ _SAMPLED_MULTI_CTA_SAMPLE_MAX_STRIDE = 256
 _SAMPLED_MULTI_CTA_SAMPLE_RANK = 256
 # Every CTA reads the batch's row lengths (at most this many rows).
 _SAMPLED_MULTI_CTA_ROWS_PAD = 128
-_GFX950_XCDS = 8
 # The ascending-order pass ranks 2^18 positions per bitmap segment.
 _SORT_TOPK_SEGMENT_WORDS = 8192
 _SORT_TOPK_NUM_WARPS = 16
@@ -4813,11 +4817,6 @@ def _check_topk_contract(topk: int) -> None:
         )
 
 
-@cache
-def _device_compute_units(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
 class _TopKLaunchPlan(NamedTuple):
     kind: str
     groups_per_row: int = 0
@@ -4838,10 +4837,7 @@ def _tuned_prefill_topk2048_groups(
         or cols < _PERSISTENT_PREFILL_MIN_COLS
     ):
         return None
-    device_index = device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
-    max_groups = _device_compute_units(device_index) // rows
+    max_groups = num_compute_units(device) // rows
     if cols >= _PERSISTENT_PREFILL_FILL_RESIDENCY_MIN_COLS:
         return max_groups if max_groups >= 2 else None
     target_groups = 2 if cols < _PERSISTENT_PREFILL_FOUR_GROUP_MIN_COLS else 4
@@ -4850,12 +4846,6 @@ def _tuned_prefill_topk2048_groups(
     if target_groups == 4 and max_groups >= 2:
         return 2
     return None
-
-
-def _next_power_of_two(value: int) -> int:
-    if value <= 1:
-        return 1
-    return 1 << (value - 1).bit_length()
 
 
 def _oneblock_launch_plan(cols: int, *, is_decode: bool) -> _TopKLaunchPlan:
@@ -4914,11 +4904,8 @@ def _residency_safe_homogeneous_groups(
 ) -> int | None:
     if rows <= 0:
         return None
-    device_index = device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
-    resident_groups = _device_compute_units(device_index) // rows
-    width_groups = _next_power_of_two(triton.cdiv(int(cols), _PERSISTENT_BLOCK_N))
+    resident_groups = num_compute_units(device) // rows
+    width_groups = next_power_of_2(triton.cdiv(int(cols), _PERSISTENT_BLOCK_N))
     viable = tuple(
         groups
         for groups in _PERSISTENT_GROUP_CANDIDATES
@@ -5086,7 +5073,7 @@ def _persistent_topk_workspace(
     if device_index is None:
         device_index = torch.cuda.current_device()
     stream_id = int(torch.cuda.current_stream(device_index).cuda_stream)
-    row_bucket = _next_power_of_two(rows)
+    row_bucket = next_power_of_2(rows)
     key = (allocate.__name__, device_index, stream_id, row_bucket)
     capturing = torch.cuda.is_current_stream_capturing()
     with _persistent_topk_workspace_lock:
@@ -5213,16 +5200,13 @@ def _dsa_multi_cta_topk(
         device=logits.device,
     )
     grid = (rows, tiles)
-    device_index = logits.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
     # Fewer histogram CTAs than tiles at larger batches: each flushes its
     # LDS histogram to the row's once, so CTAs past a GPU's worth only add
     # global atomics.
     histogram_ctas = min(
         tiles,
         triton.cdiv(
-            _MULTI_CTA_HISTOGRAM_CTAS_PER_CU * _device_compute_units(device_index),
+            _MULTI_CTA_HISTOGRAM_CTAS_PER_CU * num_compute_units(logits.device),
             rows,
         ),
     )
@@ -5304,19 +5288,16 @@ def _dsa_sampled_multi_cta_topk(
     _, arrivals = _persistent_topk_workspace(
         rows, logits.device, _allocate_multi_cta_topk_workspace
     )
-    device_index = logits.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
     # The batch's CTAs (at most cta_budget + rows, one a CU) stay resident at once.
     cta_budget = (
-        _SAMPLED_MULTI_CTA_CTAS_PER_CU * _device_compute_units(device_index) - rows
+        _SAMPLED_MULTI_CTA_CTAS_PER_CU * num_compute_units(logits.device) - rows
     )
     candidate_keys = torch.empty(
         (rows * _SAMPLED_MULTI_CTA_LIST_CAP,), dtype=torch.int32, device=logits.device
     )
     candidate_slots = torch.empty_like(candidate_keys)
     # Every XCD's range of CTAs needs its programs: whole rounds of XCDs.
-    grid = triton.cdiv(cta_budget + rows, _GFX950_XCDS) * _GFX950_XCDS
+    grid = triton.cdiv(cta_budget + rows, NUM_XCDS) * NUM_XCDS
     _dsa_sampled_multi_cta_topk_kernel[(grid,)](
         logits,
         block_table,
@@ -5353,7 +5334,7 @@ def _dsa_sampled_multi_cta_topk(
         LISTING_CHUNK=_MULTI_CTA_GATHER * listing_block_n // _MULTI_CTA_GATHER_COLS,
         LISTING_WARPS=_MULTI_CTA_NUM_WARPS,
         TIE_LIST=_SAMPLED_MULTI_CTA_TIE_LIST,
-        NUM_XCDS=_GFX950_XCDS,
+        NUM_XCDS=NUM_XCDS,
         EMIT_POSITIONS=emit_positions,
         num_warps=_MULTI_CTA_NUM_WARPS,
         **extern_compile_options(),
@@ -5379,9 +5360,6 @@ def _dsa_oneblock_topk_indices(
     compile_only: bool,
     waves_per_eu: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    device_index = logits.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
     if waves_per_eu is None:
         # Preserve two resident workgroups only when the grid can use them.
         # Decode is not warmed (``_warm_prefill_topk``) and a launch option
@@ -5390,7 +5368,7 @@ def _dsa_oneblock_topk_indices(
         # bound.
         waves_per_eu = (
             _ONEBLOCK_SHARED_CU_WAVES_PER_EU
-            if is_decode or logits.shape[0] > _device_compute_units(device_index)
+            if is_decode or logits.shape[0] > num_compute_units(logits.device)
             else 0
         )
     # Fixed per decode call site; prefill rows start at runtime row_starts, unaligned.
@@ -5456,13 +5434,10 @@ def _dsa_sampled_topk_indices(
     compile_only: bool,
     waves_per_eu: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    device_index = logits.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
     if waves_per_eu is None:
         waves_per_eu = (
             _ONEBLOCK_SHARED_CU_WAVES_PER_EU
-            if logits.shape[0] > _device_compute_units(device_index)
+            if logits.shape[0] > num_compute_units(logits.device)
             else 0
         )
     grid = (logits.shape[0],)
@@ -6414,11 +6389,8 @@ def gluon_dsa_kpool_prefill_plan_logits_gfx950(
     # only the columns some row can reach.
     scored_cols = max(min(window_cols, workspace_rows - pool_offset), 1)
     row_blocks = triton.cdiv(tokens, _KPOOL_PLAN_ROWS)
-    device_index = q.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
     chunk_cols, splits = _kpool_plan_layout(
-        row_blocks, scored_cols, _device_compute_units(device_index)
+        row_blocks, scored_cols, num_compute_units(q.device)
     )
     gluon_kpool_prefill_topk_fp8_plan_gfx950[(row_blocks, splits)](
         q,
@@ -6923,13 +6895,10 @@ def launch_gluon_dsa_decode_topk_standard_gfx950(
     logits = torch.empty(
         (q.shape[0], max_candidates), dtype=torch.float32, device=q.device
     )
-    rows = _next_power_of_two(q_len_per_req)
+    rows = next_power_of_2(q_len_per_req)
     shape = _standard_decode_shape(rows, q_is_fp8)
-    device_index = q.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
     # Sized to the GPU: programs split the batch's pages in equal runs.
-    grid = (shape.programs_per_cu * _device_compute_units(device_index),)
+    grid = (shape.programs_per_cu * num_compute_units(q.device),)
     q_scale_arg = q_scales if q_scales is not None else weights
     gluon_dsa_decode_topk_standard_gfx950[grid](
         q,
@@ -6962,7 +6931,7 @@ def launch_gluon_dsa_decode_topk_standard_gfx950(
         WARPS_N=shape.warps_n,
         NUM_STAGES=_STANDARD_DECODE_NUM_STAGES,
         RUN_PAGES=_STANDARD_DECODE_RUN_PAGES,
-        BATCH_PAD=max(64, _next_power_of_two(seq_lens.numel())),
+        BATCH_PAD=max(64, next_power_of_2(seq_lens.numel())),
         Q_IS_FP8=q_is_fp8,
         USE_BUFFER_STORE=logits.nbytes < 2**31,
         num_warps=shape.warps_m * shape.warps_n,
@@ -7183,7 +7152,7 @@ def launch_gluon_dsa_decode_topk_bf16_gfx950(
         (q.shape[0], max_candidates), dtype=torch.float32, device=q.device
     )
     # One program per request; bucket its rows so q_len_per_req stays runtime.
-    rows = _next_power_of_two(q_len_per_req)
+    rows = next_power_of_2(q_len_per_req)
     warps_m = min(rows, _BF16_DECODE_NUM_WARPS)
     warps_n = _BF16_DECODE_NUM_WARPS // warps_m
     block_n = max(_BF16_DECODE_BLOCK_N, 32 * warps_n)
@@ -7448,10 +7417,7 @@ def _fp8_rows_prefill_tile(
     device: torch.device,
 ) -> tuple[int, int, int, int]:
     """The first of ``tiles`` whose grid gives every CU two programs, else the last."""
-    device_index = device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
-    programs = 2 * _device_compute_units(device_index)
+    programs = 2 * num_compute_units(device)
     for tile in tiles[:-1]:
         if triton.cdiv(rows, tile[0]) * triton.cdiv(cols, tile[2]) >= programs:
             return tile
@@ -7462,10 +7428,7 @@ def _fp8_rows_decode_splits(
     requests: int, chunks: int, waves_per_eu: int, device: torch.device
 ) -> int:
     # Programs per request: requests share one residency wave, two past 32 chunks each.
-    device_index = device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
-    units = _device_compute_units(device_index)
+    units = num_compute_units(device)
     if requests * chunks <= _FP8_ROWS_DECODE_PROGRAMS_PER_CU * units:
         return chunks
     splits = max(1, triton.cdiv(waves_per_eu * units, requests))
@@ -7542,7 +7505,7 @@ def launch_gluon_dsa_decode_topk_fp8_rows_gfx950(
     logits = torch.empty(
         (q.shape[0], max_candidates), dtype=torch.float32, device=q.device
     )
-    rows = _next_power_of_two(q_len_per_req)
+    rows = next_power_of_2(q_len_per_req)
     warps_m, warps_n, block_n, waves_per_eu = _fp8_rows_decode_shape(
         rows, q.shape[1], q_fp8=q_scales is not None
     )

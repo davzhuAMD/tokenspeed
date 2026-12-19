@@ -18,16 +18,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Launch-side helpers shared by the gfx950 BF16 GEMM kernels."""
+"""Gluon arithmetic shared by the gfx950 and gfx1250 kernels."""
 
-from __future__ import annotations
-
-import functools
-
-import torch
+from tokenspeed_kernel_amd._triton import gl, gluon
 
 
-@functools.lru_cache(maxsize=None)
-def num_cus(device_index: int) -> int:
-    """Compute units of the GPU with this index."""
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
+@gluon.jit
+def reciprocal(x):
+    """Approximate FP32 1 / x (1 ULP); 0 for infinite x. ``_extern.hw_rcp`` is
+    the same instruction as an LLVM intrinsic, which needs extra launch options."""
+    return gl.inline_asm_elementwise(
+        "v_rcp_f32 $0, $1", "=v,v", [x], dtype=gl.float32, is_pure=True, pack=1
+    )

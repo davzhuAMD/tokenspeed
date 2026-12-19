@@ -25,9 +25,8 @@ from __future__ import annotations
 from typing import NamedTuple
 
 import torch
+from tokenspeed_kernel_amd.ops._launch import NUM_COMPUTE_UNITS, NUM_XCDS
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
-    _CDNA4_NUM_CUS,
-    _CDNA4_NUM_XCDS,
     _GLUON_DOT_N_LANE,
     _NON_K_PRESHUFFLE_BLOCK_SIZE,
     _PERSISTENT_OVERSUBSCRIBE,
@@ -838,7 +837,7 @@ def _autotune_pid_swizzle(
         group_m = 2
     else:
         group_m = 1
-    xcd_swizzle = _CDNA4_NUM_XCDS if num_tiles_total % _CDNA4_NUM_XCDS == 0 else 1
+    xcd_swizzle = NUM_XCDS if num_tiles_total % NUM_XCDS == 0 else 1
     return group_m, xcd_swizzle
 
 
@@ -851,21 +850,21 @@ def _default_prefill_launch_tuning() -> _LaunchTuning:
 
 def _dispatch_prefill_launch_tuning(m: int) -> _LaunchTuning:
     if m <= 1024:
-        return 1, _CDNA4_NUM_XCDS, None, False
+        return 1, NUM_XCDS, None, False
     if m <= 2048:
         return 1, 4, None, False
     if m <= 4096:
-        return 1, _CDNA4_NUM_XCDS, True, False
+        return 1, NUM_XCDS, True, False
     return _default_prefill_launch_tuning()
 
 
 def _combine_prefill_launch_tuning(m: int) -> _LaunchTuning:
     if m <= 1024:
-        return 1, _CDNA4_NUM_XCDS, None, False
+        return 1, NUM_XCDS, None, False
     if m <= 2048:
         return 1, 4, None, False
     if m <= 4096:
-        return 1, _CDNA4_NUM_XCDS, True, False
+        return 1, NUM_XCDS, True, False
     if m < 16384:
         return 1, 4, None, False
     return 1, 4, None, True
@@ -890,7 +889,7 @@ def _prefill_launch_tuning(
 def _persistent_grid_size(num_tiles_total: int) -> int:
     if num_tiles_total <= 0:
         return 1
-    return max(1, min(num_tiles_total, _CDNA4_NUM_CUS * _PERSISTENT_OVERSUBSCRIBE))
+    return max(1, min(num_tiles_total, NUM_COMPUTE_UNITS * _PERSISTENT_OVERSUBSCRIBE))
 
 
 def _needs_scale_lds(

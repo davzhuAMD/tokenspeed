@@ -32,6 +32,7 @@ from tokenspeed_kernel_amd.ops._kda_records import (
     kda_retained_panel,
     validate_kda_retained_verify,
 )
+from tokenspeed_kernel_amd.ops._launch import num_compute_units
 
 cdna4 = gl.amd.cdna4
 
@@ -54,11 +55,6 @@ def _kda_value_splits(batch: int) -> int:
 # Verify programs at their two-wave occupancy: eight-wave programs fit one per
 # CU, four-wave programs two. Eight waves lose from eight tokens per request.
 _EIGHT_WAVE_MAX_TOKENS = 6
-
-
-@functools.cache
-def _num_cus(device: int) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
 
 
 def _kda_verify_warps(
@@ -1558,7 +1554,7 @@ def _warm_verify_plans(
     """
     tokens = ops.draft_token_num
     capacity = ops.correction.shape[2]
-    cus = _num_cus(ops.mixed_qkv.device.index)
+    cus = num_compute_units(ops.mixed_qkv.device)
     seen = set()
     # Past one request per CU and past the inline gate's rows, every count
     # takes one plan: one value split at four waves and a projected gate.
@@ -1682,7 +1678,7 @@ def _launch_kda_verify_gfx950(
         raw_g_given,
         num_heads,
         correction.shape[2],
-        _num_cus(mixed_qkv.device.index),
+        num_compute_units(mixed_qkv.device),
     )
     if warm_variants:
         _warm_verify_plans(

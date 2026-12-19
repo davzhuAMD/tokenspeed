@@ -29,6 +29,8 @@ from typing import NamedTuple
 import torch
 from tokenspeed_kernel_amd import _extern
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_COMPUTE_UNITS, num_compute_units
+from tokenspeed_kernel_amd.ops._math import reciprocal
 
 cdna4 = gl.amd.cdna4
 async_copy = gl.amd.cdna4.async_copy
@@ -1070,13 +1072,6 @@ def _mhc_mixes_reduce_metadata(grid, kernel, args):
     }
 
 
-@gluon.jit
-def _reciprocal(x):
-    return gl.inline_asm_elementwise(
-        "v_rcp_f32 $0, $1", "=v,v", [x], dtype=gl.float32, is_pure=True, pack=1
-    )
-
-
 @gluon.jit(
     launch_metadata=_mhc_mixes_reduce_metadata,
     do_not_specialize=("num_tokens", "n_splits"),
@@ -1189,14 +1184,14 @@ def gluon_mhc_mixes_reduce_gfx950(
     row_max = gl.max(comb, axis=2)
     comb = gl.exp(comb - row_max[:, :, None])
     row_sum = gl.sum(comb, axis=2)
-    comb = comb * _reciprocal(row_sum)[:, :, None] + HC_EPS
+    comb = comb * reciprocal(row_sum)[:, :, None] + HC_EPS
     col_sum = gl.sum(comb, axis=1)
-    comb = comb * _reciprocal(col_sum + HC_EPS)[:, None, :]
+    comb = comb * reciprocal(col_sum + HC_EPS)[:, None, :]
     for _ in gl.static_range(1, SINKHORN_ITERS):
         row_sum = gl.sum(comb, axis=2)
-        comb = comb * _reciprocal(row_sum + HC_EPS)[:, :, None]
+        comb = comb * reciprocal(row_sum + HC_EPS)[:, :, None]
         col_sum = gl.sum(comb, axis=1)
-        comb = comb * _reciprocal(col_sum + HC_EPS)[:, None, :]
+        comb = comb * reciprocal(col_sum + HC_EPS)[:, None, :]
     gl.store(comb_mix + out_tokens * 16 + out_matrix, comb, mask=out_live)
 
 
@@ -1965,14 +1960,14 @@ def gluon_mhc_shifted_post_pre_norm_finish_gfx950(
     row_max = gl.max(comb, axis=2)
     comb = gl.exp(comb - row_max[:, :, None])
     row_sum = gl.sum(comb, axis=2)
-    comb = comb * _reciprocal(row_sum)[:, :, None] + HC_EPS
+    comb = comb * reciprocal(row_sum)[:, :, None] + HC_EPS
     col_sum = gl.sum(comb, axis=1)
-    comb = comb * _reciprocal(col_sum + HC_EPS)[:, None, :]
+    comb = comb * reciprocal(col_sum + HC_EPS)[:, None, :]
     for _ in gl.static_range(1, SINKHORN_ITERS):
         row_sum = gl.sum(comb, axis=2)
-        comb = comb * _reciprocal(row_sum + HC_EPS)[:, :, None]
+        comb = comb * reciprocal(row_sum + HC_EPS)[:, :, None]
         col_sum = gl.sum(comb, axis=1)
-        comb = comb * _reciprocal(col_sum + HC_EPS)[:, None, :]
+        comb = comb * reciprocal(col_sum + HC_EPS)[:, None, :]
     gl.store(comb_mix + out_tokens * 16 + out_matrix, comb, mask=out_live)
 
     # The CTA's tokens' collapse RMSNorm (rounded like
@@ -2145,14 +2140,14 @@ def _mhc_shifted_token_mixes(
     row_max = gl.max(comb, axis=1)
     comb = gl.exp(comb - row_max[:, None])
     row_sum = gl.sum(comb, axis=1)
-    comb = comb * _reciprocal(row_sum)[:, None] + HC_EPS
+    comb = comb * reciprocal(row_sum)[:, None] + HC_EPS
     col_sum = gl.sum(comb, axis=0)
-    comb = comb * _reciprocal(col_sum + HC_EPS)[None, :]
+    comb = comb * reciprocal(col_sum + HC_EPS)[None, :]
     for _ in gl.static_range(1, SINKHORN_ITERS):
         row_sum = gl.sum(comb, axis=1)
-        comb = comb * _reciprocal(row_sum + HC_EPS)[:, None]
+        comb = comb * reciprocal(row_sum + HC_EPS)[:, None]
         col_sum = gl.sum(comb, axis=0)
-        comb = comb * _reciprocal(col_sum + HC_EPS)[None, :]
+        comb = comb * reciprocal(col_sum + HC_EPS)[None, :]
     gl.store(comb_mix + token * 16 + matrix, comb)
 
 
@@ -2777,29 +2772,29 @@ def gluon_mega_mhc_gfx950(
         tail = tot.slice(5, 1, 1).load(GL) * inverse_rms * post_scale + post_base
         gl.store(
             next_pre + g_tok * 4 + gc,
-            _reciprocal(1.0 + gl.exp(-head)) + HC_EPS,
+            reciprocal(1.0 + gl.exp(-head)) + HC_EPS,
             mask=g_ok,
         )
         gl.store(
             next_post + g_tok * 4 + gc,
-            2.0 * _reciprocal(1.0 + gl.exp(-tail)),
+            2.0 * reciprocal(1.0 + gl.exp(-tail)),
             mask=g_ok,
         )
         m = tot.slice(0, 4, 1).load(GL) * inverse_rms * comb_scale + comb_base
         m = gl.exp(m - gl.max(m, axis=2, keep_dims=True))
-        m = m * _reciprocal(gl.sum(m, axis=2, keep_dims=True)) + HC_EPS
+        m = m * reciprocal(gl.sum(m, axis=2, keep_dims=True)) + HC_EPS
         # A normalization's epsilon rides in the sum: e = m + HC_EPS / 4,
         # formed with m (one FMA) off the chain of dependent steps.
         # A lane holds one entry: lane = 16 token + 4 row + column, so a row
         # sum is a quad's and a column sum one of lanes 4 apart (DPP).
-        r = _reciprocal(gl.sum(m, axis=1, keep_dims=True) + HC_EPS)
+        r = reciprocal(gl.sum(m, axis=1, keep_dims=True) + HC_EPS)
         e = m * r + HC_EPS * 0.25
         m = m * r
         for _ in gl.static_range(1, SINKHORN_ITERS):
-            r = _reciprocal(_quad_sum(e))
+            r = reciprocal(_quad_sum(e))
             e = m * r + HC_EPS * 0.25
             m = m * r
-            r = _reciprocal(_stride4_sum(e))
+            r = reciprocal(_stride4_sum(e))
             e = m * r + HC_EPS * 0.25
             m = m * r
         gl.store(next_comb + g_tok * 16 + gr * 4 + gc, m, mask=g_ok)
@@ -2962,7 +2957,7 @@ def _mega_mhc_config(
     if hidden_size != 5120 or tokens > _MEGA_MHC_MAX_TOKENS:
         return None
     # Eight XCDs of 32 CUs: a block's splits all resident on one XCD.
-    if torch.cuda.get_device_properties(device).multi_processor_count != 256:
+    if num_compute_units(device) != NUM_COMPUTE_UNITS:
         return None
     configs = _MEGA_MHC_FP8_CONFIGS if quantize else _MEGA_MHC_CONFIGS
     for most, split, groups, chunks, cache, pair in configs:
@@ -3448,14 +3443,14 @@ def gluon_mhc_pre_decode_gfx950(
     row_max = gl.max(comb, axis=1)
     comb = gl.exp(comb - row_max[:, None])
     row_sum = gl.sum(comb, axis=1)
-    comb = comb * _reciprocal(row_sum)[:, None] + HC_EPS
+    comb = comb * reciprocal(row_sum)[:, None] + HC_EPS
     col_sum = gl.sum(comb, axis=0)
-    comb = comb * _reciprocal(col_sum + HC_EPS)[None, :]
+    comb = comb * reciprocal(col_sum + HC_EPS)[None, :]
     for _ in gl.static_range(1, SINKHORN_ITERS):
         row_sum = gl.sum(comb, axis=1)
-        comb = comb * _reciprocal(row_sum + HC_EPS)[:, None]
+        comb = comb * reciprocal(row_sum + HC_EPS)[:, None]
         col_sum = gl.sum(comb, axis=0)
-        comb = comb * _reciprocal(col_sum + HC_EPS)[None, :]
+        comb = comb * reciprocal(col_sum + HC_EPS)[None, :]
     gl.store(comb_mix + token * 16 + matrix, comb)
 
 

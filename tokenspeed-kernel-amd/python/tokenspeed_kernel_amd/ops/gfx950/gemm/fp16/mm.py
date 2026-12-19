@@ -32,8 +32,8 @@ import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
 from tokenspeed_kernel_amd._scratch import stream_scratch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops._launch import num_compute_units
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16._launch import num_cus
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
     _dense16_mm_launch_metadata,
 )
@@ -1672,7 +1672,7 @@ def launch_gluon_mm_a16w16_splitk_gfx950(
     split_k = _choose_mfma_lds_split_k(K)
     num_n_tiles = triton.cdiv(N, MFMA_LDS_BLOCK_N)
     total_work = num_n_tiles * split_k
-    sms = torch.cuda.get_device_properties(A.device).multi_processor_count
+    sms = num_compute_units(A.device)
     grid = min(total_work, sms)
     partial = _get_partial_scratch(
         A.device, num_n_tiles, split_k, MFMA_LDS_BLOCK_N, MFMA_LDS_REDUCE_M
@@ -2283,7 +2283,9 @@ def _decode_configs(N: int, K: int) -> dict[int, _DecodeConfig]:
     buckets = _DERIVED_DECODE_BUCKETS.get((N, K))
     if buckets is None:
         return {}
-    return _derived_decode_configs(N, K, buckets, num_cus(torch.cuda.current_device()))
+    return _derived_decode_configs(
+        N, K, buckets, num_compute_units(torch.cuda.current_device())
+    )
 
 
 def _choose_decode_bucket(M: int, N: int, K: int) -> int | None:

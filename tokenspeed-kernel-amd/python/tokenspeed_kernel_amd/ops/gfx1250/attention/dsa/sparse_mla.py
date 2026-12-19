@@ -22,10 +22,9 @@
 
 from __future__ import annotations
 
-from functools import cache
-
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import num_compute_units
 from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.indexing import (
     _check_packed_fp8_inputs,
     gluon_dsa_decode_topk_fp8_gfx1250,
@@ -81,11 +80,6 @@ _KPOOL_PLAN_PAIR_WAVES_PER_EU = 3
 _SCORE_SPLIT_PROGRAMS_PER_CU = 4
 
 
-@cache
-def _device_compute_units(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
 def _score_split_cols(
     rows: int,
     columns: int,
@@ -97,7 +91,7 @@ def _score_split_cols(
     The span is a multiple of ``block_n`` and is passed as a runtime argument,
     so changing batch sizes do not recompile the scorer.
     """
-    programs = _SCORE_SPLIT_PROGRAMS_PER_CU * _device_compute_units(device.index)
+    programs = _SCORE_SPLIT_PROGRAMS_PER_CU * num_compute_units(device)
     splits = min(triton.cdiv(programs, rows), triton.cdiv(columns, block_n))
     return triton.cdiv(triton.cdiv(columns, max(splits, 1)), block_n) * block_n
 

@@ -36,6 +36,7 @@ from tokenspeed_kernel_amd._extern import (
     sched_group,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops._launch import NUM_COMPUTE_UNITS
 from tokenspeed_kernel_amd.ops.gfx1250.attention._common import (
     _INV_LN2,
     _INV_LN2_VALUE,
@@ -47,7 +48,6 @@ from tokenspeed_kernel_amd.ops.gfx1250.attention._common import (
 
 cdna5 = gl.amd.cdna5
 
-_GFX1250_NUM_CUS = 256
 _FP32_MAX = gl.constexpr(3.4028234663852886e38)
 
 
@@ -2069,7 +2069,7 @@ def _select_tdm_warp_hint(
         and block_n == 64
         and num_warps == 8
         and window_left < 0
-        and workgroups >= _GFX1250_NUM_CUS
+        and workgroups >= NUM_COMPUTE_UNITS
     )
 
 
@@ -2081,7 +2081,7 @@ def _select_reverse_q_blocks(
     workgroups: int,
 ) -> bool:
     """Schedule long causal workgroups first to minimize the dispatch tail."""
-    return window_left < 0 and workgroups >= _GFX1250_NUM_CUS and max_seqlen > block_m
+    return window_left < 0 and workgroups >= NUM_COMPUTE_UNITS and max_seqlen > block_m
 
 
 def _has_full_query_tiles(
@@ -2147,7 +2147,7 @@ def _select_deep_pipeline(
         and num_warps in (4, 8)
         and num_buffers == 2
         and window_left < 0
-        and workgroups >= _GFX1250_NUM_CUS
+        and workgroups >= NUM_COMPUTE_UNITS
         and min_positive_seqlen > 2 * block_n
         and full_query_tiles
     )
@@ -2315,7 +2315,7 @@ def _select_m_tile(
     if max_seqlen < 1024:
         return narrow_m, narrow_warps
     workgroups = batch_size * n_heads * triton_cdiv(max_seqlen, wide_m)
-    if workgroups < _GFX1250_NUM_CUS:
+    if workgroups < NUM_COMPUTE_UNITS:
         return narrow_m, narrow_warps
     return wide_m, wide_warps
 
@@ -2422,19 +2422,19 @@ def _short_prefill_candidate(
         and candidate == 256
         and length < 128
         and 2 <= group <= 8
-        and (group > 2 or grid <= _GFX1250_NUM_CUS)
+        and (group > 2 or grid <= NUM_COMPUTE_UNITS)
         and (length * group) % 128 != 0
         and config.batch_size * config.n_kv_heads * triton_cdiv(length * group, 128)
-        > _GFX1250_NUM_CUS
+        > NUM_COMPUTE_UNITS
     )
     short_narrow = (
         short_packed
         and candidate == 128
         and group >= 8
-        and (group < 32 or length < 128 or grid >= 3 * _GFX1250_NUM_CUS // 4)
+        and (group < 32 or length < 128 or grid >= 3 * NUM_COMPUTE_UNITS // 4)
     )
     min_workgroups = (
-        _GFX1250_NUM_CUS // 2 if partial_short or short_narrow else _GFX1250_NUM_CUS
+        NUM_COMPUTE_UNITS // 2 if partial_short or short_narrow else NUM_COMPUTE_UNITS
     )
     effective_group = group if can_pack else 1
     return (
@@ -2458,7 +2458,7 @@ def _short_prefill_layout(
     )
     multiple_rounds = (
         config.batch_size * config.n_kv_heads * triton_cdiv(length * group, 128)
-        > _GFX1250_NUM_CUS
+        > NUM_COMPUTE_UNITS
     )
     # Full 128-row tiles and partial ratio-16/32 tiles benefit from extra waves.
     if (

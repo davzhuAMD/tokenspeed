@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import num_compute_units
 
 
 @gluon.jit(do_not_specialize=("SIZE",))
@@ -245,7 +246,7 @@ def sort_expert_slots(
         (triton.cdiv(capacity, block_m),), dtype=torch.int32, device=ids.device
     )
     valid_ids = torch.empty((2,), dtype=torch.int32, device=ids.device)
-    cus = torch.cuda.get_device_properties(ids.device).multi_processor_count
+    cus = num_compute_units(ids.device)
     if m <= 64 and topk <= 32:
         _build_small_mesh[(global_experts,)](
             ids,

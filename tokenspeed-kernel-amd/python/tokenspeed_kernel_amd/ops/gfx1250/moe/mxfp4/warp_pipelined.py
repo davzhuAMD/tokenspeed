@@ -34,12 +34,10 @@ from dataclasses import dataclass, replace
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, triton
+from tokenspeed_kernel_amd.ops._launch import num_compute_units
 from tokenspeed_kernel_amd.ops.gfx1250.moe._common import RaggedTensorMetadata
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4._common import (
     ragged_metadata_fields,
-)
-from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4._warp_pipeline_common import (
-    num_compute_units,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.decode_warp_pipelined import (
     gluon_moe_decode_warp_pipelined_gfx1250,

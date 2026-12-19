@@ -28,6 +28,7 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_COMPUTE_UNITS, NUM_XCDS
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.attention._common import select_kv_splits
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.tile128 import (
@@ -54,8 +55,6 @@ __all__ = [
 
 _REGISTERED_TOPK_WIDTHS = (512, 1024, 2048, 2049, 2050, 2051)
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
-_GFX950_COMPUTE_UNITS = 256
-_GFX950_XCDS = 8
 _GLM52_SINGLE_ROW_DECODE_SPLITS = 16
 _LOG2E = 1.4426950408889634
 # The value projection the grouped decode GEMM serves and the projected
@@ -2771,7 +2770,7 @@ _DECODE_CORE_MIN_ROWS = 32
 _PROJECTED_DECODE_CORE_MIN_ROWS = 8
 # Programs the decode core aims at: one a CU, each with two KV stages (its
 # LDS holds both); past that one stage, two programs a CU.
-_DECODE_CORE_PROGRAMS = _GFX950_COMPUTE_UNITS
+_DECODE_CORE_PROGRAMS = NUM_COMPUTE_UNITS
 
 
 def _uses_decode_core(
@@ -2885,7 +2884,7 @@ def _select_num_kv_splits(
     if native_fp8 and int(num_heads) == 16:
         # Large prefill grids already fill the two-wave occupancy target. Splitting
         # them would only multiply the full-rank reduction workspace.
-        if is_prefill and base_ctas >= _GFX950_COMPUTE_UNITS * 2:
+        if is_prefill and base_ctas >= NUM_COMPUTE_UNITS * 2:
             return 1
         # Native FP8 DSA CTAs carry enough work that the generic two-wave
         # occupancy target oversplits medium/large graph batches. These
@@ -2901,7 +2900,7 @@ def _select_num_kv_splits(
     return select_kv_splits(
         base_ctas=base_ctas,
         num_pages=work_tiles,
-        sm_count=_GFX950_COMPUTE_UNITS,
+        sm_count=NUM_COMPUTE_UNITS,
     )
 
 
@@ -3496,7 +3495,7 @@ def _records_split_tiles(
     """
     typical_tiles = triton.cdiv(triton.cdiv(topk, ranks), tile_k)
     base_ctas = tokens * triton.cdiv(heads, 16)
-    splits = max(1, _GFX950_COMPUTE_UNITS * 3 // 4 // base_ctas)
+    splits = max(1, NUM_COMPUTE_UNITS * 3 // 4 // base_ctas)
     full_row = triton.cdiv(topk, tile_k) // num_kv_splits
     return max(
         _RECORDS_MIN_SPLIT_TILES,
@@ -3817,7 +3816,7 @@ def _launch_dense_kv(
             SPLIT_KV=num_kv_splits > 1 or records,
             KV_STAGES=kv_stages,
             KV_INT64=kv_wide,
-            NUM_XCDS=_GFX950_XCDS,
+            NUM_XCDS=NUM_XCDS,
             Q_LOCAL_HEADS=q_local_heads if records else 0,
             num_warps=4,
             # Two stages fill a CU's LDS with one program; one stage fits two.
@@ -3839,7 +3838,7 @@ def _launch_dense_kv(
             STORE_LSE=store_lse,
             KV_WIDE=kv_wide,
             IS_PREFILL=is_prefill,
-            NUM_XCDS=_GFX950_XCDS,
+            NUM_XCDS=NUM_XCDS,
             num_warps=4,
             # Four CTAs per CU: their LDS fits, and 128 VGPRs hold the loop.
             waves_per_eu=4,
@@ -3965,14 +3964,14 @@ def _projected_value_block(
             programs = (
                 heads * triton.cdiv(tokens, block_t) * (value // _FP8_GROUP_COLUMNS)
             )
-            waves = triton.cdiv(programs, _GFX950_COMPUTE_UNITS)
+            waves = triton.cdiv(programs, NUM_COMPUTE_UNITS)
             return waves * (max_splits * block_t + _FP8_GROUP_COLUMNS) * 512 * 2
 
         # Ties keep the larger block, whose programs re-read fewer columns.
         block_t = min(reversed(blocks), key=staged_bytes_per_cu)
         return block_t, _FP8_GROUP_COLUMNS
     for block_n in (32, 64):
-        if heads * tokens * (value // block_n) <= _GFX950_COMPUTE_UNITS:
+        if heads * tokens * (value // block_n) <= NUM_COMPUTE_UNITS:
             return 1, block_n
     block_t = 16
     while block_t > 1 and (
@@ -4084,7 +4083,7 @@ def _launch_dense_mfma_reduce_project(
         ROUNDED_ODD=_REDUCE32_ROUNDED_PRODUCTS_ODD if repeats_reduction else 0,
         GATE=gate is not None,
         FP8_OUT=fp8_groups,
-        NUM_XCDS=_GFX950_XCDS,
+        NUM_XCDS=NUM_XCDS,
         num_warps=4,
         # Products the reduction rounds stay unfused; FMAs are explicit.
         enable_fp_fusion=False,
@@ -4388,7 +4387,7 @@ def _projected_value_plan(
             select_kv_splits(
                 base_ctas=base_ctas,
                 num_pages=triton.cdiv(topk, tile_k),
-                sm_count=_GFX950_COMPUTE_UNITS,
+                sm_count=NUM_COMPUTE_UNITS,
             ),
             1,
         )

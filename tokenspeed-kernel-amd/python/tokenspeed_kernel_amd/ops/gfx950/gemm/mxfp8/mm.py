@@ -42,6 +42,8 @@ from typing import Callable, NamedTuple
 import torch
 from tokenspeed_kernel_amd._scratch import growing_stream_scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_COMPUTE_UNITS, NUM_XCDS
+from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_decode import (
     gluon_mm_fp8_blockscale_decode_num_counters_gfx950,
     gluon_mm_fp8_blockscale_decode_quantizes_gfx950,
@@ -71,7 +73,6 @@ MXFP8_NUM_WARPS = 8
 MXFP8_WAVES_PER_EU = 2
 MXFP8_WARPS_M = 2
 MXFP8_WARPS_N = 4
-MXFP8_NUM_XCDS = 8
 MXFP8_GROUP_SIZE_M = 4
 MXFP8_N_ALIGN = 16
 # Scale staging: direct register loads, dword async copies alongside the
@@ -80,7 +81,6 @@ MXFP8_SCALES_DIRECT = gl.constexpr(0)
 MXFP8_SCALES_ASYNC = gl.constexpr(1)
 MXFP8_SCALES_PRELOAD = gl.constexpr(2)
 MXFP8_PRELOAD_TILES = 8
-MXFP8_NUM_CUS = 256
 MXFP8_MIN_SPLIT_PAIRS = 2
 MXFP8_MAX_SPLITS = 8
 # Split-K cost model (microseconds), measured on MI355X: one 256x256x128 tile
@@ -143,19 +143,7 @@ def _mxfp8_get_pids(
     num_pid_n = gl.cdiv(N, BN)
 
     if NUM_XCDS != 1:
-        pids_per_xcd = gl.cdiv(GRID_MN, NUM_XCDS)
-        tall_xcds = GRID_MN % NUM_XCDS
-        tall_xcds = NUM_XCDS if tall_xcds == 0 else tall_xcds
-        xcd = pid % NUM_XCDS
-        local_pid = pid // NUM_XCDS
-        if xcd < tall_xcds:
-            pid = xcd * pids_per_xcd + local_pid
-        else:
-            pid = (
-                tall_xcds * pids_per_xcd
-                + (xcd - tall_xcds) * (pids_per_xcd - 1)
-                + local_pid
-            )
+        pid = _remap_xcd(pid, GRID_MN, NUM_XCDS)
 
     num_pid_in_group = GROUP_SIZE_M * num_pid_n
     group_id = pid // num_pid_in_group
@@ -2402,7 +2390,7 @@ def _num_splits_for_tile(m: int, n: int, k: int, block_m: int, block_n: int) -> 
     pairs = triton.cdiv(k, MXFP8_K_UNROLL)
     best, best_us = 1, 2 * pairs * MXFP8_TILE_US
     for splits in range(2, MXFP8_MAX_SPLITS + 1):
-        if tiles * splits > MXFP8_NUM_CUS or pairs < splits * MXFP8_MIN_SPLIT_PAIRS:
+        if tiles * splits > NUM_COMPUTE_UNITS or pairs < splits * MXFP8_MIN_SPLIT_PAIRS:
             break
         estimate_us = (
             2 * triton.cdiv(pairs, splits) * MXFP8_TILE_US
@@ -2581,17 +2569,17 @@ def _fp32_full_wave_rows(m: int, n: int, k: int) -> int:
     measured faster (see the ops README). Returns 0 otherwise.
     """
     tiles_n = triton.cdiv(n, 256)
-    if tiles_n > MXFP8_NUM_CUS:
+    if tiles_n > NUM_COMPUTE_UNITS:
         return 0
-    rows_per_wave = MXFP8_NUM_CUS // tiles_n * 256
+    rows_per_wave = NUM_COMPUTE_UNITS // tiles_n * 256
     waves = m // rows_per_wave
     rows = waves * rows_per_wave
     remainder_tiles = triton.cdiv(m - rows, 256) * tiles_n
-    single_launch_waves = triton.cdiv(triton.cdiv(m, 256) * tiles_n, MXFP8_NUM_CUS)
+    single_launch_waves = triton.cdiv(triton.cdiv(m, 256) * tiles_n, NUM_COMPUTE_UNITS)
     if (
         waves == 0
         or remainder_tiles == 0
-        or remainder_tiles > MXFP8_NUM_CUS // 2
+        or remainder_tiles > NUM_COMPUTE_UNITS // 2
         # The remainder fits in the single launch's last whole wave.
         or single_launch_waves == waves
         or _fp32_launch_config(m, n, k) != _FP32_LARGE_TILE
@@ -2878,7 +2866,7 @@ def _launch_pipeline_fp32_or_native(
         GRID_MN=grid_mn,
         SPLITS=splits,
         stride_cs=target.stride(0) if splits > 1 else 0,
-        NUM_XCDS=MXFP8_NUM_XCDS,
+        NUM_XCDS=NUM_XCDS,
         GROUP_SIZE_M=MXFP8_GROUP_SIZE_M,
         SCALE_MODE=scale_mode,
         PRELOAD_TILES=MXFP8_PRELOAD_TILES,

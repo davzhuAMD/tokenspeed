@@ -27,12 +27,12 @@ selection.
 
 from __future__ import annotations
 
-import functools
 from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd import _extern
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops._launch import num_compute_units
 
 __all__ = [
     "dsv41_index_logits_gfx950",
@@ -1740,12 +1740,7 @@ def _group_slots(device):
     # count (512 VGPRs a lane a SIMD). A grid of exactly that many CTAs spreads them
     # evenly; one that fills only part of the occupancy leaves some SIMDs with more
     # waves than others.
-    return _group_slot_cache.get(device, 2 * 4 * _cu_count(device))
-
-
-@functools.cache
-def _cu_count(device):
-    return torch.cuda.get_device_properties(device).multi_processor_count
+    return _group_slot_cache.get(device, 2 * 4 * num_compute_units(device))
 
 
 class PackedLogits(NamedTuple):
@@ -1793,7 +1788,7 @@ def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, lo
         if packed.window:
             # Later windows hold rows only past the first window's capacity
             # (rarely), and a launch with fewer programs costs less.
-            grid = min(grid, _cu_count(logits.device))
+            grid = min(grid, num_compute_units(logits.device))
     kernel = gluon_dsv41_index_grouped_gfx950[(grid,)](
         values,
         scales.view(torch.uint8),
@@ -1826,7 +1821,7 @@ def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, lo
     )
     if logits.device not in _group_slot_cache:
         waves = 512 // max(8, triton.cdiv(kernel.n_regs, 8) * 8)
-        _group_slot_cache[logits.device] = waves * 4 * _cu_count(logits.device)
+        _group_slot_cache[logits.device] = waves * 4 * num_compute_units(logits.device)
 
 
 @gluon.jit
@@ -2139,10 +2134,10 @@ def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, 
         raise ValueError("The candidate scorer needs fewer than 2**31 logical rows")
     tiles = width // 64
     device = logits.device
-    slots = _candidate_slot_cache.get(device, 3 * 4 * _cu_count(device))
+    slots = _candidate_slot_cache.get(device, 3 * 4 * num_compute_units(device))
     # About three programs a CU: a run of a few tiles is mostly its pipeline's
     # start, and the waves wait on key loads rather than share the VALU.
-    splits = max(1, min(tiles, triton.cdiv(3 * _cu_count(device), rows)))
+    splits = max(1, min(tiles, triton.cdiv(3 * num_compute_units(device), rows)))
     # A CTA runs whole passes of the three-stage loop. With work for two rounds
     # of runs of three passes, runs are capped there: short CTAs keep every CU
     # busy to the end.
@@ -2176,7 +2171,7 @@ def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, 
         # Resident waves a CU: by registers (512 a SIMD lane) and by LDS (160 KB).
         waves = 4 * (512 // max(8, triton.cdiv(kernel.n_regs, 8) * 8))
         waves = min(waves, 160 * 1024 // max(1, kernel.metadata.shared))
-        _candidate_slot_cache[device] = waves * _cu_count(device)
+        _candidate_slot_cache[device] = waves * num_compute_units(device)
 
 
 def dsv41_index_logits_gfx950(
@@ -3677,7 +3672,7 @@ def select_parts_gfx950(
     then, and one more shortens the longest by more than it adds to the merge."""
     if width <= _REG_PER:
         return 1
-    parts = min(16, (2 if topk <= 512 else 1) * _cu_count(device) // queries)
+    parts = min(16, (2 if topk <= 512 else 1) * num_compute_units(device) // queries)
     # The merge costs about a select of the parts' picks: more than fewer
     # parts save on rows that are not long.
     if parts < 4:

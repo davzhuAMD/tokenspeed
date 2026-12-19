@@ -48,6 +48,7 @@ from __future__ import annotations
 import dataclasses
 
 from tokenspeed_kernel_amd._triton import gl
+from tokenspeed_kernel_amd.ops._launch import next_power_of_2
 
 STREAMS = gl.constexpr(4)  # hyper-connection streams
 EPS = gl.constexpr(1e-6)  # RMS norm epsilon
@@ -76,10 +77,6 @@ SELECT_CHUNK = 8192
 SELECT_GROUP = 8
 SCORE_TASKS = 255
 SCORE_PAGE = 64
-
-
-def _pow2(n: int) -> int:
-    return 1 << (n - 1).bit_length()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -116,7 +113,7 @@ class Dims:
     @property
     def group_slots(self) -> int:
         """A stream's groups in a tile of a power of two."""
-        return _pow2(self.groups)
+        return next_power_of_2(self.groups)
 
     @property
     def lowrank_tasks(self) -> int:
@@ -340,7 +337,7 @@ class QsaDims(Dims):
         """Pages of compressed keys a Q3 task's run of blocks spans at most,
         a power of two."""
         run = -(-self.max_blocks // SCORE_TASKS)
-        return _pow2(-(-(run + SCORE_PAGE - 1) // SCORE_PAGE))
+        return next_power_of_2(-(-(run + SCORE_PAGE - 1) // SCORE_PAGE))
 
     @property
     def group(self) -> int:

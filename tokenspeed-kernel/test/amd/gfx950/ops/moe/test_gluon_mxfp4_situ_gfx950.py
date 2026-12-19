@@ -2460,10 +2460,10 @@ def test_tp_situ_package_prefill_xcd_tile_order_is_exact_gfx950(
             routing_staged=False,
         ).clone()
 
-    assert prefill_stage1._NUM_XCDS == prefill_stage2._NUM_XCDS == 8
+    assert prefill_stage1.NUM_XCDS == prefill_stage2.NUM_XCDS == 8
     xcd_order = run()
-    monkeypatch.setattr(prefill_stage1, "_NUM_XCDS", 1)
-    monkeypatch.setattr(prefill_stage2, "_NUM_XCDS", 1)
+    monkeypatch.setattr(prefill_stage1, "NUM_XCDS", 1)
+    monkeypatch.setattr(prefill_stage2, "NUM_XCDS", 1)
     linear_order = run()
 
     assert len(stage2_calls) == 2

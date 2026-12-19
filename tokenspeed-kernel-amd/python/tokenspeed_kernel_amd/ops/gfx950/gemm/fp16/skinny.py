@@ -38,6 +38,7 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, tl
+from tokenspeed_kernel_amd.ops._launch import check_aligned
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import _get_partial_scratch
 
@@ -534,17 +535,6 @@ def _partials(device: torch.device, N: int, K: int) -> torch.Tensor:
     )
 
 
-def _check_aligned(**tensors: torch.Tensor) -> None:
-    # The kernels state this alignment instead of specializing on it.
-    align = _POINTER_ALIGN_BYTES.value
-    for name, tensor in tensors.items():
-        if tensor.data_ptr() % align:
-            raise ValueError(
-                f"skinny GEMM needs a {align}-byte aligned {name}; got "
-                f"{tensor.data_ptr():#x}"
-            )
-
-
 def compile_gluon_mm_a16w16_skinny_gfx950(B: torch.Tensor) -> None:
     """Compile, without launching, every skinny GEMM binary for a weight.
 
@@ -650,7 +640,14 @@ def launch_gluon_mm_a16w16_skinny_gfx950(
     num_tiles = N // SKINNY_BLOCK_N
     split_k = _SKINNY_CONFIGS[(N, K)].split_k
     partials = _partials(A.device, N, K)
-    _check_aligned(activation=A, weight=B, output=out, scratch=partials)
+    check_aligned(
+        "skinny GEMM",
+        _POINTER_ALIGN_BYTES.value,
+        activation=A,
+        weight=B,
+        output=out,
+        scratch=partials,
+    )
     row_tile = next(
         (tile for tile in SKINNY_ROW_TILES if M <= tile), SKINNY_ROW_TILES[-1]
     )

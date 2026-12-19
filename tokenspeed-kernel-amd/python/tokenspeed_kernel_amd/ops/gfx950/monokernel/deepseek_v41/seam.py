@@ -73,6 +73,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._extern import arithmetic_fence
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
+from tokenspeed_kernel_amd.ops._math import reciprocal
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import dims
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
@@ -543,13 +544,6 @@ def publish(
 
 
 @gluon.jit
-def _rcp(x):
-    return gl.inline_asm_elementwise(
-        "v_rcp_f32 $0, $1", "=v,v", [x], dtype=gl.float32, is_pure=True, pack=1
-    )
-
-
-@gluon.jit
 def mix_stage(
     mb,
     row,
@@ -620,14 +614,14 @@ def mix_stage(
     row_max = gl.max(comb, axis=1)
     comb = gl.exp(comb - row_max[:, None])
     row_sum = gl.sum(comb, axis=1)
-    comb = comb * _rcp(row_sum)[:, None] + HC_EPS
+    comb = comb * reciprocal(row_sum)[:, None] + HC_EPS
     col_sum = gl.sum(comb, axis=0)
-    comb = comb * _rcp(col_sum + HC_EPS)[None, :]
+    comb = comb * reciprocal(col_sum + HC_EPS)[None, :]
     for _ in gl.static_range(1, SINKHORN_ITERS):
         row_sum = gl.sum(comb, axis=1)
-        comb = comb * _rcp(row_sum + HC_EPS)[:, None]
+        comb = comb * reciprocal(row_sum + HC_EPS)[:, None]
         col_sum = gl.sum(comb, axis=0)
-        comb = comb * _rcp(col_sum + HC_EPS)[None, :]
+        comb = comb * reciprocal(col_sum + HC_EPS)[None, :]
     gl.store(ops.comb_out + row * (HC * HC) + one, comb)
     if PUBLISH:
         mb.put("fmx", 2 * HC + one, comb)

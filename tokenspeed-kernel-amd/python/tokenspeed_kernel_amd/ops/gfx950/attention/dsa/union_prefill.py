@@ -52,6 +52,7 @@ from tokenspeed_kernel_amd._extern import (
     shared_or_i32_masked,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
     _check_inputs,
@@ -77,7 +78,6 @@ __all__ = ["launch_gluon_dsa_prefill_union_gfx950"]
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 _D_V = 512
 _D_ROPE = 64
-_GFX950_XCDS = 8
 _LOG2E = 1.4426950408889634
 # Query-head rows of one program: the M of the 32x32 MFMA block.
 _BLOCK_M = 32
@@ -702,7 +702,7 @@ def _launch_union(
         NATIVE_E5M2=q.dtype == torch.float8_e5m2,
         STORE_LSE=lse is not None,
         KV_INT64=kv_int64,
-        NUM_XCDS=_GFX950_XCDS,
+        NUM_XCDS=NUM_XCDS,
         **_KERNEL_LAUNCH,
     )
 

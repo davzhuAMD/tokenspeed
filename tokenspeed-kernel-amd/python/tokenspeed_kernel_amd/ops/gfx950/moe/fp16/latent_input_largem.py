@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
     largem_get_pids,
     largem_mfma_lds_tile,
@@ -45,7 +46,6 @@ _BLOCK_K = 64
 _NUM_WARPS = 8
 _WARPS_M = 2
 _WARPS_N = 4
-_NUM_XCDS = 8
 _GROUP_SIZE_M = 4
 
 # SiTU epilogue tile. BLOCK_N divides the 768-wide shared output, so no lane is
@@ -493,7 +493,7 @@ def _launch_packed_projection(
         WARPS_M=_WARPS_M,
         WARPS_N=_WARPS_N,
         GRID_MN=grid_mn,
-        NUM_XCDS=_NUM_XCDS,
+        NUM_XCDS=NUM_XCDS,
         GROUP_SIZE_M=_GROUP_SIZE_M,
         num_warps=_NUM_WARPS,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),

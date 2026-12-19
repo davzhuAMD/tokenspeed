@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import _mfma_layout
 
 __all__ = [
     "MAX_TOKENS",
@@ -59,16 +60,6 @@ _WAVE_SIZE = 64
 
 def _decode_launch_metadata(grid, kernel, args):
     return {"name": f"{kernel.name} (tokens={args['num_tokens']})"}
-
-
-@gluon.constexpr_function
-def _mfma_layout(num_warps: int):
-    return gl.amd.AMDMFMALayout(
-        version=4,
-        instr_shape=[16, 16, 32],
-        transposed=True,
-        warps_per_cta=[num_warps, 1, 1],
-    )
 
 
 @gluon.constexpr_function

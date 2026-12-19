@@ -38,6 +38,7 @@ import math
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     _INV_LN2,
     _INV_LN2_VALUE,
@@ -125,7 +126,7 @@ def _resolve_grid(
 
 _EXTEND_BLOCK_N = 64
 # gfx950 deals workgroup i of a launch (in dispatch order) to XCD i % 8.
-_NUM_XCDS = gl.constexpr(8)
+_NUM_XCDS = gl.constexpr(NUM_XCDS)
 # The K / V caches' alignment in bytes: the direct-to-LDS page copy needs it.
 _CACHE_ALIGN_BYTES = gl.constexpr(16)
 # (BLOCK_M, NUM_WARPS) of the query tiles, smallest first. The 8-wave tile

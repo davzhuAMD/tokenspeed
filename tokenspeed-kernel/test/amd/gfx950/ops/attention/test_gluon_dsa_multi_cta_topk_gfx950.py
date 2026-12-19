@@ -221,7 +221,7 @@ def test_batches_sized_for_other_compute_unit_counts_select_exactly(
 ) -> None:
     """The batch's CTA budget follows the GPU's compute units; budgets that
     do not fill whole rounds of XCDs still run every CTA of every row."""
-    monkeypatch.setattr(sparse_mla, "_device_compute_units", lambda _: compute_units)
+    monkeypatch.setattr(sparse_mla, "num_compute_units", lambda _: compute_units)
     batch = _Batch(_VERIFY_LENS[:7], 4, _WIDE_COLS, seed=compute_units).fill("gaussian")
     assert batch.plan().kind == "multi-cta-sampled"
     for _ in range(2):

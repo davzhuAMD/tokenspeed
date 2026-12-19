@@ -27,6 +27,7 @@ import math
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops._launch import num_compute_units
 from tokenspeed_kernel_amd.ops.gfx1250.attention._common import _INV_LN2_VALUE
 from tokenspeed_kernel_amd.ops.gfx1250.attention.mla._common import (
     absorbed_mla_layouts,
@@ -962,7 +963,7 @@ def launch_gluon_mla_decode_gfx1250(
     block_q = max(1, block_m // num_query_heads)
     num_head_blocks = math.ceil(num_query_heads / block_m)
     total_num_q_blocks = batch_size * num_head_blocks
-    num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+    num_sms = num_compute_units(q.device)
     if projected_value:
         num_kv_splits = _select_projected_value_num_kv_splits(
             batch_size=batch_size,
@@ -1345,7 +1346,7 @@ def _launch_query_blocks(
 ) -> None:
     batch_size, queries, num_query_heads, _ = q.shape
     is_fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-    num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+    num_sms = num_compute_units(q.device)
     block_m, block_q, num_head_blocks = _query_block_shape(
         num_query_heads,
         queries,

@@ -26,6 +26,7 @@ import math
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill_sparse import (
     gluon_dsv41_dense_prefill_sparse_gfx950,
 )
@@ -62,7 +63,6 @@ _BLOCK_H = 16
 _TILE_K = 32
 _ROPE_DIM = 64
 _NUM_WARPS = 4
-_NUM_XCDS = 8
 
 
 def _prefill_launch_metadata(grid, kernel, args):
@@ -716,7 +716,7 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
         TILE_K=_TILE_K,
         HEAD_DIM=512,
         INDEX_GROUPS_POW2=triton.next_power_of_2(triton.cdiv(width, 64 * _NUM_WARPS)),
-        NUM_XCDS=_NUM_XCDS,
+        NUM_XCDS=NUM_XCDS,
         # Two values at most, so a workspace crossing 2 GiB compiles once more.
         KV_INT64=kv_rows.numel() * kv_rows.element_size() >= 2**31,
         NUM_WARPS=_NUM_WARPS,

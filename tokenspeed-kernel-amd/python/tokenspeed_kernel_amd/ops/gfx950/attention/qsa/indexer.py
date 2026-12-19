@@ -36,6 +36,7 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wave_inclusive_sum_i32
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops._launch import NUM_XCDS
 
 cdna4 = gl.amd.cdna4
 
@@ -56,7 +57,6 @@ _SCORE_LARGE_ROWS = 512
 _SCORE_TARGET_PROGRAMS = 1024
 # GFX950 accelerator complex dies (each with its own L2); workgroups go to
 # them round-robin by program id.
-_NUM_XCDS = 8
 # Compressed blocks per score tile.
 _SCORE_BLOCK_N = 128
 # LDS key-tile buffers per score program: one tile copies while the MFMA
@@ -1332,7 +1332,7 @@ def _launch_block_scores(
         triton.cdiv(num_blocks, _SCORE_BLOCK_N),
         triton.cdiv(_SCORE_TARGET_PROGRAMS, row_tiles),
     )
-    col_splits = triton.cdiv(col_splits, _NUM_XCDS) * _NUM_XCDS
+    col_splits = triton.cdiv(col_splits, NUM_XCDS) * NUM_XCDS
     gluon_qsa_block_scores_gfx950[(row_tiles * col_splits,)](
         query,
         key_cache,
@@ -1358,7 +1358,7 @@ def _launch_block_scores(
         BLOCK_N=_SCORE_BLOCK_N,
         NUM_STAGES=_SCORE_STAGES,
         CHUNK_TILES=chunk_tiles,
-        NUM_XCDS=_NUM_XCDS,
+        NUM_XCDS=NUM_XCDS,
         num_warps=4,
     )
     return logits

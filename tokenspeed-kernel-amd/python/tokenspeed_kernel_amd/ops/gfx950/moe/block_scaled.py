@@ -23,6 +23,7 @@
 from typing import Any
 
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops._launch import next_power_of_2
 
 
 def _expert_mm_metadata(
@@ -633,11 +634,6 @@ def ring_dot(
     return acc
 
 
-@gluon.constexpr_function
-def _next_power_of_2(value):
-    return 1 << (value - 1).bit_length()
-
-
 # Launch options for gluon_block_scaled_moe_routes_mm_gfx950. Its BF16
 # activation variants run at two waves per SIMD (one when LDS allows no
 # more). Left to aim for three, LLVM's default scheduler miscompiles the NVFP4
@@ -691,7 +687,7 @@ def gluon_block_scaled_moe_routes_mm_gfx950(
     # counts and their prefix sum, instead of a dependent load per expert.
     tiles_n: gl.constexpr = gl.cdiv(N, BN)
     count_layout: gl.constexpr = gl.BlockedLayout([1], [64], [4], [0])
-    experts = gl.arange(0, _next_power_of_2(E), layout=count_layout)
+    experts = gl.arange(0, next_power_of_2(E), layout=count_layout)
     counts = gl.load(Counts + experts, experts < E, other=0)
     expert_tiles = gl.cdiv(counts, BM) * tiles_n
     expert_end = gl.cumsum(expert_tiles, 0)

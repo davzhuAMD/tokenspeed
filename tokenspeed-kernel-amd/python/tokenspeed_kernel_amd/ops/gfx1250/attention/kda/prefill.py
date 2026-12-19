@@ -58,10 +58,9 @@ groups that are summarized, chained and walked in parallel.
 
 from __future__ import annotations
 
-import functools
-
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops._launch import num_compute_units
 
 _CHUNK_SIZE = 64
 _SUBCHUNK_SIZE = 16
@@ -1072,11 +1071,6 @@ def launch_gluon_kda_paged_prefill_gfx1250(
     return output.unsqueeze(0), final_state
 
 
-@functools.cache
-def _num_cus(device: int) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
-
-
 # The latest plan: [cu_seqlens_cpu, device, chunk_size, chunk_indices].
 _latest_plan: list = []
 
@@ -1119,7 +1113,7 @@ def _scan_groups(
     """Time groups per sequence, so few long sequences still fill the GPU."""
     chunks_per_sequence = num_chunks // max(num_sequences, 1)
     planes = num_sequences * heads * (value_dim // block_value)
-    cus = _num_cus(torch.cuda.current_device())
+    cus = num_compute_units(torch.cuda.current_device())
     groups = min(cus // planes, chunks_per_sequence // 4, 32)
     # Short sequences whose unsplit walk already fills the GPU skip the split.
     unsplit_fills = num_sequences * heads * (value_dim // 32) >= 3 * cus // 4
@@ -1158,7 +1152,7 @@ def _launch_state_walk(
     into each group's entry state, and every group is then walked at once.
     """
     planes = num_sequences * heads
-    cus = _num_cus(torch.cuda.current_device())
+    cus = num_compute_units(torch.cuda.current_device())
     # When the split runs out of chunks before CUs, its walk takes half-width
     # row blocks, which walk a chunk faster.
     chunk_limited = num_chunks // max(num_sequences, 1) // 4 < cus // planes
