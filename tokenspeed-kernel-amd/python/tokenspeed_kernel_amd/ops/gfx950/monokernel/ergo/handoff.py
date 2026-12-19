@@ -284,17 +284,19 @@ def rsum_stage(
     # nothing.
     # Route offsets stay int32: a split plan holds at most 56 rows
     # (layer.MAX_ROWS), so ``routes`` holds at most 56 * 8 * 8192 < 2^22
-    # values.
+    # values. Buffer loads: a ``.cv`` global load waits for itself
+    # (``s_waitcnt vmcnt(0)`` after each), a buffer load does not.
     rl: gl.constexpr = gl.BlockedLayout([1, 8], [1, 64], [nw // 4, 4], [1, 0])
     k = gl.arange(0, TOP_K, gl.SliceLayout(1, rl))
     expert = gl.load(topk_ids + row * TOP_K + k) - RANK * LOCAL_EXPERTS
     local = (expert >= 0) & (expert < LOCAL_EXPERTS)
     col = gl.arange(0, HIDDEN, gl.SliceLayout(0, rl))
-    y = gl.load(
-        routes + (row * TOP_K + k)[:, None] * HIDDEN + col[None, :],
-        mask=local[:, None],
+    y = gl.amd.cdna4.buffer_load(
+        routes,
+        (row * TOP_K + k)[:, None] * HIDDEN + col[None, :],
+        mask=local[:, None] & (col >= 0)[None, :],
         other=0.0,
-        cache_modifier=ROUTES_CACHE,
+        cache=ROUTES_CACHE,
     ).to(gl.float32)
     # Products unfused from the sums, as expert_norm_combine compiles them.
     rstd = gl.rsqrt(gl.sum(_extern.arithmetic_fence(y * y), axis=1) / HIDDEN + RMS_EPS)
@@ -311,11 +313,12 @@ def rsum_stage(
     weight = gl.load(topk_weights + row * TOP_K + k)[:, None]
     c = gl.arange(0, OWNED, gl.SliceLayout(0, ol))
     cols = owner * OWNED + c[None, :]
-    y = gl.load(
-        routes + (row * TOP_K + k)[:, None] * HIDDEN + cols,
-        mask=local,
+    y = gl.amd.cdna4.buffer_load(
+        routes,
+        (row * TOP_K + k)[:, None] * HIDDEN + cols,
+        mask=local & (cols >= 0),
         other=0.0,
-        cache_modifier=ROUTES_CACHE,
+        cache=ROUTES_CACHE,
     ).to(gl.float32)
     g = gl.load(gain + expert[:, None] * HIDDEN + cols, mask=local, other=0.0)
     n = (y * rstd * g).to(gl.bfloat16).to(gl.float32)
