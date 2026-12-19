@@ -296,6 +296,8 @@ def test_each_round_reduces_its_words_or_gathers_them(reduced) -> None:
         (rows, drafter.spec_num_tokens), dtype=torch.int32, device="cuda"
     )
     backend = Mock()
+    # No one-launch walk prepared: the rounds run.
+    backend.try_dspark_walk.return_value = False
     backend.try_word_max.return_value = reduced
 
     with (
