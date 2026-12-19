@@ -81,6 +81,10 @@ _FULL_DECODE_MAX_SPLITS = 64
 _REDUCE_TILE_ELEMS = gl.constexpr(64 * 128)
 # Rows of a decode work-group: four waves of one 16-row MFMA tile each.
 _DECODE_MAX_BLOCK_M = 64
+# Registers per lane of split partials that the last arriving split's merge
+# loads ahead of the one it merges: all 4 partials of a 511-token window's
+# one-wave row block at head dim 128 (32 registers each), fewer larger ones.
+_MERGE_PREFETCH_REGS = 128
 # Sliding windows, or contexts, of at most this many pages are short: their
 # rows take one-wave work-groups, and their split counts follow the pages.
 _SHORT_WINDOW_PAGES = 16
@@ -366,6 +370,29 @@ class AttentionConfig:
 # ===-----------------------------------------------------------------------===#
 
 
+@gluon.constexpr_function
+def _merge_lookahead(num_merged, block_m, head_dim, num_warps):
+    """Splits the merge of ``num_merged`` partials loads ahead of the one it
+    merges: as many as fit in ``_MERGE_PREFETCH_REGS`` registers per lane (a
+    wave has 64 lanes), at least one."""
+    ahead = _MERGE_PREFETCH_REGS // (block_m * head_dim // (num_warps * 64))
+    if ahead < 1:
+        ahead = 1
+    return num_merged if num_merged < ahead else ahead
+
+
+@gluon.jit
+def _row_block_pages(
+    kv_start, cache_len, PAGE_SIZE: gl.constexpr, NUM_KV_SPLITS: gl.constexpr
+):
+    """A row block's pages ``[first_page, end_page)`` and the pages of each of
+    its splits. The splits take runs of ``pages_per_split`` pages in order, so
+    the last ones may get none: 9 pages over 4 splits run 3, 3, 3, 0."""
+    first_page = kv_start // PAGE_SIZE
+    end_page = cdiv(cache_len, PAGE_SIZE)
+    return first_page, end_page, cdiv(end_page - first_page, NUM_KV_SPLITS)
+
+
 @gluon.aggregate
 class AttentionProgram:
     cfg: gl.constexpr
@@ -487,10 +514,9 @@ class AttentionProgram:
             kv_start = first_end - min(first_end, cfg.WINDOW_LEFT + 1)
         else:
             kv_start = cache_len - cache_len
-        first_page = kv_start // cfg.PAGE_SIZE
-        end_page = cdiv(cache_len, cfg.PAGE_SIZE)
-        num_pages = end_page - first_page
-        pages_per_split = cdiv(num_pages, cfg.NUM_KV_SPLITS)
+        first_page, end_page, pages_per_split = _row_block_pages(
+            kv_start, cache_len, cfg.PAGE_SIZE, cfg.NUM_KV_SPLITS
+        )
         split_start_page = first_page + split_id * pages_per_split
         split_end_page = min(split_start_page + pages_per_split, end_page)
         split_start = split_start_page * cfg.PAGE_SIZE
@@ -1007,9 +1033,69 @@ class AttentionProgram:
         cfg = self.cfg
         offs_m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.store_layout))
         offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.store_layout))
-        tokens = self.row_tokens(offs_m)
-        q_heads = self.row_heads(offs_m)
+        # Padding rows read the block's last row, so the loads stay in bounds
+        # without masks (a masked load runs in a branch of its own), and merge
+        # as rows without keys (lse = -inf), which lets the compiler fold the
+        # work of padding rows it knows. The caller does not store them.
+        rows = gl.minimum(offs_m, cfg.ROWS - 1 - self.row_start)
         valid = self.row_valid(offs_m)
+        q_heads = self.row_heads(rows)
+        lse_offsets = (
+            self.row_tokens(rows) * cfg.NUM_Q_HEADS + q_heads
+        ) * cfg.NUM_KV_SPLITS
+        o_offsets = lse_offsets[:, None] * cfg.HEAD_DIM + offs_d[None, :]
+        # A split without pages stores lse = -inf for every row, and merging
+        # it changes no row (beta = 0, and alpha = 1 for a row with keys),
+        # except that a sum of -0.0 would become +0.0. Skip the last split
+        # when it is empty, as at a 511-token window's 9-page row blocks.
+        first_page, end_page, pages_per_split = _row_block_pages(
+            self.kv_start, self.cache_len, cfg.PAGE_SIZE, cfg.NUM_KV_SPLITS
+        )
+        if first_page + (cfg.NUM_KV_SPLITS - 1) * pages_per_split < end_page:
+            final_m, final_l, final_acc = self.merge_partials(
+                o_offsets, lse_offsets, valid, cfg.NUM_KV_SPLITS
+            )
+        else:
+            final_m, final_l, final_acc = self.merge_partials(
+                o_offsets, lse_offsets, valid, cfg.NUM_KV_SPLITS - 1
+            )
+        if has_sink:
+            sink_log2 = gl.load(sink_ptr + q_heads).to(gl.float32) * _INV_LN2
+            next_m = maximum(final_m, sink_log2)
+            alpha = gl.exp2(final_m - next_m)
+            beta = gl.exp2(sink_log2 - next_m)
+            final_acc *= alpha[:, None]
+            final_l = final_l * alpha + beta
+        return final_acc / final_l[:, None]
+
+    @gluon.jit
+    def merge_partials(self, o_offsets, lse_offsets, valid, NUM_MERGED: gl.constexpr):
+        """Merge the row block's first NUM_MERGED split partials in split
+        order. ``o_offsets`` / ``lse_offsets`` address split 0's partial of
+        each row; rows not ``valid`` merge as if they had no keys. Returns the
+        rows' running max, sum and unnormalized output.
+        """
+        cfg = self.cfg
+        # Each split's waves stored their partials before its acq_rel
+        # increment, so this split's increment orders the partial loads
+        # after all of them, and the loads can be ordinary cached loads;
+        # volatile loads would bypass the caches and slow the merge. Only
+        # the incrementing wave acquires, but its BUFFER_INV invalidates
+        # the CU's whole vector L1 cache, which all of the work-group's
+        # waves share, and the L2's non-coherently cached lines (CDNA4
+        # ISA 9.1.10.2, Table 52), and the barrier that
+        # broadcasts the old count orders their loads after it.
+        # The loads run LOOKAHEAD splits ahead of the merge, so the merge
+        # waits out about one load round trip, not one per split.
+        LOOKAHEAD: gl.constexpr = _merge_lookahead(
+            NUM_MERGED, cfg.BLOCK_M, cfg.HEAD_DIM, cfg.NUM_WARPS
+        )
+        part_lses = ()
+        part_os = ()
+        for split in gl.static_range(LOOKAHEAD):
+            part_lse, part_o = self.load_partial(o_offsets, lse_offsets, valid, split)
+            part_lses = part_lses + (part_lse,)
+            part_os = part_os + (part_o,)
         final_m = gl.full(
             [cfg.BLOCK_M],
             value=-float("inf"),
@@ -1026,37 +1112,14 @@ class AttentionProgram:
             dtype=gl.float32,
             layout=cfg.store_layout,
         )
-        # Each split's waves stored their partials before its acq_rel
-        # increment, so this split's increment orders the partial loads
-        # after all of them, and the loads can be ordinary cached loads;
-        # volatile loads would bypass the caches and slow the merge. Only
-        # the incrementing wave acquires, but its BUFFER_INV invalidates
-        # the CU's whole vector L1 cache, which all of the work-group's
-        # waves share, and the L2's non-coherently cached lines (CDNA4
-        # ISA 9.1.10.2, Table 52), and the barrier that
-        # broadcasts the old count orders their loads after it.
-        # Unrolled, so every split's partial loads issue before the merge
-        # waits on the first: a loop waits out one load round trip per
-        # split. The merge order, and so every bit, stays the same.
-        for split in gl.static_range(cfg.NUM_KV_SPLITS):
-            base = (
-                (tokens[:, None] * cfg.NUM_Q_HEADS + q_heads[:, None])
-                * cfg.NUM_KV_SPLITS
-                + split
-            ) * cfg.HEAD_DIM + offs_d[None, :]
-            part_o = gl.load(
-                self.mid_o_ptr + base,
-                mask=valid[:, None],
-                other=0.0,
-            ).to(gl.float32)
-            lse_offset = (
-                tokens * cfg.NUM_Q_HEADS + q_heads
-            ) * cfg.NUM_KV_SPLITS + split
-            part_lse = gl.load(
-                self.mid_lse_ptr + lse_offset,
-                mask=valid,
-                other=-float("inf"),
-            ).to(gl.float32)
+        for split in gl.static_range(NUM_MERGED):
+            if split + LOOKAHEAD < NUM_MERGED:
+                part_lse, part_o = self.load_partial(
+                    o_offsets, lse_offsets, valid, split + LOOKAHEAD
+                )
+                part_lses = part_lses + (part_lse,)
+                part_os = part_os + (part_o,)
+            part_lse = part_lses[split]
             next_m = maximum(final_m, part_lse)
             if cfg.CAUSAL_ROWS:
                 # A later query position's first splits can all precede
@@ -1067,20 +1130,21 @@ class AttentionProgram:
             else:
                 alpha = gl.exp2(final_m - next_m)
                 beta = gl.exp2(part_lse - next_m)
-            final_acc = final_acc * alpha[:, None] + part_o * beta[:, None]
+            final_acc = final_acc * alpha[:, None] + part_os[split] * beta[:, None]
             final_l = final_l * alpha + beta
             final_m = next_m
-        if has_sink:
-            sink_log2 = (
-                gl.load(sink_ptr + q_heads, mask=valid, other=0.0).to(gl.float32)
-                * _INV_LN2
-            )
-            next_m = maximum(final_m, sink_log2)
-            alpha = gl.exp2(final_m - next_m)
-            beta = gl.exp2(sink_log2 - next_m)
-            final_acc *= alpha[:, None]
-            final_l = final_l * alpha + beta
-        return final_acc / final_l[:, None]
+        return final_m, final_l, final_acc
+
+    @gluon.jit
+    def load_partial(self, o_offsets, lse_offsets, valid, split: gl.constexpr):
+        """Split ``split``'s partial ``(lse, o)`` of the row block, lse = -inf
+        on rows not ``valid``. A split's offsets are split 0's plus a
+        constant, which the loads can take as an immediate offset."""
+        part_lse = cdna4.buffer_load(self.mid_lse_ptr, lse_offsets + split)
+        part_o = cdna4.buffer_load(
+            self.mid_o_ptr, o_offsets + split * self.cfg.HEAD_DIM
+        )
+        return gl.where(valid, part_lse, -float("inf")), part_o
 
 
 # ===-----------------------------------------------------------------------===#
