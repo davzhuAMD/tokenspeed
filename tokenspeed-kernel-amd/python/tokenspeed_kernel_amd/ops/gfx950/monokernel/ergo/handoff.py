@@ -285,7 +285,9 @@ def rsum_stage(
     # Route offsets stay int32: a split plan holds at most 56 rows
     # (layer.MAX_ROWS), so ``routes`` holds at most 56 * 8 * 8192 < 2^22
     # values. Buffer loads: a ``.cv`` global load waits for itself
-    # (``s_waitcnt vmcnt(0)`` after each), a buffer load does not.
+    # (``s_waitcnt vmcnt(0)`` after each), a buffer load does not. A masked
+    # lane reads out of bounds, which a buffer load returns as zero: an
+    # ``other`` would add a select after each load, which waits for it.
     rl: gl.constexpr = gl.BlockedLayout([1, 8], [1, 64], [nw // 4, 4], [1, 0])
     k = gl.arange(0, TOP_K, gl.SliceLayout(1, rl))
     expert = gl.load(topk_ids + row * TOP_K + k) - RANK * LOCAL_EXPERTS
@@ -295,7 +297,6 @@ def rsum_stage(
         routes,
         (row * TOP_K + k)[:, None] * HIDDEN + col[None, :],
         mask=local[:, None] & (col >= 0)[None, :],
-        other=0.0,
         cache=ROUTES_CACHE,
     ).to(gl.float32)
     # Products unfused from the sums, as expert_norm_combine compiles them.
@@ -317,7 +318,6 @@ def rsum_stage(
         routes,
         (row * TOP_K + k)[:, None] * HIDDEN + cols,
         mask=local & (cols >= 0),
-        other=0.0,
         cache=ROUTES_CACHE,
     ).to(gl.float32)
     g = gl.load(gain + expert[:, None] * HIDDEN + cols, mask=local, other=0.0)
