@@ -246,18 +246,22 @@ eight outputs per lane store C through a row-contiguous layout, 16 bytes per
 lane. An optional XCD remap keeps the M tiles that share a weight tile on one
 XCD's L2.
 
-Operand tiles of at most 64 rows and 256 deep use their own LDS layout
-(`_mfma_lds_k256_offsets`): 32 elements of padding after each 512-element
-interval, and the second row of each interval reads its 16-byte K chunks 0-3
-as 2, 3, 0, 1. In rows-in-order padded layouts the two rows of an interval
-share a bank slot, and every MFMA operand read (`ds_read_b128`) conflicts two
-ways; with this layout the 32 lanes of a half wave hit 32 distinct 16-byte
-slots of 512 bytes (rocprofv3 `SQ_LDS_BANK_CONFLICT` 655,360 to 0 on Ergo's
-TP8 QKV at 7 rows). The copies stay 16-byte direct-to-LDS loads, whose global
-layout is derived from the shared one, and results keep their bits. 512-deep
-tiles already read conflict-free; 64-deep tiles still conflict two ways. A
-launch of one row tile takes each program's tile as its column tile, skipping
-the grouped tile order's runtime divisions before the first copy.
+128- and 256-deep K-major operand tiles of at most 64 rows use LDS layouts
+built from offset bases (`_mfma_lds_k_major_offsets`): rows in order, 32
+elements of padding after each 512-element interval, and the 16-byte K chunk
+index of a row XORed with low row bits (128 deep: row bits 0 and 1 into chunk
+bits 0 and 1; 256 deep: row bit 0 into chunk bit 1). gfx950's LDS has 64 banks
+of 4 bytes and serves a `ds_read_b128` in four phases of 16 lanes; rows in
+order with 16 elements of padding put two or four rows of a phase on the same
+banks (two-way conflicts at 64 and 256 deep, four-way at 128, none at 512), and
+these layouts give every phase 16 distinct bank slots (rocprofv3
+`SQ_LDS_BANK_CONFLICT` 655,360 to 0 on Ergo's TP8 QKV at 7 rows with 256-deep
+tiles, 491,520 to 0 with 128-deep ones). The XORed chunk bits vary only between
+the lanes of one read, so reads keep one base address and constant offsets;
+the copies stay 16-byte direct-to-LDS loads, whose global layout is derived
+from the shared one, and results keep their bits. 64-deep tiles keep rows in
+order. A launch of one row tile takes each program's tile as its column tile,
+skipping the grouped tile order's runtime divisions before the first copy.
 
 ### gfx950 skinny BF16 GEMM
 
