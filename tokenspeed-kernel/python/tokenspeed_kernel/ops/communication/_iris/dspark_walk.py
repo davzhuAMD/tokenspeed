@@ -188,12 +188,15 @@ def iris_dspark_walk(
     # Every rank's copy of this rank's mailbox, by the heaps' common offsets.
     heaps = tl.load(heap_bases + source)
     mailbox_offset = tl.cast(mailbox_ptr, tl.int64) - tl.load(heap_bases + GROUP_RANK)
-    for k in tl.static_range(1, ROUNDS + 1):
+    # A runtime loop: one copy of the round's code. (Unrolled, the polls of
+    # later rounds compiled into control flow that left them before their
+    # words arrived.)
+    for k in range(1, ROUNDS + 1):
         tag = ((launch * (ROUNDS + 1) + k) & _TAG_BITS).to(tl.int64) << _TAG_SHIFT
         # The anchor is the target's last output (garbage in warmup), so the
         # embedding row must be clamped into the table.
         anchor = tl.minimum(tl.maximum(previous, 0), markov_vocab - 1).to(tl.int64)
-        round_base = base_ptr + (k - 1) * base_round_stride.to(tl.int64)
+        round_base = base_ptr + (k - 1).to(tl.int64) * base_round_stride
         best = tl.zeros([ROWS], dtype=tl.int64)
         for tile in range(program, num_tiles, programs):
             best = tl.maximum(
@@ -242,17 +245,17 @@ def iris_dspark_walk(
             if k == ROUNDS:
                 # Every program read the launch count when it started.
                 tl.atomic_add(counters_ptr + ROUNDS, 1, sem="relaxed", scope="gpu")
-        # Every rank's words of this round. Rows past the block count as
-        # arrived. Other GPUs' stores do not update the local caches.
+        # Every rank's words of this round, all MAX_ROWS slots in bounds;
+        # only the block's rows wait. Other GPUs' stores do not update the
+        # local caches.
         boxes = (
             mailbox_ptr
             + ((k - 1) * WORLD_SIZE + source[:, None]) * MAX_ROWS
             + row[None, :]
         )
-        seen = tl.load(
-            boxes, mask=row_ok[None, :], other=tag, cache_modifier=".cv", volatile=True
-        )
-        while tl.max(tl.where((seen & tag_mask) == tag, 0, 1)) > 0:
+        seen = tl.load(boxes, cache_modifier=".cv", volatile=True)
+        missing = row_ok[None, :] & ((seen & tag_mask) != tag)
+        while tl.max(missing.to(tl.int32)) > 0:
             # Spinning loads can starve the stores they wait for.
             tl.inline_asm_elementwise(
                 asm="s_sleep 1",
@@ -262,15 +265,10 @@ def iris_dspark_walk(
                 is_pure=False,
                 pack=1,
             )
-            seen = tl.load(
-                boxes,
-                mask=row_ok[None, :],
-                other=tag,
-                cache_modifier=".cv",
-                volatile=True,
-            )
+            seen = tl.load(boxes, cache_modifier=".cv", volatile=True)
+            missing = row_ok[None, :] & ((seen & tag_mask) != tag)
         # Equal tags: the MAX orders by the packed words.
-        winner = tl.max(seen, axis=0)
+        winner = tl.max(tl.where(row_ok[None, :], seen, 0), axis=0)
         previous = (low_bits - (winner & low_bits)).to(tl.int32)
         if program == 0:
             tl.store(tokens_ptr + row * tokens_stride + k, previous, mask=row_ok)
@@ -297,8 +295,10 @@ class IrisDSparkWalk:
     @staticmethod
     def heap_bytes(rounds: int, world_size: int) -> int:
         """Symmetric heap bytes the state allocates."""
-        return allocation_bytes(
-            (rounds, world_size, IrisDSparkWalk.MAX_ROWS), torch.int64
+        return (
+            allocation_bytes((rounds, world_size, IrisDSparkWalk.MAX_ROWS), torch.int64)
+            + allocation_bytes((rounds, IrisDSparkWalk.MAX_ROWS), torch.int64)
+            + allocation_bytes((rounds + 1,), torch.int32)
         )
 
     @staticmethod
@@ -314,15 +314,14 @@ class IrisDSparkWalk:
             )
         self.peers = peers
         self.rounds = rounds
-        self.mailbox = peers.ctx.zeros(
+        ctx = peers.ctx
+        self.mailbox = ctx.zeros(
             (rounds, peers.world_size, self.MAX_ROWS), dtype=torch.int64
         )
-        self.words = torch.zeros(
-            (rounds, self.MAX_ROWS), dtype=torch.int64, device=peers.device
-        )
-        self.counters = torch.zeros(
-            (rounds + 1,), dtype=torch.int32, device=peers.device
-        )
+        # The local words and counters live on the heap too, which the
+        # communication lifecycle owns: no ordinary allocator segment.
+        self.words = ctx.zeros((rounds, self.MAX_ROWS), dtype=torch.int64)
+        self.counters = ctx.zeros((rounds + 1,), dtype=torch.int32)
         # Resident programs: at most one per compute unit.
         self.max_programs = torch.cuda.get_device_properties(
             peers.device
