@@ -889,6 +889,10 @@ class ServerArgs:
     # Store Ergo's routed-expert E8M0 scales in the tiled block order of the
     # tiled-scales expert kernel, reordered once while loading. Off by default.
     ergo_expert_scale_tiles: bool = False
+    # Store Ergo's routed-expert packed MXFP4 weights in the MFMA-block order
+    # of the weight-blocks expert kernel, reordered once while loading. Needs
+    # ergo_expert_scale_tiles. Off by default.
+    ergo_expert_weight_blocks: bool = False
     # A variable-loop Inkling2 checkpoint's loop passes (None: the
     # checkpoint's num_passes), and whether all passes of a core layer share
     # one KV cache (False: one per pass, the checkpoint's layout).
@@ -1531,6 +1535,12 @@ class ServerArgs:
             raise ValueError(
                 "--ergo-expert-scale-tiles applies to Ergo only; this checkpoint "
                 f"is {architectures}"
+            )
+        # The weight blocks are read with tiled scales, which apply to Ergo
+        # only (checked above).
+        if self.ergo_expert_weight_blocks and not self.ergo_expert_scale_tiles:
+            raise ValueError(
+                "--ergo-expert-weight-blocks needs --ergo-expert-scale-tiles"
             )
         if self.decode_monokernel_max_rows is not None:
             if not self.decode_monokernel:
@@ -5882,6 +5892,22 @@ class ServerArgs:
                 "monokernel's split experts and its in-launch expert stages "
                 "read that order. Startup fails where no kernel reads it. "
                 "Ergo with MXFP4 experts only."
+            ),
+        )
+        parser.add_argument(
+            "--ergo-expert-weight-blocks",
+            action=argparse.BooleanOptionalAction,
+            default=ServerArgs.ergo_expert_weight_blocks,
+            help=(
+                "Store Ergo's routed-expert packed MXFP4 weights in the "
+                "MFMA-block order of the weight-blocks expert kernel "
+                "(reordered once while loading, in place; bit-identical "
+                "outputs), so decode expert tiles load each wave's weights "
+                "straight into its MFMA operand registers. The regular path "
+                "and the decode monokernel's split experts read that order; "
+                "the single launch's in-launch expert stages do not, and "
+                "refuse it. Needs --ergo-expert-scale-tiles. Startup fails "
+                "where no kernel reads it. Ergo with MXFP4 experts only."
             ),
         )
         parser.add_argument(

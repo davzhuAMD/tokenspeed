@@ -34,7 +34,11 @@ outpace the in-launch expert stages. The packing records the order of the
 experts' E8M0 scales (`expert_scale_layout`): checkpoint rows, or the
 regular path's tiled blocks (`Relu2ScaleLayout.TILES`, served with
 `--ergo-expert-scale-tiles`), which both the split's projections and the
-in-launch expert stages read. The back launch's `rsum` normalizes and
+in-launch expert stages read. It also records the order of the packed
+weights (`expert_weight_layout`): checkpoint rows, or MFMA blocks
+(`Relu2WeightLayout.BLOCKS`, served with `--ergo-expert-weight-blocks`),
+which the split's projections read and the single launch's in-launch
+expert stages refuse. The back launch's `rsum` normalizes and
 sums the routes as `expert_norm_combine` does, bit for bit, on 8 tasks a row
 rather than that kernel's one program a row. The two launches share the
 layer's tag and peer copy. Every plan lays the scratch out alike, so the back

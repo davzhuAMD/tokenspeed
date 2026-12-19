@@ -1006,6 +1006,10 @@ class ModelConfig:
             # ServerArgs accepts it for Ergo checkpoints only; ErgoConfig
             # declares the field (default False).
             self.hf_text_config.expert_scale_tiles = True
+        if server_args.ergo_expert_weight_blocks and not is_draft_worker:
+            # ServerArgs accepts it for Ergo checkpoints with tiled scales
+            # only; ErgoConfig declares the field (default False).
+            self.hf_text_config.expert_weight_blocks = True
         is_qwen4_exp_model = is_qwen4_exp(self.hf_config)
         enable_ple_hot_cache = server_args.enable_ple_hot_cache and not is_draft_worker
         if enable_ple_hot_cache and (

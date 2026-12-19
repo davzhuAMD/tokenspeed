@@ -27,10 +27,13 @@ from functools import partial
 import torch
 from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.moe import (
+    block_relu2_moe_weights,
     expert_norm_combine,
     relu2_moe_routes,
     relu2_moe_routes_tiled_scales,
+    relu2_moe_routes_weight_blocks,
     relu2_moe_scale_tiles,
+    relu2_moe_weight_blocks_scale_tiles,
     sigmoid_bias_topk_fp32,
     tile_relu2_moe_scales,
 )
@@ -83,7 +86,9 @@ class ErgoRoutedExperts(nn.Module):
         expert_start: Global expert ID of the first expert in the local
             projection weights. Loading and routing use the range
             ``[expert_start, expert_start + local_experts)``.
-        up_proj, down_proj: Local expert projections in checkpoint layout.
+        up_proj, down_proj: Local expert projections in checkpoint layout, or
+            with ``weight_blocks`` the same bytes in the kernel's MFMA-block
+            order (``block_relu2_moe_weights``), written while loading.
         up_proj_scale, down_proj_scale: One E8M0 scale byte per 32 input channels
             of each MXFP4 projection row, or None for BF16. With
             ``scale_tiles`` they hold the same bytes in the kernel's tiled
@@ -91,6 +96,9 @@ class ErgoRoutedExperts(nn.Module):
         scale_tiles: The ``(TN, TK)`` scale blocks of the up and the down
             projection that ``relu2_moe_routes_tiled_scales`` reads, when the
             config's ``expert_scale_tiles`` asks for tiled scales; else None.
+        weight_blocks: Whether the packed MXFP4 weights are in MFMA-block
+            order (the config's ``expert_weight_blocks``), read by
+            ``relu2_moe_routes_weight_blocks``.
         expert_output_norm: Channel gains applied after the complete down
             projection and before the weighted sum.
         norm_expert_start: Global expert ID of row zero in the normalization
@@ -133,6 +141,23 @@ class ErgoRoutedExperts(nn.Module):
             self.scale_tiles = relu2_moe_scale_tiles(
                 hidden=hidden, intermediate=intermediate
             )
+        # --ergo-expert-weight-blocks: the weight loaders write the kernel's
+        # MFMA-block order, and the projections read it with tiled scales.
+        # Selecting the kernel here fails startup on platforms without one.
+        self.weight_blocks = bool(config.expert_weight_blocks)
+        if self.weight_blocks:
+            if self.scale_tiles is None:
+                raise ValueError("MFMA-block expert weights need tiled scales")
+            if (
+                relu2_moe_weight_blocks_scale_tiles(
+                    hidden=hidden, intermediate=intermediate
+                )
+                != self.scale_tiles
+            ):
+                raise ValueError(
+                    "The weight-blocks kernel reads other scale blocks than the "
+                    "tiled-scales kernel"
+                )
 
         self.gate_kernel = nn.Parameter(
             torch.empty((self.num_experts, hidden), dtype=torch.bfloat16),
@@ -155,10 +180,10 @@ class ErgoRoutedExperts(nn.Module):
         # host transpose of a BF16 layer would copy tens of GB before upload.
         if mxfp4:
             self.up_proj = self._projection(
-                intermediate, hidden // 2, torch.uint8, self._loader(1, None)
+                intermediate, hidden // 2, torch.uint8, self._weight_loader(1)
             )
             self.down_proj = self._projection(
-                hidden, intermediate // 2, torch.uint8, self._loader(2, None)
+                hidden, intermediate // 2, torch.uint8, self._weight_loader(2)
             )
         else:
             self.up_proj = self._projection(
@@ -195,6 +220,14 @@ class ErgoRoutedExperts(nn.Module):
         if tile is None:
             return partial(self._load_projection, shard_dim=shard_dim)
         return partial(self._load_tiled_scales, shard_dim=shard_dim, tile=tile)
+
+    def _weight_loader(self, shard_dim: int):
+        """The loader of a packed MXFP4 projection sharded along
+        ``shard_dim``: the MFMA-block order with ``weight_blocks``, else the
+        checkpoint's."""
+        if self.weight_blocks:
+            return partial(self._load_weight_blocks, shard_dim=shard_dim)
+        return partial(self._load_projection, shard_dim=shard_dim)
 
     def _expert_slice(self, loaded: torch.Tensor) -> torch.Tensor:
         if loaded.size(0) != self.num_experts:
@@ -233,6 +266,13 @@ class ErgoRoutedExperts(nn.Module):
         shard = self._shard(param, loaded, shard_dim)
         default_weight_loader(param, tile_relu2_moe_scales(shard, tile))
 
+    def _load_weight_blocks(self, param, loaded, *, shard_dim: int):
+        """Load a packed weight shard in the MFMA-block order. As with tiled
+        scales, the permutation runs on the checkpoint tensor's device and is
+        copied into the parameter in place: no extra GPU allocation."""
+        shard = self._shard(param, loaded, shard_dim)
+        default_weight_loader(param, block_relu2_moe_weights(shard))
+
     @property
     def sums_over_ep(self) -> bool:
         """Whether ``local_sum`` covers only this rank's experts.
@@ -256,12 +296,14 @@ class ErgoRoutedExperts(nn.Module):
         weights, ids = sigmoid_bias_topk_fp32(
             logits, self.router_bias, self.top_k, self.routed_scaling_factor, x.dtype
         )
-        # Tiled scales take the entry that reads them (bit-identical).
-        project = (
-            relu2_moe_routes
-            if self.scale_tiles is None
-            else relu2_moe_routes_tiled_scales
-        )
+        # Tiled scales and MFMA-block weights take the entry that reads them
+        # (bit-identical).
+        if self.weight_blocks:
+            project = relu2_moe_routes_weight_blocks
+        elif self.scale_tiles is not None:
+            project = relu2_moe_routes_tiled_scales
+        else:
+            project = relu2_moe_routes
         routes = project(
             x,
             ids,

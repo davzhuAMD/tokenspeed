@@ -31,6 +31,7 @@ if not is_cdna4():
 from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (  # noqa: E402
     Relu2ScaleLayout,
     Relu2WeightCopies,
+    Relu2WeightLayout,
     launch_gluon_relu2_moe_routes_gfx950,
     project_relu2_moe_routes_gfx950,
     relu2_routes_block_rows,
@@ -97,6 +98,7 @@ def _planned(x, ids, weights, out, activated, weight_copies):
         top_k=TOP_K,
         block_rows=block_rows,
         scale_layout=Relu2ScaleLayout.ROWS,
+        weight_layout=Relu2WeightLayout.ROWS,
         weight_copies=weight_copies,
     )
 
@@ -120,6 +122,7 @@ def test_planned_projections_match_the_launcher(ergo_weights, tokens, routing):
         down_scale,
         torch.bfloat16,
         scale_layout=Relu2ScaleLayout.ROWS,
+        weight_layout=Relu2WeightLayout.ROWS,
     )
     out = torch.full(
         (ids.numel(), HIDDEN), SENTINEL, dtype=torch.bfloat16, device="cuda"
@@ -154,6 +157,7 @@ def test_reused_buffers_follow_each_plan(ergo_weights):
             down_scale,
             torch.bfloat16,
             scale_layout=Relu2ScaleLayout.ROWS,
+            weight_layout=Relu2WeightLayout.ROWS,
         )
         local = ((ids >= START) & (ids < START + LOCAL_EXPERTS)).reshape(-1)
         assert torch.equal(out[local], want[local])
@@ -176,6 +180,7 @@ def test_planned_projections_reject_mismatched_buffers(ergo_weights):
         top_k=TOP_K,
         block_rows=16,
         scale_layout=Relu2ScaleLayout.ROWS,
+        weight_layout=Relu2WeightLayout.ROWS,
         weight_copies=Relu2WeightCopies.CACHED,
     )
     for change in (

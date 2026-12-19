@@ -4410,6 +4410,7 @@ if platform.is_amd:
 if platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.moe import (
         Relu2ScaleLayout,
+        Relu2WeightLayout,
         launch_gluon_relu2_moe_routes_gfx950,
         relu2_routes_scale_tiles,
     )
@@ -4456,6 +4457,7 @@ if platform.is_amd:
             down_scale,
             output_dtype,
             scale_layout=Relu2ScaleLayout.ROWS,
+            weight_layout=Relu2WeightLayout.ROWS,
         )
 
     @register_kernel(
@@ -4502,6 +4504,53 @@ if platform.is_amd:
             down_scale,
             output_dtype,
             scale_layout=Relu2ScaleLayout.TILES,
+            weight_layout=Relu2WeightLayout.ROWS,
+        )
+
+    @register_kernel(
+        "moe",
+        "relu2_routes_weight_blocks",
+        name="gluon_relu2_moe_routes_weight_blocks_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
+        traits={
+            "weight_dtype": frozenset({"mxfp4"}),
+            # The decode tiles stream an even number of the scale blocks'
+            # K: up 64x512 (H a multiple of 1024), down 128x256 (I of 512).
+            "hidden_alignment": frozenset({1024}),
+            "ispp_alignment": frozenset({512}),
+            "scale_tiles": frozenset({relu2_routes_scale_tiles()}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_relu2_moe_routes_weight_blocks_gfx950(
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_start: int,
+        up: torch.Tensor,
+        down: torch.Tensor,
+        up_scale: torch.Tensor,
+        down_scale: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """``gluon_relu2_moe_routes_tiled_scales_gfx950`` on MXFP4 weights in
+        MFMA blocks: decode tiles load them into registers."""
+        return launch_gluon_relu2_moe_routes_gfx950(
+            x,
+            topk_ids,
+            expert_start,
+            up,
+            down,
+            up_scale,
+            down_scale,
+            output_dtype,
+            scale_layout=Relu2ScaleLayout.TILES,
+            weight_layout=Relu2WeightLayout.BLOCKS,
         )
 
 

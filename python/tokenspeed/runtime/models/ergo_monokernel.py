@@ -163,8 +163,8 @@ def layer_reasons(config, layer: torch.nn.Module) -> list[str]:
 def layer_tensors(model: torch.nn.Module, index: int) -> dict[str, object]:
     """The tensors that layer ``index``'s launch packs (``prepare_ergo_layer``
     roles), as this rank's regular modules hold them: no copies, and the
-    routed experts' scales in the order the regular path reads them
-    (``expert_scale_layout``)."""
+    routed experts' weights and scales in the order the regular path reads
+    them (``expert_weight_layout``, ``expert_scale_layout``)."""
     layer = model.layers[index]
     moe = layer.feed_forward
     routed = moe.routed
@@ -182,6 +182,7 @@ def layer_tensors(model: torch.nn.Module, index: int) -> dict[str, object]:
         "down_proj": routed.down_proj,
         "down_proj_scale": routed.down_proj_scale,
         "expert_scale_layout": "rows" if routed.scale_tiles is None else "tiles",
+        "expert_weight_layout": "blocks" if routed.weight_blocks else "rows",
         "expert_output_norm": routed.expert_output_norm.scale,
         "expert_start": routed.expert_start,
         "shared_up": moe.shared.up.weight,
