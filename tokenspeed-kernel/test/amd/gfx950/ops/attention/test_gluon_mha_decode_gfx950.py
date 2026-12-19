@@ -700,6 +700,116 @@ def test_unsplit_short_window_pipeline_is_bitwise_single_buffered(
     assert torch.equal(pipelined.view(torch.int16), single.view(torch.int16))
 
 
+def _verify_block_pages(
+    seq_len: int, rows: int, group: int, block_m: int, window_left: int
+) -> list[int]:
+    """Pages each row block of a causal verify streams under a sliding window:
+    from its first query's window start to its last query's causal end."""
+    pages = []
+    for row_start in range(0, rows * group, block_m):
+        first_pos = row_start // group
+        last_pos = (min(row_start + block_m, rows * group) - 1) // group
+        first_end = max(seq_len - (rows - 1 - first_pos), 0)
+        cache_len = max(seq_len - (rows - 1 - last_pos), 0)
+        kv_start = first_end - min(first_end, window_left + 1)
+        pages.append(-(-cache_len // PAGE_SIZE) - kv_start // PAGE_SIZE)
+    return pages
+
+
+@pytest.mark.parametrize("requests", [1, 4], ids=["1-request", "4-requests"])
+def test_short_window_merge_skips_empty_last_split_bitwise(
+    requests: int, monkeypatch
+) -> None:
+    """The last arriving split skips the block's last split when it holds no
+    pages, which a 511-token window's 9-page row blocks give (3, 3, 3, 0 over
+    4 splits). Merging an empty split changes no row, so the rows are bit
+    for bit those of 3 splits over the same pages. Ergo's target sliding
+    layer on one TP8 rank: 7 verify rows of 8 query heads over one KV head of
+    128, in one-wave blocks of 16 rows (the last one 8 rows and 8 padding
+    rows), split 4 ways at up to 4 requests. Lengths give blocks of 1, 2, 3,
+    5, 6 and 9 pages, which 3 and 4 splits divide alike, with 0 to 3 empty
+    splits."""
+    rows, q_heads, kv_heads, dim, window_left = 7, 8, 1, 128, 511
+    lengths = [7, 100, 150, 300, 350, 4453, 40000 + 13]
+    for length in lengths:
+        for pages in _verify_block_pages(length, rows, q_heads, 16, window_left):
+            assert -(-pages // 3) == -(-pages // 4), (length, pages)
+    choose = decode.get_config
+    for first in range(0, len(lengths), requests):
+        inputs = _verify_inputs(
+            lengths[first : first + requests], rows, q_heads, kv_heads, dim, first
+        )
+        config = choose(
+            q=inputs["q"],
+            k_cache=inputs["k_cache"],
+            max_seqlen_k=inputs["max_seqlen_k"],
+            max_seqlen_q=rows,
+            window_left=window_left,
+            softmax_scale=None,
+            long_window_split_grid=False,
+        )
+        assert (config.num_kv_splits, config.num_warps) == (4, 1)
+        assert config.last_split_merges
+        four = gluon_mha_decode_gfx950(
+            **inputs, window_left=window_left, long_window_split_grid=False
+        )
+        _check_verify(four, _verify_reference(inputs, window_left, None))
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                decode,
+                "get_config",
+                lambda **kw: choose(**kw)._replace(num_kv_splits=3),
+            )
+            three = gluon_mha_decode_gfx950(
+                **inputs, window_left=window_left, long_window_split_grid=False
+            )
+        assert torch.equal(four.view(torch.int16), three.view(torch.int16))
+
+
+@pytest.mark.parametrize(
+    "max_seqlen_q,q_heads,kv_heads,head_dim,window_left,ahead",
+    [
+        # Ergo's target window under a 7-row verify: 4 one-wave row blocks.
+        pytest.param(7, 8, 1, 128, 511, True, id="ergo-window-verify"),
+        # Plain decode: one row block.
+        pytest.param(1, 32, 4, 64, 511, False, id="decode-one-row-block"),
+        # A 2047-token window: four-wave blocks.
+        pytest.param(7, 16, 2, 64, 2047, False, id="window-2047-d64"),
+        pytest.param(7, 8, 1, 128, 2047, False, id="window-2047-d128"),
+        pytest.param(7, 24, 4, 256, 2047, False, id="window-2047-d256"),
+    ],
+)
+def test_sliding_merge_loads_ahead_only_for_one_wave_row_blocks(
+    max_seqlen_q: int,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    window_left: int,
+    ahead: bool,
+) -> None:
+    """The last arriving split merges with the partials' loads issued ahead
+    only where that measured faster: one-wave blocks of a request's several
+    row blocks, whose masked loads would branch. Plain decode and four-wave
+    blocks keep the masked loads in the merge loop."""
+    q = torch.empty(
+        (max_seqlen_q, q_heads, head_dim), dtype=torch.bfloat16, device="cuda"
+    )
+    k_cache = torch.empty(
+        (1, PAGE_SIZE, kv_heads, head_dim), dtype=torch.bfloat16, device="cuda"
+    )
+    config = decode.get_config(
+        q=q,
+        k_cache=k_cache,
+        max_seqlen_k=FULL_MAX_SEQLEN_K,
+        max_seqlen_q=max_seqlen_q,
+        window_left=window_left,
+        softmax_scale=None,
+        long_window_split_grid=False,
+    )
+    assert config.last_split_merges and config.num_kv_splits > 1
+    assert decode._merges_ahead(config.num_warps, config.num_row_blocks) is ahead
+
+
 def test_short_window_verify_compiles_once_per_request_bucket() -> None:
     """A short window's split count changes with the request count only
     between at most 4 and more requests, so one warm-up on each side covers
@@ -1004,6 +1114,7 @@ def test_sliding_split_stores_reach_l2_before_arrival(uniform_rows) -> None:
         "NUM_STAGES": 2,
         "GATE_EPS": 1e-6,
         "HAS_GATE": True,
+        "MERGE_AHEAD": decode._merges_ahead(num_warps=4, num_row_blocks=1),
     }
     signature = dict(pointers, **{name: "constexpr" for name in constexprs})
     signature = {name: signature[name] for name in fn.arg_names}

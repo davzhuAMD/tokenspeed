@@ -130,9 +130,10 @@ def _mha_decode_sliding_split():
         gate_ptr="*bf16",
         gate_stride="i32",
     )
+    # Four-wave blocks merge in the loop (_merges_ahead).
     constexprs = dict(
         _ATTENTION, NUM_KV_SPLITS=8, WINDOW_LEFT=2047, HAS_SINK=False, GATE_EPS=1e-6,
-        HAS_GATE=True, UNIFORM_ROWS=False,
+        HAS_GATE=True, UNIFORM_ROWS=False, MERGE_AHEAD=False,
     )  # fmt: skip
     return _compile_gfx950(fn, types, constexprs, 4, options=_sched_options())
 
@@ -159,8 +160,10 @@ def _mha_decode_balanced():
     )
 
     types = dict(_ATTENTION_POINTERS, num_requests="i32", schedule_ptr="*i32")
+    # The K/V layout at one or two requests (_balanced_kv_conflict_free).
+    constexprs = dict(_ATTENTION, CONFLICT_FREE_KV=True)
     return _compile_gfx950(
-        fn, types, dict(_ATTENTION), 4, ("num_requests",), _sched_options()
+        fn, types, constexprs, 4, ("num_requests",), _sched_options()
     )
 
 

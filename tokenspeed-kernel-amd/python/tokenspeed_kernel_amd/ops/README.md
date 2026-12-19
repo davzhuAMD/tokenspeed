@@ -3117,6 +3117,20 @@ through the same two-deep pipeline, the most a wave's BF16 head dim 128 copies
 leave within vmcnt, with the same bits (10-12% faster at 5-64 requests on
 MI350X).
 
+A sliding window's splits merge without a reduce kernel: each split stores
+its partial and counts itself in at its row block's counter, and the last
+to arrive merges the block's partials in split order. One-wave blocks of a
+request's several row blocks (a 511-token window under a 7-row verify),
+whose masked loads would each branch, load the partials unmasked and ahead
+of the merge, up to 128 registers a lane (all 4 partials at head dim 128):
+padding rows read the block's last row and merge as rows without keys. A
+row block's pages divide into runs of cdiv(pages, splits), so its last
+split can get none: a 511-token window's two-position blocks span 9 pages,
+split 3, 3, 3 and 0. That merge then skips the empty split, which changes
+no row (0.91-0.92x at 1-4 requests, MI350X). Plain decode's single row
+block and four-wave blocks keep masked loads in the merge loop, which
+measured 1.00-1.08x faster there.
+
 With `long_window_split_grid` (the server's `--drafter-attention-split-grid`,
 off by default), a window of more than 64 pages takes the split grid and the
 reduce instead: the DSpark drafter's 32K window (512 pages) would otherwise
