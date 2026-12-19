@@ -181,7 +181,11 @@ with the launch and the round in their unused top bits, into every rank's
 mailbox; every program polls its mailbox, takes the MAX and decodes the next
 position's anchor. All programs are resident, and a rank is never a round
 ahead of a peer still reading a slot, so tags alone keep the mailboxes apart
-across launches.
+across launches. The poll is plain Triton, whose workgroup reductions keep one
+copy of each value: where a program has more threads than a round's mailbox
+words (16-row tiles), waves hold copies of the same words loaded at different
+times, so a copy still stale when the wait ends is reloaded before the MAX
+(the Gluon polls avoid this by looping per wave, `_iris_subgroup_any`).
 
 At 128 rows the row-owned BF16 kernel is still faster than the quantized one.
 Relative Frobenius error of the reduced rows against the FP32 sum, for TP4

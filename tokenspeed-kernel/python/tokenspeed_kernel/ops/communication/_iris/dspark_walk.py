@@ -38,7 +38,10 @@ Here every round runs inside one persistent launch:
   word's unused top bits (bits 48-62; the packed word fills bits 0-47).
 * Every program polls its rank's mailbox until all ranks' words of this
   round carry this round's tag, takes their MAX, decodes the winner and goes
-  on to the next round; program 0 writes the winner into the block.
+  on to the next round; program 0 writes the winner into the block. Where
+  several waves load copies of the same mailbox words, a copy still stale
+  when the wait ends is reloaded first: Triton's reductions keep only one
+  copy of each value.
 
 All programs are resident (at most one per compute unit), so a poll waits
 only on programs that reach the round without waiting. A round's mailbox is
@@ -267,6 +270,16 @@ def iris_dspark_walk(
             )
             seen = tl.load(boxes, cache_modifier=".cv", volatile=True)
             missing = row_ok[None, :] & ((seen & tag_mask) != tag)
+        # With fewer mailbox words than threads (16-row tiles), waves hold
+        # copies of the same words and load them at different times, but the
+        # test above and the MAX below keep one copy of each word: the one
+        # last written to shared memory. A wave whose copy is still stale
+        # reloads it; the copy that ended the wait was loaded before the
+        # test's barrier, so the reload sees that word.
+        stale = row_ok[None, :] & ((seen & tag_mask) != tag)
+        seen = tl.load(
+            boxes, mask=stale, other=seen, cache_modifier=".cv", volatile=True
+        )
         # Equal tags: the MAX orders by the packed words.
         winner = tl.max(tl.where(row_ok[None, :], seen, 0), axis=0)
         previous = (low_bits - (winner & low_bits)).to(tl.int32)

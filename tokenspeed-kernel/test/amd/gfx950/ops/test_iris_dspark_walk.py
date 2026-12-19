@@ -24,8 +24,9 @@ Every rank holds one shard of the vocabulary. The walk must propose the
 generic walk's block token for token: the BF16 Markov GEMM, the BF16 sum and
 the first maximum over the global vocabulary (the lowest token id among equal
 logits, across shards too), at the block sizes a decode batch has, across
-consecutive launches that reuse the mailboxes, and through CUDA graph replay
-with a late rank.
+consecutive launches that reuse the mailboxes (many of them at a 16-row tile,
+where the poll's waves load copies of the same mailbox words), and through
+CUDA graph replay with a late rank.
 """
 
 from __future__ import annotations
@@ -104,6 +105,18 @@ def _walk(state, problem, rank, device):
     return tokens
 
 
+def _check(ok: bool, message: str) -> None:
+    """Fail on every rank at once when the check fails on any rank.
+
+    A rank failing alone would leave its peers polling for its words in the
+    next launch until the test times out.
+    """
+    flags = [None] * dist.get_world_size()
+    dist.all_gather_object(flags, bool(ok))
+    failed = [rank for rank, flag in enumerate(flags) if not flag]
+    assert not failed, f"{message} (failed on ranks {failed})"
+
+
 def _worker_main(rank: int, world_size: int, port: int) -> None:
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
@@ -137,14 +150,28 @@ def _worker_main(rank: int, world_size: int, port: int) -> None:
             problem = _problem(rows, world_size, seed=10 * rows + step, scale=0.05)
             got = _walk(state, problem, rank, device)
             want = _reference_walk(*(t.to(device) for t in problem))
-            assert torch.equal(
-                got, want
-            ), f"{rows} rows: {got.tolist()} != {want.tolist()}"
+            _check(
+                torch.equal(got, want),
+                f"{rows} rows: {got.tolist()} != {want.tolist()}",
+            )
+
+        # Many walks at a 16-row tile: more threads than mailbox words, so
+        # waves load copies of the same words at different times.
+        problem = tuple(
+            t.to(device) for t in _problem(8, world_size, seed=400, scale=0.05)
+        )
+        want = _reference_walk(*problem)
+        outputs = [_walk(state, problem, rank, device) for _ in range(32)]
+        wrong = [i for i, got in enumerate(outputs) if not torch.equal(got, want)]
+        _check(not wrong, f"8 rows: walks {wrong} of 32 differ")
 
         # A strong bias carries the chain: a wrong previous token derails it.
         problem = _problem(4, world_size, seed=7, scale=1.0, flat=True)
         got = _walk(state, problem, rank, device)
-        assert torch.equal(got, _reference_walk(*(t.to(device) for t in problem)))
+        _check(
+            torch.equal(got, _reference_walk(*(t.to(device) for t in problem))),
+            "strong bias",
+        )
         assert len({tuple(row) for row in got[:, 1:].tolist()}) > 1
 
         # Ties go to the lowest token id, also across shards.
@@ -158,7 +185,10 @@ def _worker_main(rank: int, world_size: int, port: int) -> None:
         base[:, 1, 2 * SHARD - 2] = 1.5
         anchor = torch.zeros(2, dtype=torch.int32)
         got = _walk(state, (base, latent_table, bias_weight, anchor), rank, device)
-        assert got[:, 1:].tolist() == [[low] * ROUNDS, [2 * SHARD - 2] * ROUNDS]
+        _check(
+            got[:, 1:].tolist() == [[low] * ROUNDS, [2 * SHARD - 2] * ROUNDS],
+            f"ties: {got.tolist()}",
+        )
 
         # Back to back, without a host sync in between.
         problems = [
@@ -167,7 +197,8 @@ def _worker_main(rank: int, world_size: int, port: int) -> None:
         ]
         outputs = [_walk(state, problem, rank, device) for problem in problems]
         for got, problem in zip(outputs, problems):
-            assert torch.equal(got, _reference_walk(*(t.to(device) for t in problem)))
+            want = _reference_walk(*(t.to(device) for t in problem))
+            _check(torch.equal(got, want), "back to back")
 
         # CUDA graph: capture once, replay on new inputs, one rank late.
         rows = 7
@@ -205,7 +236,7 @@ def _worker_main(rank: int, world_size: int, port: int) -> None:
             graph.replay()
             torch.cuda.synchronize(device)
             want = _reference_walk(base, latent_table_new, bias_weight_new, anchor)
-            assert torch.equal(tokens, want), f"replay {replay}"
+            _check(torch.equal(tokens, want), f"replay {replay}")
         dist.barrier()
         assert state.mailbox.data_ptr() == mailbox
         # Every launch left its per-round words and arrivals cleared.
