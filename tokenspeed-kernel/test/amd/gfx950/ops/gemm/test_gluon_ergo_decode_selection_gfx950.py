@@ -34,6 +34,9 @@
   down at 65-256 rows the XCD remap, each with the former split: same bits.
 - The DSpark draft model's MLP down (Muse's attention output shape) at 5-16
   rows takes 16-row 128-deep tiles, with K in one split as before: same bits.
+- Its MLP gate-up takes the GEMV at 5-8 rows and decode GEMM tiles at 9-16
+  and 33-64 rows, and its context projection decode GEMM tiles at 2-64 rows,
+  all compiled during startup warmup (hipBLASLt served them before).
 """
 
 import pytest
@@ -44,7 +47,12 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 from tokenspeed_kernel.ops.gemm import mm  # noqa: E402
+from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import mm as dense  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (  # noqa: E402
+    gluon_gemv_a16w16_gfx950,
+    launch_gluon_gemv_a16w16_gfx950,
+)
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.skinny import (  # noqa: E402
     compile_gluon_mm_a16w16_skinny_gfx950,
     gluon_mm_a16w16_skinny_gfx950,
@@ -309,3 +317,52 @@ def test_draft_down_rows_keep_their_bits_on_16_row_tiles():
         out = mm(x, b)
         former = _decode_config(x, b, torch.bfloat16, _DRAFT_DOWN_FORMER_TILE)
         assert torch.equal(out, former)
+
+
+# The draft MLP gate-up (4096 x 8192) and context projection (1024 x 40960) at
+# the row counts of one to nine requests.
+_DRAFT_PROJECTIONS = (
+    (4096, 8192, (5, 7, 8, 9, 14, 16, 33, 56, 64)),
+    (1024, 40960, (2, 4, 5, 7, 8, 14, 16, 17, 28, 32, 33, 56, 64)),
+)
+
+
+def _draft_operands(n, k):
+    torch.manual_seed(0)
+    a = torch.randn((64, k), device="cuda", dtype=torch.bfloat16) * 0.1
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.1
+    return a, b
+
+
+@pytest.mark.parametrize("n,k,sweep", _DRAFT_PROJECTIONS)
+def test_draft_projections_take_the_gemv_or_decode_gemm(n, k, sweep):
+    a, b = _draft_operands(n, k)
+    for rows in sweep:
+        x = a[:rows]
+        out = mm(x, b)
+        config = dense._choose_decode_config(rows, n, k)
+        if n == 4096 and rows <= 8:
+            assert config is None
+            expected = launch_gluon_gemv_a16w16_gfx950(x, b, torch.empty_like(out))
+        else:
+            expected = _decode_config(x, b, torch.bfloat16, config)
+        assert torch.equal(out, expected), rows
+        torch.testing.assert_close(
+            out.float(), x.float() @ b.float().T, atol=1e-4, rtol=_RTOL
+        )
+
+
+@pytest.mark.parametrize("n,k,sweep", _DRAFT_PROJECTIONS)
+def test_draft_projections_are_compiled_at_startup(n, k, sweep):
+    a, b = _draft_operands(n, k)
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            mm(a, b)
+
+    assert_warmup_covers(
+        (dense.gluon_mm_a16w16_medium_gfx950, gluon_gemv_a16w16_gfx950),
+        warm,
+        lambda rows: mm(a[:rows], b),
+        sweep,
+    )
