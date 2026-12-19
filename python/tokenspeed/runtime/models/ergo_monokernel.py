@@ -69,10 +69,21 @@ input norm).
   taps them (:meth:`ErgoMonokernelState.returns_whole_rows`). Otherwise it
   returns the input rows unchanged: the next launch reads the owned columns
   from the state.
+
+**The next layer's front in the launch.** When the next layer launches too
+(layers 1-61's launches; layer 62's next is a boundary layer), a launch of
+the fold rows (``FusedDecodeLayer.front_rows``: those whose regular QKV
+projection it reproduces bit for bit) ends with the next layer's QKV
+projection, per-head norm and RoPE, into the state's ``front_q`` / ``front_k``
+/ ``front_v``, and writes no ``a_out``. The next layer then writes them to its
+cache with ``PagedAttention.store_prepared`` (the prologue stays the cache
+writer) and attends, instead of running its projection and prologue
+(:attr:`ErgoMonokernelState.front_ready`).
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 import torch
@@ -85,6 +96,8 @@ from tokenspeed.runtime.models.monokernel import (
     MonokernelState,
     unserved_error,
 )
+
+logger = logging.getLogger(__name__)
 
 # Token rows of one launch: 1 to MAX_REQUESTS requests' decode rows or
 # verifies, at most CHAIN_ROWS rows a request and MAX_ROWS in all (the split
@@ -112,6 +125,10 @@ KERNEL_SHAPES = {
     "shared_intermediate_size": 8192,
 }
 KERNEL_CONSTANTS = {"rms_norm_eps": 1e-12}
+# The rank's query heads (8 of 128) and its key or value head (one of 128)
+# under TP8: the folded front's q / k / v widths.
+HEAD_DIM = KERNEL_SHAPES["head_dim"]
+Q_WIDTH = KERNEL_SHAPES["num_attention_heads"] // WORLD * HEAD_DIM
 
 # Why a layer has no monokernel. The startup report groups layers by these.
 BOUNDARY_LAYER = "the first and last layers hand over to the embedding and the LM head"
@@ -160,6 +177,37 @@ def layer_reasons(config, layer: torch.nn.Module) -> list[str]:
     return reasons
 
 
+def front_tensors(model: torch.nn.Module, index: int) -> dict[str, object] | None:
+    """Layer ``index + 1``'s attention front that layer ``index``'s launch
+    folds (``prepare_ergo_layer``'s ``next_front`` role), when that layer
+    launches too; None before the last layer, a boundary layer that keeps
+    its regular front."""
+    if index + 1 >= len(model.layers) - 1:
+        return None
+    attention = model.layers[index + 1].attention
+    rotary = attention.attn.rotary_emb
+    return {
+        "qkv": attention.wqkv.weight,
+        "q_norm": attention.q_norm.weight,
+        "k_norm": attention.k_norm.weight,
+        "cos_sin": None if rotary is None else rotary.cos_sin_cache,
+        "neox": rotary is not None and rotary.is_neox_style,
+    }
+
+
+def front_attention(
+    model: torch.nn.Module, fused: dict[int, object]
+) -> dict[int, torch.nn.Module]:
+    """The next layer's ``PagedAttention`` of each launching layer packed
+    with its front (``FusedDecodeLayer.front_rows``): a launch folds that
+    front only while that attention reads BF16 queries."""
+    return {
+        index: model.layers[index + 1].attention.attn
+        for index, layer in fused.items()
+        if layer.front_rows
+    }
+
+
 def layer_tensors(model: torch.nn.Module, index: int) -> dict[str, object]:
     """The tensors that layer ``index``'s launch packs (``prepare_ergo_layer``
     roles), as this rank's regular modules hold them: no copies, and the
@@ -190,6 +238,7 @@ def layer_tensors(model: torch.nn.Module, index: int) -> dict[str, object]:
         "post_ffn_gain": layer.post_ffn_norm.weight,
         "ffn_branch": layer.post_ffn_residual.branch_coefficient,
         "ffn_stream": layer.post_ffn_residual.stream_coefficient,
+        "next_front": front_tensors(model, index),
     }
 
 
@@ -278,6 +327,8 @@ class ErgoMonokernelState(MonokernelState):
         max_rows: The most rows a launch serves (the packing's row gate).
         whole_rows: Layers whose launch returns whole residual rows
             (:func:`whole_rows_layers`).
+        front_attention: The next layer's attention of each layer packed
+            with its front (:func:`front_attention`).
         group, cpu_group: The TP8 device process group and its CPU twin.
         rank: This process's rank in ``group``.
     """
@@ -287,6 +338,7 @@ class ErgoMonokernelState(MonokernelState):
         fused: dict[int, object],
         max_rows: int,
         whole_rows: frozenset,
+        front_attention: dict[int, torch.nn.Module],
         tp_group,
         group: dist.ProcessGroup,
         cpu_group: dist.ProcessGroup,
@@ -314,8 +366,21 @@ class ErgoMonokernelState(MonokernelState):
             self.buffers = ergo_layer_buffers(
                 next(iter(fused.values())), max_rows, device
             )
+            # The next layer's q, k and v that a launch folding its front
+            # writes (one set: each layer's store_prepared reads them before
+            # its own launch writes the next layer's).
+            self.front_q = torch.empty(
+                max_rows, Q_WIDTH, dtype=torch.bfloat16, device=device
+            )
+            self.front_k = torch.empty(
+                max_rows, HEAD_DIM, dtype=torch.bfloat16, device=device
+            )
+            self.front_v = torch.empty(
+                max_rows, HEAD_DIM, dtype=torch.bfloat16, device=device
+            )
         self.fused = fused
         self.whole_rows = whole_rows
+        self.front_attention = front_attention
         # The TP8 group (Mapping's rank tuple) that gathers whole rows, and
         # the CPU group where ranks meet after compiling a launch.
         self.tp_group = tp_group
@@ -323,15 +388,31 @@ class ErgoMonokernelState(MonokernelState):
         self.rank = rank
         self.bases = iris_group.bases.to(device)
         iris_group.finish_prepare()
-        # The launch binaries every rank has compiled: (layer, rows, chain).
-        self.compiled: set[tuple[int, int, int]] = set()
+        # The launch binaries every rank has compiled: (layer, rows, chain,
+        # whether the launch folds the next layer's front).
+        self.compiled: set[tuple[int, int, int, bool]] = set()
         # The owned residual columns that the last launch wrote, while the
         # next layer launches too. start_step resets it.
         self.owned: torch.Tensor | None = None
+        # Whether the last launch folded the next layer's attention front
+        # into front_q / front_k / front_v. start_step resets it.
+        self.front_ready = False
 
     def start_step(self) -> None:
         super().start_step()
         self.owned = None
+        self.front_ready = False
+
+    def front(self, positions: torch.Tensor, rows: int):
+        """Where a launch of ``rows`` rows folds the next layer's front."""
+        from tokenspeed_kernel.ops.model.ergo.monokernel import ErgoFront
+
+        return ErgoFront(
+            positions=positions[:rows],
+            q=self.front_q[:rows],
+            k=self.front_k[:rows],
+            v=self.front_v[:rows],
+        )
 
     @staticmethod
     def scratch_shape(fused: dict[int, object]) -> tuple[int]:
@@ -390,7 +471,30 @@ class ErgoMonokernelLayer(MonokernelLayer):
 
         state = self.monokernel_state
         rows = hidden_states.shape[0]
-        z = self.attention.core(hidden_states, positions, ctx)
+        if state.front_ready:
+            # The last launch computed this layer's q, k and v (the QKV
+            # projection, norm and RoPE, bit for bit the regular front's):
+            # write them to the cache and attend.
+            prepared = self.attention.attn.store_prepared(
+                state.front_q[:rows], state.front_k[:rows], state.front_v[:rows], ctx
+            )
+            z = self.attention.attn.attend(
+                prepared.q, prepared.k, prepared.v, ctx
+            ).reshape(rows, self.attention.q_size)
+        else:
+            z = self.attention.core(hidden_states, positions, ctx)
+        # Fold the next layer's front where this launch reproduces its bits:
+        # at the fold rows, and while that layer's attention reads BF16
+        # queries (the launch rounds q to BF16; an FP8 query would round it
+        # twice).
+        fold = rows in self.fused.front_rows and (
+            ctx.attn_backend.query_dtype(
+                state.front_attention[self.layer_id],
+                ctx.forward_mode,
+                torch.bfloat16,
+            )
+            == torch.bfloat16
+        )
         h = (
             residual[:, owned_columns(state.rank)].contiguous()
             if state.owned is None
@@ -410,8 +514,9 @@ class ErgoMonokernelLayer(MonokernelLayer):
             layer_index=self.layer_id,
             chain=chain,
             buffers=state.buffers,
+            front=state.front(positions, rows) if fold else None,
         )
-        key = (self.layer_id, rows, chain)
+        key = (self.layer_id, rows, chain, fold)
         if key not in state.compiled:
             # A launch traps when its peers' values do not come within about a
             # minute, and a first launch compiles for longer on some ranks than
@@ -420,6 +525,7 @@ class ErgoMonokernelLayer(MonokernelLayer):
             dist.barrier(group=state.cpu_group)
             state.compiled.add(key)
         ergo_layer_decode(self.fused, **operands)
+        state.front_ready = fold
         if state.returns_whole_rows(self.layer_id):
             state.owned = None
             return all_gather(h_out, state.tp_group, dim=-1), a_out
@@ -485,6 +591,7 @@ def prepare_monokernel_state(
         fused,
         max(model.layers[index].gate.rows for index in fused),
         whole_rows,
+        front_attention(model, fused),
         model.mapping.attn.tp_group,
         group,
         cpu_group,
@@ -493,6 +600,17 @@ def prepare_monokernel_state(
     for index in fused:
         model.layers[index].monokernel_state = state
     model.monokernel_state = state
+    folding = sorted(i for i, layer in fused.items() if layer.front_rows)
+    rows = sorted(set().union(*(fused[i].front_rows for i in folding)))
+    logger.info(
+        f"Ergo decode monokernels: {len(fused)} launching layers; "
+        + (
+            f"layers {folding[0]}-{folding[-1]} fold the next layer's attention "
+            f"front at {rows[0]}-{rows[-1]} rows while attention reads BF16 queries"
+            if folding
+            else "none folds the next layer's attention front"
+        )
+    )
 
 
 __all__ = [
@@ -501,6 +619,8 @@ __all__ = [
     "ErgoMonokernelLayer",
     "ErgoMonokernelState",
     "enable_decode_monokernels",
+    "front_attention",
+    "front_tensors",
     "layer_reasons",
     "layer_tensors",
     "model_reasons",

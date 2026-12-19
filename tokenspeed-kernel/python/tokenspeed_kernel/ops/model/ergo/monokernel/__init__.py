@@ -32,6 +32,11 @@ launch shape on every rank before any rank launches
 (:func:`ergo_layer_compile`), and then runs it per step
 (:func:`ergo_layer_decode`). The prepare function returns None when the
 platform has no monokernel for the layer.
+
+A layer packed with the next layer's attention front (``next_front``) can
+end its launch with that layer's q, k and v (:class:`ErgoFront`): the next
+layer then writes them to its cache with ``store_prepared`` and runs its
+attention, instead of its QKV projection and prologue.
 """
 
 from __future__ import annotations
@@ -44,6 +49,7 @@ from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
+    "ErgoFront",
     "FusedDecodeLayer",
     "ergo_layer_buffers",
     "ergo_layer_compile",
@@ -65,12 +71,36 @@ class FusedDecodeLayer:
         scratch_pairs: int64 mailbox pairs the kernel needs for any row count
             up to the packing's ``max_rows``. One scratch buffer serves every
             layer of a step.
+        front_rows: The row counts at which :func:`ergo_layer_decode` can end
+            with the next layer's attention front (:class:`ErgoFront`): those
+            whose regular QKV projection the launch reproduces bit for bit;
+            empty when the layer was packed without ``next_front``.
     """
 
     decode: Any
     allocate_buffers: Any
     weights: Any
     scratch_pairs: int
+    front_rows: frozenset[int]
+
+
+@dataclass(frozen=True)
+class ErgoFront:
+    """Where a launch that folds the next layer's attention front puts its
+    inputs, as that layer's ``PagedAttention.store_prepared`` takes them.
+
+    Attributes:
+        positions: The rows' positions ``[rows]`` (int32 or int64).
+        q: BF16 ``[rows, 1024]``: the rank's query heads, normalized and
+            rotated as the next layer's prologue does.
+        k: BF16 ``[rows, 128]``: its key head, the same way.
+        v: BF16 ``[rows, 128]``: its value head.
+    """
+
+    positions: torch.Tensor
+    q: torch.Tensor
+    k: torch.Tensor
+    v: torch.Tensor
 
 
 def _select(mode: str, max_rows: int, world: int, solution: str | None):
@@ -110,7 +140,12 @@ def prepare_ergo_layer(
             ``expert_scale_layout`` order: ``"rows"`` as ``relu2_moe_routes``
             reads them, ``"tiles"`` as ``relu2_moe_routes_tiled_scales``
             does), ``shared_up``, ``shared_down``, ``shared_gain``,
-            ``post_ffn_gain``, ``ffn_branch`` and ``ffn_stream``.
+            ``post_ffn_gain``, ``ffn_branch`` and ``ffn_stream``; and
+            ``next_front``: the next layer's attention front when its launch
+            may fold it (a dict of ``qkv`` BF16 ``[1280, 8192]``, the rank's
+            ``wqkv`` shard; the per-head norm gains ``q_norm`` and ``k_norm``;
+            ``cos_sin``, its FP32 RoPE table, or None without RoPE; ``neox``),
+            else None.
         world: Ranks of the tensor-parallel group.
         rank: This rank in it.
         solution: Optional registered solution (such as ``"gluon"``) to
@@ -132,12 +167,15 @@ def prepare_ergo_layer(
         if solution is not None:
             raise
         return None
-    weights, scratch_pairs = prepare(tensors=tensors, max_rows=max_rows, rank=rank)
+    weights, scratch_pairs, front_rows = prepare(
+        tensors=tensors, max_rows=max_rows, rank=rank
+    )
     return FusedDecodeLayer(
         decode=decode,
         allocate_buffers=allocate_buffers,
         weights=weights,
         scratch_pairs=scratch_pairs,
+        front_rows=front_rows,
     )
 
 
@@ -177,6 +215,7 @@ def ergo_layer_decode(
     layer_index: int,
     chain: int,
     buffers: Any,
+    front: ErgoFront | None,
 ) -> None:
     """The post-attention half of one decode step of a packed layer for the
     rows of one or more requests (a decode row each, or a speculative
@@ -211,7 +250,15 @@ def ergo_layer_decode(
             ``k`` draft tokens. The rows are whole requests.
         buffers: From :func:`ergo_layer_buffers`, for at least ``rows``
             rows.
+        front: End the launch with the next layer's attention front into
+            these outputs (``rows`` must be in ``layer.front_rows``), instead
+            of writing ``a_out``; or None to write ``a_out``.
     """
+    if front is not None and z.shape[0] not in layer.front_rows:
+        raise ValueError(
+            f"{z.shape[0]} rows: this layer folds the next front only at "
+            f"{sorted(layer.front_rows)}"
+        )
     layer.decode(
         weights=layer.weights,
         z=z,
@@ -225,6 +272,7 @@ def ergo_layer_decode(
         layer_index=layer_index,
         chain=chain,
         buffers=buffers,
+        front=front,
         compile_only=False,
     )
 
@@ -243,6 +291,7 @@ def ergo_layer_compile(
     layer_index: int,
     chain: int,
     buffers: Any,
+    front: ErgoFront | None,
 ) -> None:
     """Compile :func:`ergo_layer_decode`'s launch for these operands without
     launching it. A rank's launch polls its peers for about a minute before
@@ -261,6 +310,7 @@ def ergo_layer_compile(
         layer_index=layer_index,
         chain=chain,
         buffers=buffers,
+        front=front,
         compile_only=True,
     )
 

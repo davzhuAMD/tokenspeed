@@ -58,10 +58,16 @@ A sweep runs the served op at every tested row count from 1 to 56, after
 compiling each once: no launch may compile again, and every row's outputs
 must equal the 56-row launch's bit for bit (a row computes the same at any
 row count).
+
+The fold variants end each back launch with the next layer's attention front
+(layer 1's RoPE front after layer 0, layer 0's front without RoPE after layer
+1): the launch writes no ``a_out``, and its q, k and v must equal the regular
+QKV projection and prologue of its own published next input, bit for bit.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import socket
 from datetime import timedelta
 
@@ -76,12 +82,19 @@ if not is_cdna4():
 
 from monokernel_testing import payloads, words  # noqa: E402
 from tokenspeed_kernel.ops.activation import relu2  # noqa: E402
+from tokenspeed_kernel.ops.attention.prologue import qk_norm_rope  # noqa: E402
+from tokenspeed_kernel.ops.attention.prologue.types import (  # noqa: E402
+    HeadNorm,
+    RopeStyle,
+    Rotary,
+)
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
 )
 from tokenspeed_kernel.ops.gemm import mm  # noqa: E402
 from tokenspeed_kernel.ops.model.ergo.monokernel import (  # noqa: E402
+    ErgoFront,
     ergo_layer_buffers,
     ergo_layer_compile,
     ergo_layer_decode,
@@ -108,6 +121,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa:
 from utils import assert_no_triton_compile  # noqa: E402
 
 WORLD, HIDDEN, OWNED, ATTN, EPS = 8, 8192, 1024, 1024, 1e-12
+HEAD_DIM, QKV, ROPE_POSITIONS = 128, 1280, 4096
 EXPERTS, LOCAL, TOP_K, INTER, SHARED_OWNED = 256, 32, 8, 4096, 1024
 SCALING = 2 * 2**0.5
 # The launches of a case: (step, layer). Two layers of two steps; the peer
@@ -199,6 +213,15 @@ class Weights:
             LOCAL, HIDDEN, generator=r, device=device
         )
         self.expert_start = rank * LOCAL
+        # This layer's attention front, which the other layer's back launch
+        # folds: the rank's wqkv shard, the per-head norm gains, and RoPE on
+        # layer 1 only (a sliding layer after a global one).
+        self.wqkv = (
+            torch.randn(QKV, HIDDEN, generator=r, device=device) / HIDDEN**0.5
+        ).bfloat16()
+        self.q_norm = 1 + 0.2 * torch.randn(HEAD_DIM, generator=g, device=device)
+        self.k_norm = 1 + 0.2 * torch.randn(HEAD_DIM, generator=g, device=device)
+        self.rope = layer_index % 2 == 1
         self.packed = layer.pack_layer(
             rank=rank,
             o_proj=self.o_proj,
@@ -221,11 +244,32 @@ class Weights:
             post_ffn_gain=self.post_ffn_gain,
             ffn_branch=self.ffn_branch,
             ffn_stream=self.ffn_stream,
+            front=None,
         )
 
 
-def layer_tensors(w: Weights) -> dict:
-    """The roles of ``prepare_ergo_layer``, as the regular modules hold them."""
+def rope_table(device) -> torch.Tensor:
+    """An FP32 ``[positions, 128]`` RoPE table (cosines, then sines), as
+    Ergo's sliding layers hold it."""
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, HEAD_DIM, 2).double() / HEAD_DIM))
+    angles = torch.outer(torch.arange(ROPE_POSITIONS).double(), inv_freq)
+    return torch.cat((angles.cos().float(), angles.sin().float()), dim=-1).to(device)
+
+
+def front_tensors(next_w: Weights, table: torch.Tensor) -> dict:
+    """``prepare_ergo_layer``'s ``next_front`` role of the layer ``next_w``."""
+    return {
+        "qkv": next_w.wqkv,
+        "q_norm": next_w.q_norm,
+        "k_norm": next_w.k_norm,
+        "cos_sin": table if next_w.rope else None,
+        "neox": False,
+    }
+
+
+def layer_tensors(w: Weights, next_front: dict | None) -> dict:
+    """The roles of ``prepare_ergo_layer``, as the regular modules hold them,
+    with the next layer's front (:func:`front_tensors`) or None."""
     return {
         "o_proj": w.o_proj,
         "post_attn_gain": w.post_attn_gain,
@@ -248,6 +292,7 @@ def layer_tensors(w: Weights) -> dict:
         "post_ffn_gain": w.post_ffn_gain,
         "ffn_branch": w.ffn_branch,
         "ffn_stream": w.ffn_stream,
+        "next_front": next_front,
     }
 
 
@@ -271,13 +316,28 @@ def _rank_order_sum(parts: torch.Tensor) -> torch.Tensor:
 
 
 def _check_launch(
-    me, plan, scratch, w, z, h, h_out, a_out, next_gain, step, lay, routed_exact
+    me,
+    plan,
+    scratch,
+    w,
+    z,
+    h,
+    h_out,
+    a_out,
+    next_gain,
+    step,
+    lay,
+    routed_exact,
+    folded,
 ):
     """Check one launch stage by stage (see the module docstring). ``h`` is
     the whole FP32 stream before the layer, on the CPU; ``next_gain`` the
     whole next input gain, on the device. ``routed_exact``: the routed
     partials are the regular ops' bit for bit (the split), not the in-launch
-    experts' (within rounding). Returns the whole stream after the layer."""
+    experts' (within rounding). ``folded``: the launch folded the next
+    layer's front and wrote no ``a_out``; the next input is checked as it
+    published it. Returns the whole stream after the layer and the published
+    next input (BF16 whole rows, on the CPU)."""
     device = z.device
     rows = z.shape[0]
     tag, copy = launch_tag(step, lay), lay & 1
@@ -449,7 +509,13 @@ def _check_launch(
     bound = gb * 2**-7 * (a.float().abs() + q.float().abs()) + 2**-20 * size
     stream = _whole(h_out.cpu())
     assert torch.all((stream - want_out).abs() <= bound), "h_out"
-    nxt = a_out.cpu()
+    published = torch.stack(
+        [
+            words(scratch, plan, "xnext", HIDDEN // 2, row=r, copy=copy)
+            for r in range(rows)
+        ]
+    ).cpu()
+    nxt = published.view(torch.bfloat16) if folded else a_out.cpu()
     own_next = torch.nn.functional.rms_norm(stream, (HIDDEN,), next_gain.cpu(), EPS).to(
         torch.bfloat16
     )
@@ -461,14 +527,40 @@ def _check_launch(
     )
     bound = 2**-7 * want_next.float().abs() + carried * bound
     assert torch.all((nxt.float() - want_next.float()).abs() <= bound), "a_out"
-    published = torch.stack(
-        [
-            words(scratch, plan, "xnext", HIDDEN // 2, row=r, copy=copy)
-            for r in range(rows)
-        ]
-    ).cpu()
     assert torch.equal(nxt.view(torch.int32), published), "a_out holds xnext"
-    return stream
+    return stream, nxt
+
+
+def _check_front(nxt, next_w, table, positions, front):
+    """The folded front's q, k and v equal the regular path's on the
+    launch's published next input ``nxt``: the QKV projection ``mm``, then
+    the prologue's head steps (``qk_norm_rope``), bit for bit."""
+    device = front.q.device
+    rows = nxt.shape[0]
+    qkv = mm(nxt.to(device), next_w.wqkv)
+    q, k, v = qkv.split((ATTN, HEAD_DIM, HEAD_DIM), dim=-1)
+    norm = HeadNorm(
+        next_w.q_norm,
+        next_w.k_norm,
+        0.0,
+        EPS,
+        round_before_rope=True,
+        batch_invariant=False,
+    )
+    rotary = Rotary(table, positions, RopeStyle.GPTJ, None) if next_w.rope else None
+    want_q, want_k = qk_norm_rope(
+        q.contiguous(), k.contiguous(), head_dim=HEAD_DIM, norm=norm, rotary=rotary
+    )
+    for name, got, want in (
+        ("q", front.q, want_q.reshape(rows, ATTN)),
+        ("k", front.k, want_k.reshape(rows, HEAD_DIM)),
+        ("v", front.v, v),
+    ):
+        diff = got != want
+        assert not diff.any(), (
+            f"folded {name}: {int(diff.sum())} values differ, by up to "
+            f"{(got.float() - want.float()).abs().max().item():.3g}"
+        )
 
 
 def _check_route_table(buffers, expert_start: int) -> None:
@@ -498,10 +590,13 @@ def _worker(
     scale_layout: str,
 ) -> None:
     """``mode``: "test" (the launch with the parity check and stuck
-    records), "served" (through the kernel-boundary ops) or "split" (two
-    launches around the regular experts). ``scale_layout``: the experts'
-    scale order the launches read (Weights)."""
-    served = mode == "served"
+    records), "served" (through the kernel-boundary ops), "split" (two
+    launches around the regular experts), or "fold" / "served_fold" (the
+    split / served op ending each back launch with the next layer's front).
+    ``scale_layout``: the experts' scale order the launches read (Weights)."""
+    served = mode in ("served", "served_fold")
+    fold = mode in ("fold", "served_fold")
+    vendor_split = mode in ("split", "fold")
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -521,8 +616,25 @@ def _worker(
         weights = [
             Weights(i, me, no_route_rank, device, scale_layout) for i in range(2)
         ]
+        table = rope_table(device)
+        # Each layer's back launch folds the other layer's front.
+        fronts = [
+            front_tensors(weights[1 - i], table) if fold else None for i in range(2)
+        ]
         fused = [
-            prepare_ergo_layer(MAX_ROWS, layer_tensors(w), WORLD, me) for w in weights
+            prepare_ergo_layer(MAX_ROWS, layer_tensors(w, f), WORLD, me)
+            for w, f in zip(weights, fronts)
+        ]
+        packed = [
+            (
+                dataclasses.replace(
+                    w.packed,
+                    front=layer.pack_front(**front_tensors(weights[1 - i], table)),
+                )
+                if fold
+                else w.packed
+            )
+            for i, w in enumerate(weights)
         ]
         scratch = ctx.zeros(
             (max(plan.scratch_pairs, fused[0].scratch_pairs),), dtype=torch.int64
@@ -539,15 +651,35 @@ def _worker(
             torch.randn(rows, HIDDEN, generator=torch.Generator().manual_seed(rows)) * 4
         )
         step_t = torch.zeros(1, dtype=torch.int32, device=device)
+        # A folding launch's positions and q, k, v outputs, one set a launch.
+        g_pos = torch.Generator().manual_seed(77 + rows)
+        positions = [
+            torch.randint(0, ROPE_POSITIONS, (rows,), generator=g_pos).to(device)
+            for _ in LAUNCHES
+        ]
+
+        def front_outputs():
+            return [
+                ErgoFront(
+                    positions=positions[i],
+                    q=torch.empty(rows, ATTN, dtype=torch.bfloat16, device=device),
+                    k=torch.empty(rows, HEAD_DIM, dtype=torch.bfloat16, device=device),
+                    v=torch.empty(rows, HEAD_DIM, dtype=torch.bfloat16, device=device),
+                )
+                for i in range(len(LAUNCHES))
+            ]
+
+        front_out = front_outputs()
 
         # The split's hand-off buffers, one set a launch; the served op's,
         # one set for every launch, as serving keeps them.
         split_bufs = [layer.split_buffers(rows, device) for _ in LAUNCHES]
         served_bufs = ergo_layer_buffers(fused[0], MAX_ROWS, device)
 
-        def split(i, h_in, h_out, a_out, compile_only):
+        def split(i, h_in, h_out, a_out, compile_only, fronts_out):
             step, lay = LAUNCHES[i]
             w = weights[lay]
+            f = fronts_out[i]
             shared = dict(
                 scratch=scratch,
                 step=step_t,
@@ -560,27 +692,32 @@ def _worker(
                 compile_only=compile_only,
             )
             layer.launch_gluon_ergo_layer_front_gfx950(
-                w.packed, z=z[i], h=h_in, buffers=split_bufs[i], **shared
+                packed[lay], z=z[i], h=h_in, buffers=split_bufs[i], **shared
             )
             if compile_only:
                 # An empty route table: the projections compile, no tile runs.
                 split_bufs[i].expert_starts.zero_()
                 split_bufs[i].tile_ends.zero_()
-            layer.launch_split_experts_gfx950(w.packed, split_bufs[i])
+            layer.launch_split_experts_gfx950(packed[lay], split_bufs[i])
             layer.launch_gluon_ergo_layer_back_gfx950(
-                w.packed,
+                packed[lay],
                 buffers=split_bufs[i],
                 h_out=h_out,
                 a_out=a_out,
                 next_gain=weights[1 - lay].input_gain[own].contiguous(),
+                front_outputs=(
+                    layer.FrontOutputs(positions=f.positions, q=f.q, k=f.k, v=f.v)
+                    if fold
+                    else None
+                ),
                 **shared,
             )
 
-        def launch(i, h_in, h_out, a_out, compile_only=False):
+        def launch(i, h_in, h_out, a_out, compile_only=False, fronts_out=front_out):
             step, lay = LAUNCHES[i]
             step_t.fill_(step)
-            if mode == "split":
-                split(i, h_in, h_out, a_out, compile_only)
+            if vendor_split:
+                split(i, h_in, h_out, a_out, compile_only, fronts_out)
                 return
             operands = dict(
                 z=z[i],
@@ -599,6 +736,7 @@ def _worker(
                     bases=group.bases,
                     layer_index=lay,
                     buffers=served_bufs,
+                    front=fronts_out[i] if fold else None,
                     **operands,
                 )
                 return
@@ -634,7 +772,7 @@ def _worker(
             torch.cuda.synchronize()
             dist.barrier()
             w = weights[lay]
-            h_whole = _check_launch(
+            h_whole, nxt = _check_launch(
                 me,
                 plan,
                 scratch,
@@ -647,8 +785,11 @@ def _worker(
                 step,
                 lay,
                 routed_exact=mode != "test",
+                folded=fold,
             )
-            if mode == "split":
+            if fold:
+                _check_front(nxt, weights[1 - lay], table, positions[i], front_out[i])
+            if vendor_split:
                 _check_route_table(split_bufs[i], w.expert_start)
             dist.barrier()
             h_in = hs[i]
@@ -657,15 +798,22 @@ def _worker(
         torch.cuda.synchronize()
         dist.barrier()
         hb, yb = outputs()
+        front_back = front_outputs()
         h_in = h0[:, own].contiguous().to(device)
         for i in range(len(LAUNCHES)):
-            launch(i, h_in, hb[i], yb[i])
+            launch(i, h_in, hb[i], yb[i], fronts_out=front_back)
             h_in = hb[i]
         torch.cuda.synchronize()
         dist.barrier()
         for i in range(len(LAUNCHES)):
             assert torch.equal(hb[i], hs[i]), f"launch {i}: h_out back to back"
-            assert torch.equal(yb[i], ys[i]), f"launch {i}: a_out back to back"
+            if fold:
+                for name in ("q", "k", "v"):
+                    assert torch.equal(
+                        getattr(front_back[i], name), getattr(front_out[i], name)
+                    ), f"launch {i}: folded {name} back to back"
+            else:
+                assert torch.equal(yb[i], ys[i]), f"launch {i}: a_out back to back"
         assert not stuck.records(rec.tensor.cpu()), "stuck-poll records"
         dist.barrier()
     finally:
@@ -773,6 +921,36 @@ def test_layer_reads_tiled_scales_on_8_ranks(mode: str, rows: int, chain: int):
     )
 
 
+# The fold: each back launch ends with the other layer's attention front, at
+# rows whose regular QKV projection the launch reproduces (5-16).
+@pytest.mark.parametrize("rows,chain", [(7, 7), (14, 7), (5, 1), (16, 1)])
+def test_split_layer_folds_the_next_front_on_8_ranks(rows: int, chain: int):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(
+        _worker,
+        args=(_port(), rows, chain, None, "fold", "rows"),
+        nprocs=WORLD,
+        join=True,
+    )
+
+
+# Served as the gold configuration does too: the experts' scales tiled.
+@pytest.mark.parametrize("scale_layout", ["rows", "tiles"])
+@pytest.mark.parametrize("rows,chain", [(7, 7), (14, 7)])
+def test_served_layer_folds_the_next_front_on_8_ranks(
+    rows: int, chain: int, scale_layout: str
+):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(
+        _worker,
+        args=(_port(), rows, chain, None, "served_fold", scale_layout),
+        nprocs=WORLD,
+        join=True,
+    )
+
+
 def test_split_layer_with_a_rank_without_routes_at_56_rows():
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
@@ -801,7 +979,8 @@ def _sweep_worker(me: int, port: int) -> None:
         group = IrisGroup(ctx, dist.group.WORLD, me, device)
         weights = [Weights(i, me, None, device, "rows") for i in range(2)]
         fused = [
-            prepare_ergo_layer(MAX_ROWS, layer_tensors(w), WORLD, me) for w in weights
+            prepare_ergo_layer(MAX_ROWS, layer_tensors(w, None), WORLD, me)
+            for w in weights
         ]
         scratch = ctx.zeros((fused[0].scratch_pairs,), dtype=torch.int64)
         group.finish_prepare()
