@@ -187,6 +187,65 @@ def test_prepare_with_the_next_front_reports_the_fold_rows():
     assert fused.front_rows == layer.FRONT_FOLD_ROWS
 
 
+@pytest.mark.parametrize("fold_front", [False, True])
+def test_the_fused_launch_runs_the_route_table_then_the_experts(fold_front: bool):
+    """The half in one launch: the front's stages up to the shared expert's
+    up projection, rplan (no copies out), the expert projections, which wait
+    for the FFN input and rplan's flag, then the back's stages; the scratch
+    keeps the split's layout."""
+    for rows in (7, 14, 16) if fold_front else (1, 7, 14, 16, 28, 56):
+        plan = layer.fused_plan(
+            rows=rows, chain=1, check_parity=False, fold_front=fold_front
+        )
+        names = [stage.name for stage in plan.stages]
+        assert "xcopy" not in names and "rcopy" not in names
+        assert names.index("sha") < names.index("rplan") < names.index("xup")
+        assert names[names.index("xup") :][:5] == [
+            "xup",
+            "xdown",
+            "shd",
+            "rsum",
+            "fb1",
+        ], names
+        assert set(plan.stage("xup").reads) == {"xflag", "rplf"}
+        assert "xdnd" in plan.stage("rsum").reads
+        assert plan.external == ()
+        assert names[-1] == ("qkv" if fold_front else "xout")
+        front = layer.front_plan(rows=rows, chain=1, check_parity=False)
+        assert plan.row_pairs == front.row_pairs
+    with pytest.raises(ValueError, match="folds the next layer's front"):
+        layer.fused_plan(rows=56, chain=1, check_parity=False, fold_front=True)
+
+
+def test_the_fused_launch_takes_layers_packed_with_the_experts_in_launch():
+    """A layer packed for the split's regular projections has no fused
+    launch: it fails before any launch."""
+    device = torch.device("cuda")
+    w = Weights(0, 3, None, device, "tiles")
+    rows = 7
+    plan = layer.front_plan(rows=rows, chain=rows, check_parity=False)
+    with pytest.raises(ValueError, match="experts_in_launch"):
+        layer.launch_gluon_ergo_layer_fused_gfx950(
+            w.packed,
+            z=torch.zeros(rows, 1024, dtype=torch.bfloat16, device=device),
+            h=torch.zeros(rows, OWNED, device=device),
+            h_out=torch.zeros(rows, OWNED, device=device),
+            a_out=torch.zeros(rows, 8192, dtype=torch.bfloat16, device=device),
+            next_gain=torch.ones(OWNED, device=device),
+            buffers=layer.split_buffers(rows, device),
+            front_outputs=None,
+            scratch=torch.zeros(plan.scratch_pairs, dtype=torch.int64, device=device),
+            step=torch.zeros(1, dtype=torch.int32, device=device),
+            peer_bases=torch.zeros(WORLD, dtype=torch.int64, device=device),
+            layer=0,
+            chain=rows,
+            trace_buf=None,
+            stuck_rec=None,
+            check_parity=False,
+            compile_only=True,
+        )
+
+
 @pytest.mark.parametrize(
     "blocks, match", [(False, "BLOCKS weights"), (True, "TILES scales")]
 )

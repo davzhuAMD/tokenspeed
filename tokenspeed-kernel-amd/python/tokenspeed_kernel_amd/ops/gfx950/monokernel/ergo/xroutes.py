@@ -23,8 +23,10 @@
 Without them the split runs the regular path's EP8 projections
 (``gluon_relu2_moe_routes_gfx950``, up then down) as two launches between its
 front and back launch. These stages run the same projections inside the back
-launch, on the front launch's hand-offs: the FFN input ``x`` and rplan's route
-table, which an earlier launch wrote, so plain loads read them. Every output
+launch (or inside the one launch of :func:`layer.fused_plan`), on the FFN
+input that the attention boundary published in every rank's ``xin`` (read
+past the caches) and rplan's route table (read past the caches once rplan's
+``rplf`` flag is up). Every output
 element keeps the regular kernel's arithmetic: 16-row tiles of one expert's
 routes, the weights upcast from E2M1 with their E8M0 scales
 (``scaled_upcast``), one ``v_mfma_f32_16x16x32_bf16`` chain a column over the
@@ -40,10 +42,11 @@ tile goes through LDS; ``STAGES`` K steps are in flight. The K loop is
 columns a CTA (8 waves): round 8's H018 tile, which ran 1.004x / 1.121x the
 time of that kernel's prototype at 7 / 14 rows as a persistent grid.
 
-* xup: CTA ``c`` runs tasks ``c, c + G, ...`` of the tile-major list of
-  (tile, 128 intermediate columns), 16 columns a wave. A task stores the BF16
-  squared ReLU of its routes' up projections into ``activated``
-  (write-through), then raises its flag in ``xupf``.
+* xup: every CTA first waits for every row's FFN input (its 64 ``xflag``
+  flags) and the route table. CTA ``c`` then runs tasks ``c, c + G, ...`` of
+  the tile-major list of (tile, 128 intermediate columns), 16 columns a wave.
+  A task stores the BF16 squared ReLU of its routes' up projections into
+  ``activated`` (write-through), then raises its flag in ``xupf``.
 * xdown: the same over (tile, 256 hidden columns), 32 columns a wave, in
   reverse CTA order: CTA ``c`` runs tasks ``G - 1 - c, 2 G - 1 - c, ...``.
   A CTA past the up tasks' last full round then takes one down task more, so
@@ -75,12 +78,14 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (
     _scale_layout,
     relu2_routes_scale_tiles,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import attn_boundary
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo.dims import (
     EXPERT_INTER,
     HIDDEN,
     LOCAL_EXPERTS,
     TOP_K,
+    WORLD,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage
 
@@ -113,11 +118,37 @@ def regions(grid: int) -> tuple[tuple[str, int], ...]:
 
 def stages(grid: int) -> tuple[Stage, ...]:
     """xup and xdown: each one task a CTA of the ``grid``, which loops over
-    the CTA's share of the step's tiles."""
+    the CTA's share of the step's tiles. xup waits for the FFN input
+    (``xflag``) and the route table (``rplf``)."""
     return (
-        Stage("xup", grid, 0, reads=(), writes=("xupf",)),
+        Stage("xup", grid, 0, reads=("xflag", "rplf"), writes=("xupf",)),
         Stage("xdown", grid, 0, reads=("xupf",), writes=("xdnd",)),
     )
+
+
+@gluon.constexpr_function
+def _pow2(n):
+    return 1 << (n - 1).bit_length()
+
+
+@gluon.jit
+def _await_inputs(mb):
+    """Wait for every row's FFN input in ``xin`` (its 64 ``xflag`` flags:
+    each owner rank's 8 boundary tasks of the row) and for rplan's route
+    table (``rplf``)."""
+    nw: gl.constexpr = gl.num_warps()
+    RP: gl.constexpr = _pow2(schedule.rows(mb.plan))
+    FLAGS: gl.constexpr = WORLD * attn_boundary.TASKS
+    grid: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [nw, 1], [1, 0])
+    r = gl.arange(0, RP, gl.SliceLayout(1, grid))
+    f = gl.arange(0, FLAGS, gl.SliceLayout(0, grid))
+    # Rows past the launch's map to its last row (Mailbox.row_offset).
+    mb.poll_flags("xflag", mb.row_offset(r)[:, None] + f[None, :])
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
+    mb.poll_flags("rplf", gl.arange(0, 1, lanes))
+    # No input copy or table load may issue before every wave's polls
+    # returned.
+    gl.barrier()
 
 
 @gluon.jit
@@ -132,6 +163,7 @@ def _project(
     out,
     N: gl.constexpr,
     K: gl.constexpr,
+    X_ROW_STRIDE: gl.constexpr,
     ROUTES_PER_INPUT: gl.constexpr,
     APPLY_RELU2: gl.constexpr,
     BLOCK_N: gl.constexpr,
@@ -147,7 +179,9 @@ def _project(
 ):
     """This CTA's tasks of one projection (see the module docstring): task
     ``t`` is tile ``t // (N / BLOCK_N)``, columns from
-    ``(t % (N / BLOCK_N)) * BLOCK_N``. ``WAIT_UP``: a task first polls its
+    ``(t % (N / BLOCK_N)) * BLOCK_N``. Route ``r``'s input row starts at
+    element ``(r // ROUTES_PER_INPUT) * X_ROW_STRIDE`` of ``X``; the route
+    table is read past the caches. ``WAIT_UP``: a task first polls its
     tile's ``xupf`` flags; ``RAISE_UP``: a task raises its ``xupf`` flag
     after its stores; ``REVERSED``: CTA ``c`` starts at task ``G - 1 - c``
     instead of ``c``."""
@@ -164,7 +198,16 @@ def _project(
     gl.static_assert(N % BLOCK_N == 0 and XUPF_PAIRS % UP_BLOCKS == 0)
     TILES_A_COPY: gl.constexpr = XUPF_PAIRS // UP_BLOCKS
     lookup: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
-    tile_end = gl.load(tile_ends + gl.arange(0, LOCAL_EXPERTS, layout=lookup))
+    # The route table once a CTA, past the caches (rplan of this launch or
+    # of the front launch wrote it): each expert's exclusive end in the grid
+    # of tiles, and its first route (entry 32: the local route count).
+    e = gl.arange(0, 2 * LOCAL_EXPERTS, layout=lookup)
+    tile_end = gl.amd.cdna4.buffer_load(
+        tile_ends, e, mask=e < LOCAL_EXPERTS, cache=".cv"
+    )
+    starts = gl.amd.cdna4.buffer_load(
+        expert_starts, e, mask=e <= LOCAL_EXPERTS, cache=".cv"
+    )
     tiles = gl.max(tile_end, 0)
 
     mfma: gl.constexpr = _mfma_layout(16, NUM_WARPS)
@@ -212,10 +255,16 @@ def _project(
             gl.barrier()
         # The expert sets the buffer bases, which must sit in SGPRs: else
         # every load gets a readfirstlane loop.
-        expert = wave_uniform_i32(gl.sum((tile >= tile_end).to(gl.int32), 0))
-        first_tile = gl.load(tile_ends + expert - 1, mask=expert > 0, other=0)
-        first_row = gl.load(expert_starts + expert) + (tile - first_tile) * BLOCK_M
-        end_row = gl.load(expert_starts + expert + 1)
+        expert = wave_uniform_i32(
+            gl.sum(((tile >= tile_end) & (e < LOCAL_EXPERTS)).to(gl.int32), 0)
+        )
+        # Entries of the expert from the CTA's copy of the table (0 before
+        # the first expert's tiles).
+        first_tile = gl.sum(gl.where(e == expert - 1, tile_end, 0), 0)
+        first_row = (
+            gl.sum(gl.where(e == expert, starts, 0), 0) + (tile - first_tile) * BLOCK_M
+        )
+        end_row = gl.sum(gl.where(e == expert + 1, starts, 0), 0)
         # Offsets inside one expert's weights and scales fit int32; the
         # expert-major banks can pass 2^31 bytes, so their bases move in
         # int64.
@@ -231,10 +280,13 @@ def _project(
         )[:, None] + s_groups[None, :]
         x_rows = first_row + x_m
         x_cols_ok = x_rows < end_row
-        x_route = gl.load(sorted_routes + x_rows, mask=x_cols_ok, other=0)
-        # A split launch holds at most 56 rows (448 routes): input offsets
-        # fit int32.
-        x_offsets = (x_route // ROUTES_PER_INPUT)[None, :] * K + x_k[:, None]
+        x_route = gl.amd.cdna4.buffer_load(
+            sorted_routes, x_rows, mask=x_cols_ok, cache=".cv"
+        )
+        # A split launch holds at most 56 rows (448 routes), and a row copy
+        # of its mailbox far less than 2^31 / 56 elements: input offsets fit
+        # int32.
+        x_offsets = (x_route // ROUTES_PER_INPUT)[None, :] * X_ROW_STRIDE + x_k[:, None]
         acc = _block_pipeline(
             X,
             x_offsets,
@@ -266,7 +318,7 @@ def _project(
         result = gl.convert_layout(acc.to(gl.bfloat16), store)
         rows = first_row + o_m
         rows_ok = rows < end_row
-        route = gl.load(sorted_routes + rows, mask=rows_ok, other=0)
+        route = gl.amd.cdna4.buffer_load(sorted_routes, rows, mask=rows_ok, cache=".cv")
         # Write-through: other CTAs of this launch read the rows past their
         # caches after the flags. Offsets fit int32 (448 routes x 8192).
         gl.amd.cdna4.buffer_store(
@@ -285,7 +337,7 @@ def _project(
 
 
 @gluon.jit
-def up_stage(mb, up, up_scale, x, sorted_routes, expert_starts, tile_ends, activated):
+def up_stage(mb, up, up_scale, sorted_routes, expert_starts, tile_ends, activated):
     """xup (see the module docstring).
 
     Args:
@@ -293,12 +345,16 @@ def up_stage(mb, up, up_scale, x, sorted_routes, expert_starts, tile_ends, activ
         up, up_scale: The rank's 32 up projections, uint8 ``[32, 4096,
             4096]`` in ``Relu2WeightLayout.BLOCKS`` order, and their E8M0
             scales ``[32, 4096, 256]`` in ``Relu2ScaleLayout.TILES`` order.
-        x: BF16 ``[rows, 8192]``, the FFN input (the front launch's xcopy).
         sorted_routes, expert_starts, tile_ends: rplan's route table.
         activated: BF16 ``[rows * 8, 4096]``: the squared ReLU of the up
             projections, one row a local route.
     """
     mb.stamp("xup", trace.START)
+    _await_inputs(mb)
+    mb.stamp("xup", trace.READY)
+    # Row r's FFN input: the words of row r's copy of xin, two BF16 values a
+    # word, owner-major: 8192 contiguous BF16 values.
+    x = mb._words("xin").to(gl.pointer_type(gl.bfloat16), bitcast=True)
     _project(
         mb,
         x,
@@ -310,6 +366,7 @@ def up_stage(mb, up, up_scale, x, sorted_routes, expert_starts, tile_ends, activ
         activated,
         EXPERT_INTER,
         HIDDEN,
+        schedule.row_pairs(mb.plan) * 4,
         TOP_K,
         True,
         UP_N,
@@ -318,7 +375,7 @@ def up_stage(mb, up, up_scale, x, sorted_routes, expert_starts, tile_ends, activ
         UP_COPY_FIRST,
         UP_SCALE_N,
         UP_SCALE_K,
-        "",
+        ".cv",
         False,
         True,
         False,
@@ -353,6 +410,7 @@ def down_stage(
         tile_ends,
         routes,
         HIDDEN,
+        EXPERT_INTER,
         EXPERT_INTER,
         1,
         False,

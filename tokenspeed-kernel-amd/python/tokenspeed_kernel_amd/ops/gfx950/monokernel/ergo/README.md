@@ -25,6 +25,7 @@ rules for writing a stage.
 | `layer_plan` | `launch_gluon_ergo_layer_gfx950` | The whole half in one launch, the experts included. |
 | `front_plan` | `launch_gluon_ergo_layer_front_gfx950` | The split's front: o_proj through the shared expert's up projection, then the FFN input and the top-8 copied out (`handoff.py`). |
 | `back_plan` | `launch_gluon_ergo_layer_back_gfx950` | The split's back: for a layer packed with `experts_in_launch` first the rank's expert projections (`xroutes.py`), then the shared down projection, this rank's routed local sum of the experts' routes put to its owners, the FFN boundary; then `a_out`, or with `fold_front` the next layer's attention front (`front.py`). |
+| `fused_plan` | `launch_gluon_ergo_layer_fused_gfx950` | The half in one launch for a layer packed with `experts_in_launch`: the front's stages up to the shared expert's up projection and rplan's route table, the expert projections (`xroutes.py`, which wait for the FFN input in `xin` and rplan's flag), then the back's stages. |
 
 Serving runs the split: `tokenspeed_kernel/ops/model/ergo/monokernel/`
 registers `prepare_ergo_layer`, `ergo_layer_compile` and `ergo_layer_decode`.
@@ -51,7 +52,9 @@ runs the projections in its back launch instead (`xroutes.py`): the same
 the routes are its bits. It reads the weights in `Relu2WeightLayout.BLOCKS`
 order straight into the MFMA operand registers (the K loop of
 `gluon_relu2_moe_routes_blocks_gfx950`) and the scales in TILES order. The
-split then takes two launches a layer instead of four.
+split then takes two launches a layer instead of four, and the fused launch
+one: there the projections start once rplan's table is up, inside the launch
+that computed it.
 
 ## Stages
 

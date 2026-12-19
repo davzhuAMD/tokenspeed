@@ -38,7 +38,8 @@ FFN boundary. These stages carry the values across:
   routes sorted by expert and then by route index (``sorted_routes``), each
   expert's start in that order (``expert_starts``, 33 entries) and its
   exclusive end in the grid of row tiles (``tile_ends``). It zeroes no
-  route rows: rsum reads only the local routes.
+  route rows: rsum reads only the local routes. It stores write-through,
+  then raises ``rplf``, for in-launch projections (``xroutes``).
 * rsum (back), 8 tasks a row, one per owner rank: the owner's 1024 columns
   of this rank's FP32 routed local sum, ``expert_norm_combine`` of the
   routes bit for bit, put into the owner's ``red2`` as kind 1, as the
@@ -91,8 +92,13 @@ def front_stages(
             reads=("xin", "xflag"),
             writes=(),
         ),
-        Stage("rplan", 1, plan_base, reads=("route",), writes=()),
+        Stage("rplan", 1, plan_base, reads=("route",), writes=("rplf",)),
     )
+
+
+def regions() -> tuple[tuple[str, int], ...]:
+    """rplan's flag (row 0's copy)."""
+    return (("rplf", 1),)
 
 
 def back_stages(base: int, rows: int) -> tuple[Stage, ...]:
@@ -205,17 +211,26 @@ def rplan_stage(
     # lower), as the regular plan runs them.
     vl: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
     counts = gl.convert_layout(gl.sum(hits, 0), vl)
-    starts = gl.cumsum(counts, 0) - counts
+    ends = gl.cumsum(counts, 0)
+    starts = ends - counts
     ev = gl.arange(0, LOCAL_EXPERTS, vl)
-    gl.store(expert_starts + ev, starts)
-    gl.store(expert_starts + LOCAL_EXPERTS, gl.sum(counts, 0))
-    gl.store(tile_ends + ev, gl.cumsum((counts + BLOCK_M - 1) // BLOCK_M, 0))
+    # Write-through, under rplan's flag: the in-launch projections
+    # (xroutes) read the table past the caches once the flag is up.
+    gl.amd.cdna4.buffer_store(starts, expert_starts, ev, cache=".wt")
+    # Entry 32: the local route count, the last expert's end.
+    gl.amd.cdna4.buffer_store(
+        ends, expert_starts, ev + 1, mask=ev == LOCAL_EXPERTS - 1, cache=".wt"
+    )
+    gl.amd.cdna4.buffer_store(
+        gl.cumsum((counts + BLOCK_M - 1) // BLOCK_M, 0), tile_ends, ev, cache=".wt"
+    )
     # A local route's entry: its expert's start plus the expert's routes
     # before it.
     starts = gl.convert_layout(starts, el)
     entry = gl.sum((gl.cumsum(hits, 0) - hits + starts[None, :]) * hits, 1)
     mb.stamp(STAGE, trace.COMPUTED)
-    gl.store(sorted_routes + entry, q, mask=local)
+    gl.amd.cdna4.buffer_store(q, sorted_routes, entry, mask=local, cache=".wt")
+    mb.raise_flag("rplf", 0)
     mb.stamp(STAGE, trace.END)
 
 
@@ -317,6 +332,7 @@ def rsum_stage(
 
 __all__ = [
     "back_stages",
+    "regions",
     "copy_published",
     "front_stages",
     "owners_per_task",

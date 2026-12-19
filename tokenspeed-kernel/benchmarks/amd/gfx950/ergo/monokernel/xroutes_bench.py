@@ -35,11 +35,13 @@ and the back launch folding the next layer's attention front.
 * ``inlaunch``: the front launch, then the back launch running the
   projections itself on the same MFMA-block weights, with the same K loop:
   two launches.
+* ``fused``: the half in one launch (``fused_plan``): the front stages,
+  the projections, the back stages.
 
 So ``splitb - split`` is the projections' kernel, ``inlaunch - splitb`` the
-launch structure. A round times ``split, splitb, inlaunch, inlaunch, splitb,
-split``; each figure is the median replay per layer of ``REPLAYS`` replays,
-max over the ranks. A delta of a round is the difference of the two arms'
+launch structure, ``fused - inlaunch`` the last launch boundary. A round
+times ``split, splitb, inlaunch, fused`` and back; each figure is the median
+replay per layer of ``REPLAYS`` replays, max over the ranks. A delta of a round is the difference of the two arms'
 means in it. Before timing, one eager pass of each arm must leave the same
 residual and next-layer q, k and v, bit for bit.
 
@@ -83,9 +85,9 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.ergo import layer  # noqa: E402
 
 WORLD, HIDDEN, OWNED, ATTN, HEAD_DIM = 8, 8192, 1024, 1024, 128
-ARMS = ("split", "splitb", "inlaunch")
-ORDER = ("split", "splitb", "inlaunch", "inlaunch", "splitb", "split")
-LAUNCHES = {"split": 4, "splitb": 4, "inlaunch": 2}
+ARMS = ("split", "splitb", "inlaunch", "fused")
+ORDER = ARMS + ARMS[::-1]
+LAUNCHES = {"split": 4, "splitb": 4, "inlaunch": 2, "fused": 1}
 
 
 def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> None:
@@ -155,6 +157,7 @@ def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> Non
                     dataclasses.replace(p, experts_in_launch=False) for p in blocks
                 ],
                 "inlaunch": blocks,
+                "fused": blocks,
             }
             positions = torch.randint(
                 0, POSITIONS, (rows,), generator=torch.Generator().manual_seed(rows)
@@ -194,6 +197,21 @@ def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> Non
                         check_parity=False,
                         compile_only=compile_only,
                     )
+                    if arm == "fused":
+                        layer.launch_gluon_ergo_layer_fused_gfx950(
+                            w,
+                            z=z[i],
+                            h=hs[i],
+                            h_out=h_outs[arm][i],
+                            a_out=a_out,
+                            next_gain=nxt[i].input_gain[own].contiguous(),
+                            buffers=bufs,
+                            front_outputs=fronts[arm][i],
+                            **shared_args,
+                        )
+                        if compile_only:
+                            return
+                        continue
                     layer.launch_gluon_ergo_layer_front_gfx950(
                         w, z=z[i], h=hs[i], buffers=bufs, **shared_args
                     )
@@ -233,7 +251,7 @@ def _worker(me: int, port: int, rows_list, routing, rounds: int, results) -> Non
                 dist.barrier()
             bits = all(
                 torch.equal(a, b)
-                for other in ("splitb", "inlaunch")
+                for other in ARMS[1:]
                 for a, b in zip(written("split"), written(other))
             )
             graphs = {}
@@ -301,7 +319,9 @@ def _report(rows: int, routing: str, times: list[float], bits: bool) -> None:
         + "; ".join(
             compare(a, b)
             for a, b in (
+                ("fused", "split"),
                 ("inlaunch", "split"),
+                ("fused", "inlaunch"),
                 ("inlaunch", "splitb"),
                 ("splitb", "split"),
             )
