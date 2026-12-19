@@ -122,12 +122,15 @@ def stages(qkv_base: int) -> tuple[Stage, ...]:
 def _completes_head(mb, h):
     """Count this task's arrival at head ``h``'s counter: True in the task
     whose arrival is the head's eighth of this launch. Every wave of the CTA
-    waits for its partial words first (they are write-through), and the
-    acquire-release add orders them before the count; the CTA gets the
-    count from one thread's add."""
+    waits for its partial words to land first (they are write-through), as
+    :meth:`Mailbox.raise_flag` does; the last task reads them past the caches
+    once the add returns. So the add is relaxed: an acquire-release add would
+    also write back and invalidate the XCD's L2 (``buffer_wbl2`` /
+    ``buffer_inv``) in each of the 80 tasks. The CTA gets the count from one
+    thread's add."""
     _extern.release_wait_vmem()
     gl.barrier()
-    old = gl.atomic_add(mb._words("qkvc") + 2 * h, 1, sem="acq_rel", scope="gpu")
+    old = gl.atomic_add(mb._words("qkvc") + 2 * h, 1, sem="relaxed", scope="gpu")
     # The int32 count wraps after 2^31 arrivals; its low bits keep cycling.
     gl.static_assert((SLICES & (SLICES - 1)) == 0, "a power-of-two count")
     return (old & (SLICES - 1)) == SLICES - 1
