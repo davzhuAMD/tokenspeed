@@ -3111,7 +3111,11 @@ for the prefetches before the epilogue reuses their LDS.
 A long sliding window in four-wave blocks (more than 16 pages) streams each
 split through the same pipeline two deep: one page is in flight while another
 is consumed, and every page is masked to the rows' windows. Its rows equal the
-single-buffered loop's bit for bit.
+single-buffered loop's bit for bit. A short window left with one split (past 4
+requests, or 3 pages or fewer) streams the whole window in each one-wave block
+through the same two-deep pipeline, the most a wave's BF16 head dim 128 copies
+leave within vmcnt, with the same bits (10-12% faster at 5-64 requests on
+MI350X).
 
 With `long_window_split_grid` (the server's `--drafter-attention-split-grid`,
 off by default), a window of more than 64 pages takes the split grid and the
