@@ -2013,13 +2013,16 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # cold-weight graph replay on MI350X. At 65-256 rows (two row tiles) the
     # XCD remap puts both row tiles of a weight tile on one XCD, so each
     # weight byte fills one L2 instead of two: 0.90-0.96x of the time at 112
-    # and 224 rows, cold and warm (BF16 and FP32), with the same bits.
+    # and 224 rows, cold and warm (BF16 and FP32), with the same bits. At
+    # 33-64 rows (verify of 5-9 requests) 128-deep K tiles in five buffers
+    # take 0.86-0.89x of the 256-deep tiles' time cold (5.8 against 6.8 us at
+    # 42 rows, MI350X), with K in one split, so the same bits.
     (8192, 1024): {
         4: (16, 32, 256, 2, 2, 4, 1, 8),
         8: (16, 32, 256, 2, 2, 4, 1, 8),
         16: (16, 32, 256, 2, 2, 4, 1, 8),
         32: (32, 32, 256, 2, 2, 4, 1, 1),
-        64: (64, 32, 256, 2, 2, 3, 1, 1),
+        64: (64, 32, 128, 2, 2, 5, 1, 1),
         128: (64, 64, 64, 2, 2, 8, 1, 8),
         256: (128, 64, 64, 4, 1, 4, 1, 8),
         512: (128, 128, 64, 4, 2, 4, 1, 1),
