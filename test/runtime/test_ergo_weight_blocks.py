@@ -165,7 +165,7 @@ def test_weight_blocks_load_in_place_and_match_rows_bitwise() -> None:
     # 2 routes a row: 16-row tiles up to 1536 rows, 32-row to 2048, 64 past.
     for rows in (1, 7, 56, 1800, 2100):
         x = torch.randn(rows, HIDDEN, device="cuda", dtype=torch.bfloat16)
-        want = rows_layer.local_sum(x, None)
-        got = blocks_layer.local_sum(x, None)
+        want = rows_layer.local_sum(x, rows_layer.router_logits(x), None)
+        got = blocks_layer.local_sum(x, blocks_layer.router_logits(x), None)
         assert torch.equal(got, want)
         assert got.any()
