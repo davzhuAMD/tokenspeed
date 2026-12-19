@@ -1145,6 +1145,9 @@ _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     # rows in cold-weight graph replay on MI355X.
     (7168, 8192): frozenset({16}),
     (8192, 3584): frozenset({16}),
+    # Ergo's DSpark draft MLP gate-up at TP8: 0.66x of hipBLASLt's time at 7
+    # rows (13.3 against 20.1 us), cold-weight graph replay on MI350X.
+    (4096, 8192): frozenset({16}),
     # Qwen3.8-27B TP1 and its EAGLE-4 draft layer. Two rows of the shapes in
     # decode_gemv's _ROWS_CONFIGS take the row-CTA GEMV's measured tile.
     (5120, 5120): frozenset({4, 16}),  # draft attention o_proj
@@ -1193,6 +1196,10 @@ _PREFERRED_LAST_M: dict[tuple[int, int], int] = {
     # Qwen3.8-Flash-Next TP1 in_proj: 21-34% faster than hipBLASLt at 9-13
     # rows, 2-6% slower at 14-16.
     (16480, 2560): 13,
+    # Ergo's DSpark draft MLP gate-up: from 9 rows the decode GEMM's split
+    # tiles beat it (0.87x of hipBLASLt against the GEMV's 0.88x at 14 rows
+    # cold, 0.80x against 0.87x warm).
+    (4096, 8192): 8,
 }
 
 
