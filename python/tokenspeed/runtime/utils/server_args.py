@@ -955,6 +955,16 @@ class ServerArgs:
     # drafted tokens can change (acceptance only; verification decides the
     # output). Off: the default split kernel.
     drafter_attention_split_grid: bool = False
+    # The draft's layer boundaries reduce, add the residual and RMSNorm in one
+    # Iris Lamport launch even when the target prepared no BF16 all-reduce on
+    # the attention group (Ergo prepares only its FP32 MoE sums): the draft
+    # then creates that group's ordinary BF16 state, which serving creates
+    # later anyway, for the fused launch's mailboxes. 5.6-6.1 against 16.3 us
+    # a boundary on 8 MI350X at 6-14 rows x 8192, with the same outputs there
+    # (the kernel's test bounds its norm at one BF16 step from the separate
+    # launches). Off: a target without that state keeps the all-reduce,
+    # residual add and norm apart.
+    drafter_fused_reduce_norm: bool = False
     # Verify rule, named as vLLM's rejection_sample_method. "standard" is the
     # existing token-wise rule; "block" is block verification of a sampled
     # DSpark or EAGLE3 topk=1 chain; "synthetic" forces benchmark acceptance
@@ -6253,6 +6263,19 @@ class ServerArgs:
             "64K on MI350X. The partials merge in another order than the "
             "default kernel's, so drafted tokens, and with them acceptance, can "
             "change; verification keeps the output. Off by default.",
+        )
+        parser.add_argument(
+            "--drafter-fused-reduce-norm",
+            action="store_true",
+            default=ServerArgs.drafter_fused_reduce_norm,
+            help="Fuse the draft's layer-boundary all-reduce, residual add and "
+            "RMSNorm into one Iris Lamport launch (gfx950, attention TP 4 or 8) "
+            "even when the target prepared no BF16 all-reduce on the attention "
+            "group, as for Ergo: the draft creates that group's ordinary state "
+            "for the launch's mailboxes. The norm's outputs may differ by one "
+            "BF16 step from the separate launches, which can change drafted "
+            "tokens and acceptance; verification keeps the output. Off by "
+            "default.",
         )
         parser.add_argument(
             "--enable-draft-forward-batch-invariant",

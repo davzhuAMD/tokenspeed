@@ -927,8 +927,9 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         sizing and graph capture. Taken on gfx950 at TP4/TP8 for a BF16 draft
         when the attention and dense groups are one group whose performance
         route is Iris and whose all-reduce is already prepared (the
-        target's): the mailboxes come out of the headroom of the heap that
-        preparation sized, and an allocation past
+        target's), or, with ``--drafter-fused-reduce-norm``, whose ordinary
+        all-reduce the draft prepares here: the mailboxes come out of the
+        headroom of the heap that preparation sized, and an allocation past
         it raises on every rank alike.
 
         Args:
@@ -968,6 +969,16 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         ):
             return False
         all_reduce_state = backend.iris.state(group, torch.bfloat16)
+        if (
+            all_reduce_state is None
+            and global_server_args_dict["drafter_fused_reduce_norm"]
+        ):
+            # A target that prepares no BF16 all-reduce on this group (Ergo
+            # prepares only its FP32 MoE sums) leaves the group's ordinary
+            # state to serving's later preparation (execution/device.py).
+            # Create that same state now, so the boundary's mailboxes join it.
+            backend.prepare_all_reduce_runtime(group, torch.bfloat16)
+            all_reduce_state = backend.iris.state(group, torch.bfloat16)
         if all_reduce_state is None:
             return False
         self.fused_reduce_norm = prepare_iris_lamport_residual_rmsnorm(
