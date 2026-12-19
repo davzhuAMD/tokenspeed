@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.moe import (  # noqa: E402
 from tokenspeed_kernel.selection import NoKernelFoundError  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (  # noqa: E402
     Relu2ScaleLayout,
+    Relu2WeightLayout,
     gluon_relu2_moe_routes_gfx950,
     launch_gluon_relu2_moe_routes_gfx950,
     relu2_routes_scale_tiles,
@@ -140,6 +141,7 @@ def test_launcher_refuses_blocks_that_do_not_divide():
             down_scale,
             torch.bfloat16,
             scale_layout=Relu2ScaleLayout.TILES,
+            weight_layout=Relu2WeightLayout.ROWS,
         )
 
 

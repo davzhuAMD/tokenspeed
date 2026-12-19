@@ -57,6 +57,7 @@ from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (
     Relu2ScaleLayout,
+    Relu2WeightLayout,
     project_relu2_moe_routes_gfx950,
     relu2_routes_block_rows,
     relu2_routes_weight_copies,
@@ -674,6 +675,7 @@ class LayerWeights:
     shared_down: torch.Tensor
     experts: tuple[torch.Tensor, ...]
     expert_scale_layout: Relu2ScaleLayout
+    expert_weight_layout: Relu2WeightLayout
     shared_gain: torch.Tensor
     post_ffn_gain: torch.Tensor
     ffn_branch: torch.Tensor
@@ -706,6 +708,7 @@ def pack_layer(
     expert_down: torch.Tensor,
     expert_down_scale: torch.Tensor,
     expert_scale_layout: Relu2ScaleLayout,
+    expert_weight_layout: Relu2WeightLayout,
     expert_gain: torch.Tensor,
     shared_gain: torch.Tensor,
     post_ffn_gain: torch.Tensor,
@@ -727,12 +730,16 @@ def pack_layer(
             shared_down: BF16 ``[8192, 1024]``, its shared down projection.
         expert_up, expert_up_scale: The rank's 32 experts' MXFP4 up
             projections, uint8 ``[32, 4096, 4096]`` (two values a byte) in
-            checkpoint layout, and their E8M0 scales ``[32, 4096, 256]``, in
-            ``expert_scale_layout`` order (read in place).
+            ``expert_weight_layout`` order, and their E8M0 scales
+            ``[32, 4096, 256]``, in ``expert_scale_layout`` order (both read
+            in place).
         expert_down, expert_down_scale: Their down projections, uint8
             ``[32, 8192, 2048]``, and scales ``[32, 8192, 128]``.
         expert_scale_layout: The byte order of the experts' scales, as the
             regular path reads them.
+        expert_weight_layout: The byte order of the experts' packed weights,
+            as the regular path reads them. The split's projections read
+            either; the single launch's expert stages read ROWS only.
         expert_gain: FP32 ``[32, 8192]``, the rank's experts' output-norm
             gains.
         shared_gain, post_ffn_gain, ffn_branch, ffn_stream: FP32 ``[8192]``,
@@ -790,6 +797,7 @@ def pack_layer(
             expert_gain,
         ),
         expert_scale_layout=expert_scale_layout,
+        expert_weight_layout=expert_weight_layout,
         shared_gain=_owned(rank, shared_gain, "shared_gain"),
         post_ffn_gain=_owned(rank, post_ffn_gain, "post_ffn_gain"),
         ffn_branch=_owned(rank, ffn_branch, "ffn_branch"),
@@ -985,6 +993,8 @@ def launch_gluon_ergo_layer_gfx950(
     """
     if h.data_ptr() == h_out.data_ptr():
         raise ValueError("h and h_out: two buffers (the launch reads h)")
+    if weights.expert_weight_layout is not Relu2WeightLayout.ROWS:
+        raise ValueError("The single launch's expert stages read ROWS weights")
     plan = layer_plan(rows=z.shape[0], chain=chain, check_parity=check_parity)
     _launch(
         weights,
@@ -1177,7 +1187,10 @@ def launch_split_experts_gfx950(weights: LayerWeights, buffers: SplitBuffers) ->
         top_k=int(TOP_K),
         block_rows=int(ROUTE_BLOCK_ROWS),
         scale_layout=weights.expert_scale_layout,
-        weight_copies=relu2_routes_weight_copies(int(ROUTE_BLOCK_ROWS)),
+        weight_layout=weights.expert_weight_layout,
+        weight_copies=relu2_routes_weight_copies(
+            int(ROUTE_BLOCK_ROWS), weights.expert_weight_layout
+        ),
     )
 
 

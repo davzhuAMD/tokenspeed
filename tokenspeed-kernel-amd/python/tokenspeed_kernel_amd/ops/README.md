@@ -4131,6 +4131,21 @@ and return the same bits.
   names the blocks; `tile_relu2_moe_scales` makes the order once at weight
   load). The packed weights stay in checkpoint order. Only bytes move, so
   the results are the same bits.
+- Weight order (`Relu2WeightLayout`, an explicit argument of both
+  launchers): `ROWS` is the checkpoint order; `BLOCKS` keeps the shape but
+  stores each expert's `[N, K / 2]` bytes as 1 KiB blocks of 16 rows by 64
+  bytes (128 inputs), 16-row groups major, byte `256 g + 16 r + 4 m + b`
+  of a block holding byte `16 m + 4 g + b` of row `r`: the 16x16x32 MFMA's
+  operand registers, 16 bytes a lane. It needs `TILES` scales and serves
+  `relu2_moe_routes_weight_blocks` (`gluon_relu2_moe_routes_weight_blocks_gfx950`;
+  `block_relu2_moe_weights` makes the order once at weight load). Decode
+  tiles (16, 32 rows) run `gluon_relu2_moe_routes_blocks_gfx950`: each wave
+  loads its weights from HBM straight into its operand registers (one
+  1 KiB block a `buffer_load_dwordx4`), and the scale blocks and input
+  tiles still copy into LDS; prefill tiles (64 rows) run
+  `gluon_relu2_moe_routes_blocks_lds_gfx950`, whose direct-to-LDS copies
+  move whole blocks and whose 32x32x16 operands read back as two 16-byte
+  LDS reads a lane. Same MFMA, operands and K order: the same bits.
 
 #### Algorithm
 
@@ -4199,7 +4214,21 @@ keeps an expert with several cached, as vLLM's Ergo expert kernel does; it
 runs the K loop in one of two copies picked per program, which costs the
 epilogue's layout-conversion scratch in LDS (2-8 KB: the 16-row down tile
 then fits one CTA a CU instead of two). Scales and inputs stay cached in
-every mode.
+every mode. `relu2_routes_weight_copies(block_rows, weight_layout)` also
+takes the weight order: `BLOCKS` decode tiles load `LONE_NONTEMPORAL` (in
+registers the non-temporal loads cut the L2-to-memory latency 15-25 % at
+the same reads in flight; experts with several tiles keep their L2
+sharing), and its prefill tiles copy `CACHED`.
+
+The register kernel keeps a ring of `STAGES` K steps (input tiles and scale
+blocks in LDS, weights in registers, `STAGES - 1` steps ahead), unrolled by
+`STAGES` so each weight buffer stays in its registers (a register move of a
+just-loaded tile waits for its load), with a `sched_barrier` at each step's
+start and end so the loads into a buffer stay below its last use. A commit
+group counts the regular loads it holds, so `wait_group` covers both the
+copies and the weights. `_BLOCK_TILES` holds the measured configurations:
+16-row tiles take two stages for up (three CTAs a CU) and four for down,
+32-row tiles two for both.
 
 The combine runs one program per token over its `top_k` slots in order:
 BF16 rounding, the RMS reduction in Triton's per-lane layout, the gain, BF16

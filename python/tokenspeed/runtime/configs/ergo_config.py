@@ -42,6 +42,10 @@ class ErgoConfig(PretrainedConfig):
         expert_scale_tiles: Whether the routed experts' E8M0 scales are stored
             in the tiled block order of the tiled-scales expert kernel
             (``--ergo-expert-scale-tiles``).
+        expert_weight_blocks: Whether the routed experts' packed MXFP4
+            weights are stored in the MFMA-block order of the weight-blocks
+            expert kernel (``--ergo-expert-weight-blocks``; needs
+            ``expert_scale_tiles``).
         layer_types: Full attention at each interval and sliding attention elsewhere.
         cache_layer_types: Cache group labels. A mixed stack splits its sliding
             layers round-robin when they outnumber the full-attention layers.
@@ -59,6 +63,7 @@ class ErgoConfig(PretrainedConfig):
         rope_theta: float,
         decode_monokernel: bool = False,
         expert_scale_tiles: bool = False,
+        expert_weight_blocks: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -72,6 +77,8 @@ class ErgoConfig(PretrainedConfig):
         self.decode_monokernel = bool(decode_monokernel)
         # --ergo-expert-scale-tiles (model_config sets it on the target's config).
         self.expert_scale_tiles = bool(expert_scale_tiles)
+        # --ergo-expert-weight-blocks (model_config sets it on the target's config).
+        self.expert_weight_blocks = bool(expert_weight_blocks)
 
     @property
     def sliding_window(self) -> int:

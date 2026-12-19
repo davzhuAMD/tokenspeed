@@ -117,6 +117,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe import (  # noqa: E402
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (  # noqa: E402
     Relu2ScaleLayout,
+    Relu2WeightLayout,
     gluon_relu2_moe_routes_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck  # noqa: E402
@@ -243,6 +244,7 @@ class Weights:
             expert_down=self.down,
             expert_down_scale=self.launch_down_scale,
             expert_scale_layout=Relu2ScaleLayout(scale_layout),
+            expert_weight_layout=Relu2WeightLayout.ROWS,
             expert_gain=self.expert_gain,
             shared_gain=self.shared_gain,
             post_ffn_gain=self.post_ffn_gain,
@@ -314,6 +316,7 @@ def layer_tensors(w: Weights, next_front: dict | None) -> dict:
         "down_proj": w.down,
         "down_proj_scale": w.launch_down_scale,
         "expert_scale_layout": w.scale_layout,
+        "expert_weight_layout": "rows",
         "expert_output_norm": w.expert_gain,
         "expert_start": w.expert_start,
         "shared_up": w.shared_up,

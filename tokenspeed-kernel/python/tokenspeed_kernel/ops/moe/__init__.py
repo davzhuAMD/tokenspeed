@@ -48,8 +48,11 @@ __all__ = [
     "bf16_moe_routes",
     "relu2_moe_routes",
     "relu2_moe_routes_tiled_scales",
+    "relu2_moe_routes_weight_blocks",
     "relu2_moe_scale_tiles",
+    "relu2_moe_weight_blocks_scale_tiles",
     "tile_relu2_moe_scales",
+    "block_relu2_moe_weights",
     "expert_norm_combine",
     "sigmoid_bias_topk_fp32",
     "bf16_moe_routes_warmup",
@@ -2386,6 +2389,102 @@ def relu2_moe_routes_tiled_scales(
         x, topk_ids, up, down, up_scale, down_scale, output_dtype
     )
     kernel = _relu2_tiled_scales_kernel(hidden, intermediate)
+    return kernel(
+        x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
+    )
+
+
+def _relu2_weight_blocks_kernel(hidden: int, intermediate: int):
+    return select_kernel(
+        "moe",
+        "relu2_routes_weight_blocks",
+        dense_format_signature(("x",), (torch.bfloat16,)),
+        traits={"weight_dtype": "mxfp4", "hidden": hidden, "ispp": intermediate},
+    )
+
+
+def relu2_moe_weight_blocks_scale_tiles(
+    *, hidden: int, intermediate: int
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Return the scale blocks that :func:`relu2_moe_routes_weight_blocks`
+    reads for experts of these widths (``((TN, TK), (TN, TK))`` of the up and
+    the down projection, its ``scale_tiles`` trait), selecting the kernel.
+
+    Raises:
+        NoKernelFoundError: No kernel on this platform reads MFMA-block
+            weights of these widths.
+    """
+    kernel = _relu2_weight_blocks_kernel(hidden, intermediate)
+    (tiles,) = KernelRegistry.get().get_by_name(kernel.name).traits["scale_tiles"]
+    return tiles
+
+
+def block_relu2_moe_weights(weights: torch.Tensor) -> torch.Tensor:
+    """Return one projection's packed MXFP4 weights in the MFMA-block order
+    that :func:`relu2_moe_routes_weight_blocks` reads.
+
+    A permutation of bytes in the same tensor shape: each expert's
+    ``[N, K / 2]`` bytes are stored as 1 KiB blocks of 16 rows by 64 bytes
+    (128 inputs), 16-row groups major, then the 128-input chunks; byte
+    ``256 g + 16 r + 4 m + b`` of a block holds byte ``16 m + 4 g + b`` of
+    the chunk in the group's row ``r``. These are the 16x16x32 MFMA operand
+    registers of a wave's lanes, 16 bytes a lane. It runs on ``weights``'
+    device (weight loading passes host tensors) and returns a new tensor.
+
+    Args:
+        weights: Packed MXFP4 bytes ``[E, N, K / 2]`` in checkpoint order;
+            N must be a multiple of 16 and K of 128.
+
+    Returns:
+        A new contiguous ``[E, N, K / 2]`` tensor.
+    """
+    experts, n, packed = weights.shape
+    if weights.dtype != torch.uint8 or n % 16 or packed % 64:
+        raise ValueError(
+            f"Expected uint8 MXFP4 weights of 16-row groups and 128-input chunks, got {list(weights.shape)}"
+        )
+    return (
+        weights.reshape(experts, n // 16, 16, packed // 64, 4, 4, 4)
+        .permute(0, 1, 3, 5, 2, 4, 6)
+        .contiguous()
+        .view(experts, n, packed)
+    )
+
+
+def relu2_moe_routes_weight_blocks(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_start: int,
+    up: torch.Tensor,
+    down: torch.Tensor,
+    up_scale: torch.Tensor,
+    down_scale: torch.Tensor,
+    *,
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    """:func:`relu2_moe_routes_tiled_scales` of MXFP4 weights in
+    :func:`block_relu2_moe_weights` order, bit for bit its result. Decode
+    tiles then load each wave's weights straight into its MFMA operand
+    registers, 1 KiB a load.
+
+    Args:
+        x, topk_ids, expert_start, output_dtype: As in
+            :func:`relu2_moe_routes`.
+        up, down: MXFP4 ``[E, I, H / 2]`` and ``[E, H, I / 2]`` in MFMA-block
+            order.
+        up_scale, down_scale: E8M0 bytes ``[E, I, H / 32]`` and
+            ``[E, H, I / 32]`` in tiled order (blocks from
+            :func:`relu2_moe_weight_blocks_scale_tiles`).
+
+    Returns:
+        As :func:`relu2_moe_routes`.
+    """
+    if up_scale is None or down_scale is None:
+        raise ValueError("MFMA-block weights apply to MXFP4 projections only")
+    hidden, intermediate = _check_relu2_routes(
+        x, topk_ids, up, down, up_scale, down_scale, output_dtype
+    )
+    kernel = _relu2_weight_blocks_kernel(hidden, intermediate)
     return kernel(
         x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
     )
