@@ -37,11 +37,13 @@ the same spans as the max over the ranks. With ``--fold`` each back launch
 ends with the next layer's attention front (the qkv stage)
 instead of writing ``a_out``. With ``--experts-in-launch`` the back launch
 runs the expert projections itself (``xroutes``, on tiled scales and
-MFMA-block weights), and the gap is the launch gap alone.
+MFMA-block weights), and the gap is the launch gap alone. With ``--fused``
+the half runs as one launch with the projections in it (``fused_plan``):
+its stages print as ``L``, its span as ``= layer``.
 
 Run from ``tokenspeed-kernel/`` on 8 idle GPUs:
 ``python3 benchmarks/amd/gfx950/ergo/monokernel/split_trace.py [--routing FILE
-[--from-rows N]] [--fold] [--experts-in-launch] rows``.
+[--from-rows N]] [--fold] [--experts-in-launch | --fused] rows``.
 """
 
 from __future__ import annotations
@@ -138,6 +140,7 @@ def _worker(
     from_rows,
     fold: bool,
     in_launch: bool,
+    fused: bool,
     results,
 ) -> None:
     torch.cuda.set_device(me)
@@ -160,6 +163,7 @@ def _worker(
             fold_front=fold,
             experts_in_launch=in_launch,
         )
+        one = layer.fused_plan(rows=rows, chain=1, check_parity=False, fold_front=fold)
         scratch = ctx.zeros(
             (max(front.scratch_pairs, back.scratch_pairs),), dtype=torch.int64
         )
@@ -237,6 +241,22 @@ def _worker(
                     check_parity=False,
                     compile_only=compile_only,
                 )
+                if fused:
+                    layer.launch_gluon_ergo_layer_fused_gfx950(
+                        w.packed,
+                        z=z[i],
+                        h=hs[i],
+                        h_out=h_outs[i],
+                        a_out=a_out[i],
+                        next_gain=sets[(i + 1) % LAYERS].input_gain[own].contiguous(),
+                        buffers=bufs,
+                        front_outputs=fronts[i] if fold else None,
+                        trace_buf=traces[i][0],
+                        **common,
+                    )
+                    if compile_only:
+                        return
+                    continue
                 layer.launch_gluon_ergo_layer_front_gfx950(
                     w.packed,
                     z=z[i],
@@ -280,6 +300,18 @@ def _worker(
         rows_out = {}
         for i in range(LAYERS):
             fb = traces[i][0].view(layer.GRID, int(trace.EVENTS), layer.WAVES).cpu()
+            if fused:
+                ls = _spans(fb, one)
+                t0 = min(v[0] for v in ls.values())
+                for name, (first, last, took, wait) in ls.items():
+                    rows_out.setdefault("L " + name, []).append(
+                        tuple(v * tick_us for v in (first - t0, last - t0, took, wait))
+                    )
+                end = max(v[1] for v in ls.values())
+                rows_out.setdefault("= layer", []).append(
+                    (0.0, (end - t0) * tick_us, (end - t0) * tick_us, 0.0)
+                )
+                continue
             bb = traces[i][1].view(layer.GRID, int(trace.EVENTS), layer.WAVES).cpu()
             fs, bs = _spans(fb, front), _spans(bb, back)
             t0 = min(v[0] for v in fs.values())
@@ -330,6 +362,11 @@ def main() -> None:
         action="store_true",
         help="the back launch runs the expert projections itself",
     )
+    parser.add_argument(
+        "--fused",
+        action="store_true",
+        help="the half runs as one launch with the expert projections in it",
+    )
     parser.add_argument("rows", type=int)
     args = parser.parse_args()
     with mp.Manager() as manager:
@@ -343,7 +380,8 @@ def main() -> None:
                 args.sample,
                 args.from_rows,
                 args.fold,
-                args.experts_in_launch,
+                args.experts_in_launch or args.fused,
+                args.fused,
                 results,
             ),
             nprocs=WORLD,
@@ -354,7 +392,8 @@ def main() -> None:
     print(
         f"split stage timeline, {args.rows} rows, {routing} routing"
         f"{', folded next front' if args.fold else ''}"
-        f"{', experts in the back launch' if args.experts_in_launch else ''}, "
+        f"{', experts in the back launch' if args.experts_in_launch else ''}"
+        f"{', one launch with the experts in it' if args.fused else ''}, "
         f"median of {LAYERS} layers"
     )
     print(
@@ -371,7 +410,11 @@ def main() -> None:
     # Spans are durations on one GPU's clock, so they compare across ranks
     # (the GPUs' clocks do not). Per layer the slowest rank's, then the
     # median over the layers.
-    spans = ("= front", "= experts+gaps", "= back", "= layer")
+    spans = (
+        ("= layer",)
+        if args.fused
+        else ("= front", "= experts+gaps", "= back", "= layer")
+    )
     slowest = {
         name: float(
             torch.tensor(
