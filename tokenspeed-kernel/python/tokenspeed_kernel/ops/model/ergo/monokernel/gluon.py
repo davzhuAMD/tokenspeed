@@ -207,5 +207,6 @@ if _ergo_layer is not None:
                     positions=front.positions, q=front.q, k=front.k, v=front.v
                 )
             ),
+            experts_in_launch=False,
             **common,
         )

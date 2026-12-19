@@ -63,6 +63,10 @@ The fold variants end each back launch with the next layer's attention front
 (layer 1's RoPE front after layer 0, layer 0's front without RoPE after layer
 1): the launch writes no ``a_out``, and its q, k and v must equal the regular
 QKV projection and prologue of its own published next input, bit for bit.
+
+The in-launch variants run the split's expert projections inside its back
+launch (``xroutes``), on weights in the MFMA-block order and tiled scales:
+the routed partials must still equal the regular path's bit for bit.
 """
 
 from __future__ import annotations
@@ -246,6 +250,32 @@ class Weights:
             ffn_stream=self.ffn_stream,
             front=None,
         )
+
+
+def mfma_blocks(weights: torch.Tensor) -> torch.Tensor:
+    """Packed MXFP4 expert weights ``[E, N, K / 2]`` in
+    ``Relu2WeightLayout.BLOCKS`` order, as the in-launch projections read
+    them: 1 KiB blocks of 16 rows by 64 bytes, 16-row groups major, byte
+    ``256 g + 16 r + 4 m + b`` of a block holding byte ``16 m + 4 g + b`` of
+    the chunk in row ``r``."""
+    e, n, kb = weights.shape
+    return (
+        weights.reshape(e, n // 16, 16, kb // 64, 4, 4, 4)
+        .permute(0, 1, 3, 5, 2, 4, 6)
+        .contiguous()
+        .view(e, n, kb)
+    )
+
+
+def in_launch_packed(packed: layer.LayerWeights) -> layer.LayerWeights:
+    """``packed`` with its experts' weights in the MFMA-block order (its
+    scales must be tiled): what the back launch's in-launch projections
+    read."""
+    up, up_scale, down, down_scale, gain = packed.experts
+    return dataclasses.replace(
+        packed,
+        experts=(mfma_blocks(up), up_scale, mfma_blocks(down), down_scale, gain),
+    )
 
 
 def rope_table(device) -> torch.Tensor:
@@ -591,12 +621,15 @@ def _worker(
 ) -> None:
     """``mode``: "test" (the launch with the parity check and stuck
     records), "served" (through the kernel-boundary ops), "split" (two
-    launches around the regular experts), or "fold" / "served_fold" (the
-    split / served op ending each back launch with the next layer's front).
-    ``scale_layout``: the experts' scale order the launches read (Weights)."""
+    launches around the regular experts), "fold" / "served_fold" (the
+    split / served op ending each back launch with the next layer's front),
+    or "xsplit" / "xfold" (the split or fold with the experts in the back
+    launch). ``scale_layout``: the experts' scale order the launches read
+    (Weights)."""
     served = mode in ("served", "served_fold")
-    fold = mode in ("fold", "served_fold")
-    vendor_split = mode in ("split", "fold")
+    fold = mode in ("fold", "served_fold", "xfold")
+    in_launch = mode in ("xsplit", "xfold")
+    vendor_split = mode in ("split", "fold", "xsplit", "xfold")
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -636,6 +669,8 @@ def _worker(
             )
             for i, w in enumerate(weights)
         ]
+        if in_launch:
+            packed = [in_launch_packed(p) for p in packed]
         scratch = ctx.zeros(
             (max(plan.scratch_pairs, fused[0].scratch_pairs),), dtype=torch.int64
         )
@@ -698,7 +733,8 @@ def _worker(
                 # An empty route table: the projections compile, no tile runs.
                 split_bufs[i].expert_starts.zero_()
                 split_bufs[i].tile_ends.zero_()
-            layer.launch_split_experts_gfx950(packed[lay], split_bufs[i])
+            if not in_launch:
+                layer.launch_split_experts_gfx950(packed[lay], split_bufs[i])
             layer.launch_gluon_ergo_layer_back_gfx950(
                 packed[lay],
                 buffers=split_bufs[i],
@@ -710,6 +746,7 @@ def _worker(
                     if fold
                     else None
                 ),
+                experts_in_launch=in_launch,
                 **shared,
             )
 
@@ -946,6 +983,44 @@ def test_served_layer_folds_the_next_front_on_8_ranks(
     mp.spawn(
         _worker,
         args=(_port(), rows, chain, None, "served_fold", scale_layout),
+        nprocs=WORLD,
+        join=True,
+    )
+
+
+# The experts in the split's back launch (xroutes), on MFMA-block weights and
+# tiled scales: the regular projections' bits at decode and verify rows, past
+# 16 rows (an expert of several 16-row tiles), with the fold, and on a rank
+# that no row routes to (no tile: every CTA only raises its down flag).
+@pytest.mark.parametrize(
+    "rows,chain,mode",
+    [
+        (1, 1, "xsplit"),
+        (16, 1, "xsplit"),
+        (56, 7, "xsplit"),
+        (7, 7, "xfold"),
+        (14, 7, "xfold"),
+    ],
+)
+def test_split_layer_runs_the_experts_in_its_back_launch_on_8_ranks(
+    rows: int, chain: int, mode: str
+):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(
+        _worker,
+        args=(_port(), rows, chain, None, mode, "tiles"),
+        nprocs=WORLD,
+        join=True,
+    )
+
+
+def test_in_launch_experts_with_a_rank_without_routes():
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    mp.spawn(
+        _worker,
+        args=(_port(), 7, 7, ZERO_RANK, "xsplit", "tiles"),
         nprocs=WORLD,
         join=True,
     )

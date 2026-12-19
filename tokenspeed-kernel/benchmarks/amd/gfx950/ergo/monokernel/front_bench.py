@@ -256,6 +256,7 @@ def _worker(
                         a_out=a_out[i],
                         next_gain=nxt[i].input_gain[own].contiguous(),
                         front_outputs=fronts[i] if arm == "folded" else None,
+                        experts_in_launch=False,
                         **shared_args,
                     )
                     if compile_only:

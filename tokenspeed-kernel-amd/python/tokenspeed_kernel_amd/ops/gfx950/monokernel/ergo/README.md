@@ -24,7 +24,7 @@ rules for writing a stage.
 |---|---|---|
 | `layer_plan` | `launch_gluon_ergo_layer_gfx950` | The whole half in one launch, the experts included. |
 | `front_plan` | `launch_gluon_ergo_layer_front_gfx950` | The split's front: o_proj through the shared expert's up projection, then the FFN input and the top-8 copied out (`handoff.py`). |
-| `back_plan` | `launch_gluon_ergo_layer_back_gfx950` | The split's back: the shared down projection, this rank's routed local sum of the regular experts' routes put to its owners, the FFN boundary; then `a_out`, or with `fold_front` the next layer's attention front (`front.py`). |
+| `back_plan` | `launch_gluon_ergo_layer_back_gfx950` | The split's back: with `experts_in_launch` first the rank's expert projections (`xroutes.py`), then the shared down projection, this rank's routed local sum of the experts' routes put to its owners, the FFN boundary; then `a_out`, or with `fold_front` the next layer's attention front (`front.py`). |
 
 Serving runs the split: `tokenspeed_kernel/ops/model/ergo/monokernel/`
 registers `prepare_ergo_layer`, `ergo_layer_compile` and `ergo_layer_decode`.
@@ -39,6 +39,13 @@ sums the routes as `expert_norm_combine` does, bit for bit, on 8 tasks a row
 rather than that kernel's one program a row. The two launches share the
 layer's tag and peer copy. Every plan lays the scratch out alike, so the back
 launch reads what the front launch wrote.
+
+With `experts_in_launch` the back launch runs the projections itself
+(`xroutes.py`): the same 16-row tiles, MFMA chains and K order as
+`gluon_relu2_moe_routes_gfx950`, so the routes are its bits. It reads the
+weights in `Relu2WeightLayout.BLOCKS` order straight into the MFMA operand
+registers and the scales in TILES order. The split then takes two launches a
+layer instead of four.
 
 ## Stages
 
@@ -55,11 +62,12 @@ In plan order; each module's docstring gives the details.
 | fb1, fb2, fb3 | `ffn_boundary` | AR2/AR3 in rank order, the shared norm, the post-FFN norm, the gated residual (`h_out`) and the next layer's input norm (two exchanges of partial sums); the next input as words + flags in every rank's `xnext` / `nflag`. |
 | xout | `ffn_boundary` | Copy every owner's part of the next input into `a_out` once its flags are up. |
 | qkv | `front` | Instead of xout, at 5-16 rows: the next layer's QKV projection over owner `s`'s K slice of `xnext` (task `8 h + s`, one MFMA chain, one split of the regular decode GEMM; its weight loads wait for this rank's shd). Each head's last arriving task (an arrival counter) then runs the head's split-order sum, per-head norm and RoPE as the prologue runs them, into `q` / `k` / `v`. |
-| xcopy, rcopy, rsum | `handoff` | The split's hand-offs: the FFN input and the top-8 out to tensors (front); the routed local sum of the regular experts' routes (`expert_norm_combine`'s, bit for bit) into the owners' `red2` kind 1 (back). |
+| xcopy, rcopy, rplan, rsum | `handoff` | The split's hand-offs: the FFN input, the top-8 and the route table out to tensors (front); the routed local sum of the experts' routes (`expert_norm_combine`'s, bit for bit) into the owners' `red2` kind 1 (back). After in-launch projections rsum first polls every CTA's `xdnd` flag and reads the routes past the caches. |
+| xup, xdown | `xroutes` | In the back launch with `experts_in_launch`, before shd: each CTA loops over its share of the (tile, column block) tasks of the up, then the down projection. An up task stores its ReLU² rows write-through and raises its `xupf` flag; a down task polls its tile's 32 up flags, reads the activations past the caches and stores its routes write-through. A CTA raises its `xdnd` flag after its down tasks. |
 
 `red` and `red2` are declared once in the plan. Every value passes from stage
 to stage through mailbox puts and polls. The split's plans hold no regions of
-the in-launch experts.
+the single launch's expert stages, and that launch's plan none of xroutes'.
 
 **Rows past 16.** A row computes the same bits at any row count. The GEMV
 stages (oproj, router, shu, shd) multiply 16-row MFMA blocks of the rows on
@@ -118,6 +126,9 @@ with the most local routes.
     split through the ops, and the vendor split, up to 56 rows for the split;
   - back-to-back launches, bit for bit;
   - a rank with no routes, at 7 and 56 rows;
+  - the split with the experts in its back launch, with and without the
+    fold, past 16 rows, and on a rank with no routes, bit for bit the
+    regular projections' routed partials;
   - the served op at 1 to 56 rows after one compile each: no compile, and
     every row bit for bit the 56-row launch's.
 - `tokenspeed-kernel/benchmarks/amd/gfx950/ergo/monokernel/layer_bench.py`
@@ -125,9 +136,12 @@ with the most local routes.
   cold weights. `--routing FILE --sample k` replays recorded production
   routing; `--from-rows N` takes the first rows of recorded steps of `N`
   rows. `split_trace.py` prints the split's stage timeline from the
-  launches' trace stamps. `front_bench.py` times the split followed by the
-  next layer's regular front (the QKV GEMM and the prologue) against the
-  folded one (the prologue's K/V write only), in ABBA rounds.
+  launches' trace stamps (`--experts-in-launch` for xroutes). `front_bench.py`
+  times the split followed by the next layer's regular front (the QKV GEMM
+  and the prologue) against the folded one (the prologue's K/V write only),
+  in ABBA rounds. `xroutes_bench.py` times the folded split around the
+  regular projections against the one with the projections in its back
+  launch, in ABBA rounds, after checking that both give the same bits.
 - `test_ergo_front_gfx950.py` runs the qkv stage (with the heads' steps) on one GPU
   against `mm` and `qk_norm_rope` with `torch.equal`; the 8-rank file
   checks the folded front of the split and the served op.

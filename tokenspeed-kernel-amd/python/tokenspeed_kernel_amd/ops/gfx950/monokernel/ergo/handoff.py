@@ -48,7 +48,9 @@ FFN boundary. These stages carry the values across:
   routes bit for bit, put into the owner's ``red2`` as kind 1, as the
   in-launch experts' ecomb puts it. Spread over 8 tasks a row, the norm and
   the sum take no launch of their own. Past 32 rows its tasks run in two
-  rounds.
+  rounds. When the back launch runs the projections itself (:mod:`xroutes`),
+  rsum first waits for every CTA's down projections and reads the routes
+  past the caches.
 
 The same ``copy_published`` copies the FFN boundary's next input (``xout``).
 """
@@ -254,16 +256,27 @@ def rsum_stage(
     weighted and summed in FP32 in slot order.
 
     Args:
-        routes: BF16 ``[rows * 8, 8192]``, ``relu2_moe_routes``' output (an
-            earlier launch on this GPU): route ``8 row + slot``.
+        routes: BF16 ``[rows * 8, 8192]``, ``relu2_moe_routes``' output:
+            route ``8 row + slot``. An earlier launch on this GPU wrote it,
+            or this launch's xdown stage when the plan has one.
         topk_ids, topk_weights: int64 and FP32 ``[rows, 8]``, the routes'
             expert ids and weights (rcopy's).
         gain: FP32 ``[32, 8192]``, the rank's experts' output-norm gains.
     """
     mb.stamp(STAGE, trace.START)
+    nw: gl.constexpr = gl.num_warps()
+    if schedule.has_stage(mb.plan, "xdown"):
+        # Every CTA's down projections (row 0's flags), then their routes
+        # past the caches: other CTAs of this launch wrote them.
+        lanes: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
+        mb.poll_flags("xdnd", gl.arange(0, schedule.grid(mb.plan), lanes))
+        # No route load may issue before every wave's poll returned.
+        gl.barrier()
+        ROUTES_CACHE: gl.constexpr = ".cv"
+    else:
+        ROUTES_CACHE: gl.constexpr = ""
     row, owner, _ = schedule.row_task(mb.plan, task, WORLD)
     mb = mb.row(row)
-    nw: gl.constexpr = gl.num_warps()
     # The mean square of every route, two routes at a time on the 8 waves.
     # A route spreads over 4 waves, 8 consecutive columns a lane: the layout
     # of expert_norm_combine's row load (a 4-wave program), so each sum takes
@@ -281,6 +294,7 @@ def rsum_stage(
         routes + (row * TOP_K + k)[:, None] * HIDDEN + col[None, :],
         mask=local[:, None],
         other=0.0,
+        cache_modifier=ROUTES_CACHE,
     ).to(gl.float32)
     # Products unfused from the sums, as expert_norm_combine compiles them.
     rstd = gl.rsqrt(gl.sum(_extern.arithmetic_fence(y * y), axis=1) / HIDDEN + RMS_EPS)
@@ -298,7 +312,10 @@ def rsum_stage(
     c = gl.arange(0, OWNED, gl.SliceLayout(0, ol))
     cols = owner * OWNED + c[None, :]
     y = gl.load(
-        routes + (row * TOP_K + k)[:, None] * HIDDEN + cols, mask=local, other=0.0
+        routes + (row * TOP_K + k)[:, None] * HIDDEN + cols,
+        mask=local,
+        other=0.0,
+        cache_modifier=ROUTES_CACHE,
     ).to(gl.float32)
     g = gl.load(gain + expert[:, None] * HIDDEN + cols, mask=local, other=0.0)
     n = (y * rstd * g).to(gl.bfloat16).to(gl.float32)
