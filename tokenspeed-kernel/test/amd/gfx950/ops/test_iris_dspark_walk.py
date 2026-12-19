@@ -254,6 +254,12 @@ def _worker(rank, world_size, port, error_dict):
         error_dict[rank] = traceback.format_exc()
 
 
+def test_the_walk_serves_groups_of_two_four_or_eight_ranks():
+    from tokenspeed_kernel.ops.communication._iris.dspark_walk import IrisDSparkWalk
+
+    assert [n for n in range(1, 10) if IrisDSparkWalk.supported(n)] == [2, 4, 8]
+
+
 @pytest.mark.parametrize("world_size", [4, 8])
 def test_the_one_launch_walk_proposes_the_generic_walks_block(world_size: int):
     skip_if_unsupported(world_size, "Iris DSpark walk")
