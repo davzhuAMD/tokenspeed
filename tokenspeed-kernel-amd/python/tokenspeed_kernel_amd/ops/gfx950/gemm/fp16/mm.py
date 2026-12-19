@@ -2007,15 +2007,18 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # 0.77-0.96x hipBLASLt's time (8.6-8.8 against 9.2-10.8 us at 65-128 rows,
     # 9.6-10.5 against 10.6-12.6 at 129-256, 12.4-15.0 against 14.1-16.2 at
     # 257-512), FP32 at 0.90-1.07x (0.90-0.94x at Ergo's 112 and 224 rows),
-    # cold-weight graph replay on MI350X.
+    # cold-weight graph replay on MI350X. At 65-256 rows (two row tiles) the
+    # XCD remap puts both row tiles of a weight tile on one XCD, so each
+    # weight byte fills one L2 instead of two: 0.90-0.96x of the time at 112
+    # and 224 rows, cold and warm (BF16 and FP32), with the same bits.
     (8192, 1024): {
         4: (16, 32, 256, 2, 2, 4, 1, 8),
         8: (16, 32, 256, 2, 2, 4, 1, 8),
         16: (16, 32, 256, 2, 2, 4, 1, 8),
         32: (32, 32, 256, 2, 2, 4, 1, 1),
         64: (64, 32, 256, 2, 2, 3, 1, 1),
-        128: (64, 64, 64, 2, 2, 8, 1, 1),
-        256: (128, 64, 64, 4, 1, 4, 1, 1),
+        128: (64, 64, 64, 2, 2, 8, 1, 8),
+        256: (128, 64, 64, 4, 1, 4, 1, 8),
         512: (128, 128, 64, 4, 2, 4, 1, 1),
     },
     # Muse TP8 pre-expert projection. Split K four ways to occupy the CUs, and

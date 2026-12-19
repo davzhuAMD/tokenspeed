@@ -30,7 +30,8 @@
 - Its FP32 router at 17-24 rows takes a sixteen-way split of the decode GEMM.
 - Its shared-expert up projection at 5-8 rows and its router at 33-64 rows
   take 256-deep tiles with the K split of the 64-deep tiles before: same bits.
-- QKV at 5-16 rows takes 128-deep tiles with the former split: same bits.
+- QKV at 5-16 rows takes 128-deep tiles, and the attention output / shared
+  down at 65-256 rows the XCD remap, each with the former split: same bits.
 """
 
 import pytest
@@ -268,3 +269,25 @@ def test_qkv_one_request_rows_keep_their_bits_on_128_deep_tiles(qkv):
         torch.testing.assert_close(
             out.float(), x.float() @ b.float().T, atol=1e-4, rtol=_RTOL
         )
+
+
+# The attention output / shared-expert down tiles of 65-256 rows before the
+# XCD remap.
+_O_PROJ_FORMER_TILES = {
+    128: (64, 64, 64, 2, 2, 8, 1, 1),
+    256: (128, 64, 64, 4, 1, 4, 1, 1),
+}
+
+
+@pytest.mark.parametrize("out_dtype", (torch.bfloat16, torch.float32))
+def test_o_proj_verify_rows_keep_their_bits_on_one_xcd(out_dtype):
+    torch.manual_seed(0)
+    a = torch.randn((256, 1024), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((8192, 1024), device="cuda", dtype=torch.bfloat16) * 0.25
+    for rows in (65, 112, 128, 129, 224, 256):
+        bucket = dense._choose_decode_bucket(rows, 8192, 1024)
+        assert dense._decode_configs(8192, 1024)[bucket][7] == 8
+        x = a[:rows]
+        out = mm(x, b, out_dtype=out_dtype)
+        former = _decode_config(x, b, out_dtype, _O_PROJ_FORMER_TILES[bucket])
+        assert torch.equal(out, former)
