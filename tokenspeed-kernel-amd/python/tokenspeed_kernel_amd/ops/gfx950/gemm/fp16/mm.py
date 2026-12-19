@@ -1911,12 +1911,15 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         **dict.fromkeys((8, 16, 32, 64, 128), (32, 32, 256, 2, 2, 3, 8, 8)),
         256: (32, 32, 512, 2, 2, 2, 4, 8),
     },
-    # Muse attention output and MoE post-expert projection. One single-pass tile covers all
-    # buckets, so the usual M=2/16 warmup also covers intermediate row counts.
+    # Muse attention output and MoE post-expert projection, and the MLP down
+    # projection of Ergo's DSpark draft model at TP8. At 5-16 rows 16-row
+    # tiles of 128-deep K in eight buffers take 0.86-0.87x of the 32-row
+    # 256-deep tiles' time (7.47 against 8.71 us at 7 rows), cold-weight graph
+    # replay on MI350X; both run K in one split, so the bits are the same.
     (8192, 2048): {
         4: (32, 32, 256, 2, 2, 3, 1, 8),
-        8: (32, 32, 256, 2, 2, 3, 1, 8),
-        16: (32, 32, 256, 2, 2, 3, 1, 8),
+        8: (16, 32, 128, 2, 2, 8, 1, 8),
+        16: (16, 32, 128, 2, 2, 8, 1, 8),
         32: (32, 32, 256, 2, 2, 3, 1, 8),
     },
     (8192, 4096): {

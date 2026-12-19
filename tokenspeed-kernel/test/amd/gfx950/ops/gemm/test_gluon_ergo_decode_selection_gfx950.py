@@ -32,6 +32,8 @@
   take 256-deep tiles with the K split of the 64-deep tiles before: same bits.
 - QKV at 5-16 rows takes 128-deep tiles, and the attention output / shared
   down at 65-256 rows the XCD remap, each with the former split: same bits.
+- The DSpark draft model's MLP down (Muse's attention output shape) at 5-16
+  rows takes 16-row 128-deep tiles, with K in one split as before: same bits.
 """
 
 import pytest
@@ -290,4 +292,20 @@ def test_o_proj_verify_rows_keep_their_bits_on_one_xcd(out_dtype):
         x = a[:rows]
         out = mm(x, b, out_dtype=out_dtype)
         former = _decode_config(x, b, out_dtype, _O_PROJ_FORMER_TILES[bucket])
+        assert torch.equal(out, former)
+
+
+# The draft MLP down tile of 5-16 rows before: 32 rows, 256-deep K, one split.
+_DRAFT_DOWN_FORMER_TILE = (32, 32, 256, 2, 2, 3, 1, 8)
+
+
+def test_draft_down_rows_keep_their_bits_on_16_row_tiles():
+    torch.manual_seed(0)
+    a = torch.randn((16, 2048), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((8192, 2048), device="cuda", dtype=torch.bfloat16) * 0.25
+    for rows in (5, 7, 8, 9, 14, 16):
+        assert dense._choose_decode_config(rows, 8192, 2048)[:3] == (16, 32, 128)
+        x = a[:rows]
+        out = mm(x, b)
+        former = _decode_config(x, b, torch.bfloat16, _DRAFT_DOWN_FORMER_TILE)
         assert torch.equal(out, former)
