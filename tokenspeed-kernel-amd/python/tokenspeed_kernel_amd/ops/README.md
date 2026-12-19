@@ -4188,7 +4188,9 @@ the Triton kernel does; the deeper down projection reads first.
 `project_relu2_moe_routes_gfx950` takes the weight copies' cache policy
 (`Relu2WeightCopies`) explicitly; every mode gives the same bits, and
 serving passes `relu2_routes_weight_copies(block_rows)`, the measured mode
-of the tile height (`CACHED` for every height today). `CACHED` allocates
+of the tile height: `NONTEMPORAL` for 16-row tiles, which give most experts
+one tile (0.95 and 0.96 of the cached time at 7 and 56 rows, recorded
+routing, cold weights), `CACHED` for 32- and 64-row tiles. `CACHED` allocates
 the weights in L2, so the row tiles of one expert, which run side by side on
 one XCD (programs `N / BLOCK_N` apart, a multiple of 8), can share them
 there. `NONTEMPORAL` sets the `nt` bit on the weight copies (`.cg`).
