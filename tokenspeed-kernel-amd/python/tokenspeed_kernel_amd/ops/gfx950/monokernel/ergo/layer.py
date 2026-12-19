@@ -353,7 +353,7 @@ def back_plan(
         chain,
         check_parity,
         False,
-        ("hp", "sh"),
+        ("hp", "sh", "route"),
         poll_check,
         poll_timeout_shift,
     )
@@ -400,9 +400,9 @@ def gluon_ergo_layer_gfx950(
     ``ffn_ops``: (residual output ``h_out``, shared-norm gain, post-FFN gain,
     the gate's branch and stream coefficients, next input gain, ``a_out``).
     Every gain and coefficient holds the rank's owned columns.
-    ``split_ops``: the split's hand-offs (``x_out``, ``topk_ids``,
-    ``topk_weights``, ``routes``, ``sorted_routes``, ``expert_starts``,
-    ``tile_ends``, ``activated``; :mod:`handoff`, :mod:`xroutes`). The
+    ``split_ops``: the split's hand-offs (``x_out``, ``routes``,
+    ``sorted_routes``, ``expert_starts``, ``tile_ends``, ``activated``;
+    :mod:`handoff`, :mod:`xroutes`). The
     in-launch projections (:mod:`xroutes`) read ``expert_ops``' weights in
     ``Relu2WeightLayout.BLOCKS`` order and scales in TILES order.
     ``front_ops``: the next layer's front (:func:`front.qkv_stage`), read
@@ -439,16 +439,7 @@ def gluon_ergo_layer_gfx950(
     w_o, z, h, post_gain, branch_coef, stream_coef, ffn_gain = attn_ops
     w_up, w_down = shared_ops
     w_up_e, s_up_e, w_down_e, s_down_e, expert_gain = expert_ops
-    (
-        x_out,
-        topk_ids,
-        topk_weights,
-        routes,
-        sorted_routes,
-        expert_starts,
-        tile_ends,
-        activated,
-    ) = split_ops
+    x_out, routes, sorted_routes, expert_starts, tile_ends, activated = split_ops
     if schedule.has_stage(PLAN, "oproj"):
         task, active = schedule.stage_task(PLAN, "oproj")
         if active:
@@ -523,9 +514,6 @@ def gluon_ergo_layer_gfx950(
         task, active = schedule.stage_task(PLAN, "xcopy")
         if active:
             handoff.xcopy_stage(mb, task, x_out, "xcopy")
-        task, active = schedule.stage_task(PLAN, "rcopy")
-        if active:
-            handoff.rcopy_stage(mb, task, topk_ids, topk_weights, "rcopy")
         _, active = schedule.stage_task(PLAN, "rplan")
         if active:
             handoff.rplan_stage(
@@ -544,8 +532,6 @@ def gluon_ergo_layer_gfx950(
                 mb,
                 task + i * G,
                 routes,
-                topk_ids,
-                topk_weights,
                 expert_gain,
                 RANK,
                 "rsum",
@@ -1021,7 +1007,7 @@ def launch_gluon_ergo_layer_gfx950(
         _attn_ops(weights, z, h),
         _ffn_ops(weights, h_out, a_out, next_gain),
         # No hand-offs in one launch: placeholders.
-        (a_out, z, h, a_out, z, z, z, a_out),
+        (a_out, a_out, z, z, z, a_out),
         None,
         scratch,
         step,
@@ -1042,9 +1028,6 @@ class SplitBuffers:
 
     Attributes:
         x: BF16 ``[rows, 8192]``: the FFN input, whole rows (xcopy).
-        topk_ids: int64 ``[rows, 8]``: each row's top-8 expert ids (rcopy).
-        topk_weights: FP32 ``[rows, 8]``: their routing weights (BF16
-            values, with the routed scaling; rcopy).
         sorted_routes, expert_starts, tile_ends: int32 ``[rows * 8]``,
             ``[33]`` and ``[32]``: the route table of the rank's experts
             (rplan), for ``ROUTE_BLOCK_ROWS``-row tiles.
@@ -1055,8 +1038,6 @@ class SplitBuffers:
     """
 
     x: torch.Tensor
-    topk_ids: torch.Tensor
-    topk_weights: torch.Tensor
     sorted_routes: torch.Tensor
     expert_starts: torch.Tensor
     tile_ends: torch.Tensor
@@ -1070,8 +1051,6 @@ class SplitBuffers:
         routes = rows * int(TOP_K)
         return SplitBuffers(
             x=self.x[:rows],
-            topk_ids=self.topk_ids[:rows],
-            topk_weights=self.topk_weights[:rows],
             sorted_routes=self.sorted_routes[:routes],
             expert_starts=self.expert_starts,
             tile_ends=self.tile_ends,
@@ -1090,10 +1069,6 @@ def split_buffers(max_rows: int, device: torch.device) -> SplitBuffers:
     routes, hidden, local = max_rows * int(TOP_K), int(HIDDEN), int(LOCAL_EXPERTS)
     return SplitBuffers(
         x=torch.empty(max_rows, hidden, dtype=torch.bfloat16, device=device),
-        topk_ids=torch.empty(max_rows, int(TOP_K), dtype=torch.int64, device=device),
-        topk_weights=torch.empty(
-            max_rows, int(TOP_K), dtype=torch.float32, device=device
-        ),
         sorted_routes=torch.empty(routes, dtype=torch.int32, device=device),
         expert_starts=torch.empty(local + 1, dtype=torch.int32, device=device),
         tile_ends=torch.empty(local, dtype=torch.int32, device=device),
@@ -1106,10 +1081,8 @@ def split_buffers(max_rows: int, device: torch.device) -> SplitBuffers:
 
 def _split_ops(buffers: SplitBuffers, rows: int) -> tuple:
     b = buffers
-    top_k, routes = int(TOP_K), rows * int(TOP_K)
+    routes = rows * int(TOP_K)
     _check("x", b.x, torch.bfloat16, (rows, int(HIDDEN)))
-    _check("topk_ids", b.topk_ids, torch.int64, (rows, top_k))
-    _check("topk_weights", b.topk_weights, torch.float32, (rows, top_k))
     _check("sorted_routes", b.sorted_routes, torch.int32, (routes,))
     _check("expert_starts", b.expert_starts, torch.int32, (int(LOCAL_EXPERTS) + 1,))
     _check("tile_ends", b.tile_ends, torch.int32, (int(LOCAL_EXPERTS),))
@@ -1117,8 +1090,6 @@ def _split_ops(buffers: SplitBuffers, rows: int) -> tuple:
     _check("activated", b.activated, torch.bfloat16, (routes, int(EXPERT_INTER)))
     return (
         b.x,
-        b.topk_ids,
-        b.topk_weights,
         b.routes,
         b.sorted_routes,
         b.expert_starts,

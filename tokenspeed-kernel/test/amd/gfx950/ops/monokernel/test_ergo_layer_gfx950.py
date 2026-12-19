@@ -379,8 +379,9 @@ def _check_launch(
     partials are the regular ops' bit for bit (the split), not the in-launch
     experts' (within rounding). ``folded``: the launch folded the next
     layer's front and wrote no ``a_out``; the next input is checked as it
-    published it. Returns the whole stream after the layer and the published
-    next input (BF16 whole rows, on the CPU)."""
+    published it. Returns the whole stream after the layer, the published
+    next input (BF16 whole rows) and the launch's top-8 ids (int64
+    ``[rows, 8]``), on the CPU."""
     device = z.device
     rows = z.shape[0]
     tag, copy = launch_tag(step, lay), lay & 1
@@ -571,7 +572,7 @@ def _check_launch(
     bound = 2**-7 * want_next.float().abs() + carried * bound
     assert torch.all((nxt.float() - want_next.float()).abs() <= bound), "a_out"
     assert torch.equal(nxt.view(torch.int32), published), "a_out holds xnext"
-    return stream, nxt
+    return stream, nxt, ids
 
 
 def _check_front(nxt, next_w, table, positions, front):
@@ -606,11 +607,11 @@ def _check_front(nxt, next_w, table, positions, front):
         )
 
 
-def _check_route_table(buffers, expert_start: int) -> None:
+def _check_route_table(buffers, ids: torch.Tensor, expert_start: int) -> None:
     """The front launch's route table (rplan) equals the regular plan's of
-    its top-8, bit for bit."""
+    its top-8 ``ids`` (the launch's route pairs), bit for bit."""
     _, sorted_routes, starts, tile_ends = plan_relu2_routes_gfx950(
-        buffers.topk_ids,
+        ids.to(buffers.expert_starts.device),
         expert_start,
         LOCAL,
         int(layer.ROUTE_BLOCK_ROWS),
@@ -831,7 +832,7 @@ def _worker(
             torch.cuda.synchronize()
             dist.barrier()
             w = weights[lay]
-            h_whole, nxt = _check_launch(
+            h_whole, nxt, ids = _check_launch(
                 me,
                 plan,
                 scratch,
@@ -849,7 +850,7 @@ def _worker(
             if fold:
                 _check_front(nxt, weights[1 - lay], table, positions[i], front_out[i])
             if vendor_split:
-                _check_route_table(split_bufs[i], w.expert_start)
+                _check_route_table(split_bufs[i], ids, w.expert_start)
             dist.barrier()
             h_in = hs[i]
         # Back to back on a cleared scratch: the same bits.

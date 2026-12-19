@@ -48,9 +48,6 @@ def test_the_ops_allocate_buffers_for_the_packing_rows():
     )
     buffers = ergo_layer_buffers(fused, 14, device)
     assert buffers.x.shape == (14, HIDDEN) and buffers.x.dtype == torch.bfloat16
-    assert buffers.topk_ids.shape == (14, TOP_K)
-    assert buffers.topk_ids.dtype == torch.int64
-    assert buffers.topk_weights.dtype == torch.float32
     assert buffers.sorted_routes.shape == (14 * TOP_K,)
     assert buffers.expert_starts.shape == (LOCAL + 1,)
     assert buffers.tile_ends.shape == (LOCAL,)
@@ -67,8 +64,6 @@ def test_a_launch_takes_views_of_the_first_rows(rows: int):
     assert torch.cuda.memory_allocated() == before
     for name in (
         "x",
-        "topk_ids",
-        "topk_weights",
         "sorted_routes",
         "expert_starts",
         "tile_ends",
@@ -79,7 +74,6 @@ def test_a_launch_takes_views_of_the_first_rows(rows: int):
         assert view.data_ptr() == base.data_ptr(), name
         assert view.is_contiguous(), name
     assert head.x.shape == (rows, HIDDEN)
-    assert head.topk_ids.shape == head.topk_weights.shape == (rows, TOP_K)
     assert head.sorted_routes.shape == (rows * TOP_K,)
     assert head.routes.shape == (rows * TOP_K, HIDDEN)
     assert head.activated.shape == (rows * TOP_K, INTER)
