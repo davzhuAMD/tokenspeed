@@ -1769,7 +1769,12 @@ class ForwardStepRunner:
 
             result = live_graph_outputs(captured.outputs, bs, self.max_tokens_per_req)
         else:
-            result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
+            with (
+                self.drafter.eager_decode_layout(ctx, bs=bs)
+                if self.drafter is not None and ctx.forward_mode.is_decode()
+                else nullcontext()
+            ):
+                result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
 
         # A graph that recorded its own commit has already joined it. A
         # failed replay propagates above and must never retry a state write.
