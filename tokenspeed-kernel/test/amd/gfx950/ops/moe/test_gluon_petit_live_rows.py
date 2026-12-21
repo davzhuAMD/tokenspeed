@@ -47,8 +47,10 @@ from tokenspeed_kernel.ops.moe.gluon import (  # noqa: E402
 
 
 def _pairs_module():
+    # The package lib.moe.rocm.mega_moe only forwards attribute reads to the
+    # module MegaMoELiveRows lives in; patch that module's cache.
     _import_petit_kernel()
-    return sys.modules["lib.moe.rocm.mega_moe"]
+    return sys.modules["lib.moe.rocm.mega_moe"]._api()
 
 
 def test_live_row_pair_first_requested_under_capture_raises(monkeypatch):
