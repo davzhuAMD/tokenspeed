@@ -29,6 +29,7 @@ scope. Normal single-process pytest skips the GPU test.
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
 from dataclasses import dataclass
 from datetime import timedelta
@@ -899,3 +900,380 @@ def test_distributed_petit_routes_follow_back_to_back_launches():
         graph.replay()
         torch.testing.assert_close(sums, expected, atol=0, rtol=0)
         dist.barrier()
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE not in (4, 8) or not is_cdna4(),
+    reason="requires torchrun with four or eight gfx950 GPUs",
+)
+@pytest.mark.parametrize("profile_name", ("dsv41_flash", "dsv41_flash_dspark"))
+def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
+    """A static expert permutation changes no output bit.
+
+    DeepSeek V4.1 serves a per-layer expert permutation under Petit
+    (``--init-expert-location``): slot ``p`` holds logical expert ``perm[p]``,
+    the loader fills each rank's slots from the experts the placement assigns
+    them, and the router's logical ids are mapped to their slots before Petit
+    (``DeepseekV4MoE.static_dispatch``). Petit's per-row results do not depend
+    on the tile's other rows and its Combine sums a token's routes in top-k
+    order, so the placed layer's output equals the trivial layer's bit for bit
+    (eager, and on CUDA graph replay with refreshed routes, including routes
+    concentrated on one rank's logical experts that the permutation spreads)
+    and passes the reference on the logical ids.
+    """
+    profile = _PROFILES[profile_name]
+    ws = _WORLD_SIZE
+    if ws not in profile.world_sizes:
+        pytest.skip(f"{profile_name} is not registered for EP{ws}")
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    local_experts = profile.experts // ws
+    # The same permutation on every rank (a seeded CPU generator).
+    perm = torch.randperm(
+        profile.experts, generator=torch.Generator().manual_seed(20261206)
+    ).to(torch.int32)
+    assert (perm != torch.arange(profile.experts, dtype=torch.int32)).any()
+    slot_of = torch.empty_like(perm)
+    slot_of[perm.long()] = torch.arange(profile.experts, dtype=torch.int32)
+    slot_of = slot_of.to(device)
+    layers, plans = {}, {}
+    for name, slot_experts in (("trivial", None), ("placed", perm)):
+        layers[name] = _TestMoeLayer(profile, ws, device)
+        _weights(layers[name], profile, rank, ws, slot_experts=slot_experts)
+        plans[name] = _make_plan(profile, ws)
+        kernel_moe_process_weights(plans[name], layers[name])
+    # The workspace build created the device's (live, padded) pair eagerly:
+    # the placed call below is captured before any eager Petit call, and a
+    # pair first created inside that capture would hold uninitialized counts
+    # for the eager calls after it (test_gluon_petit_live_rows.py).
+    live_rows_pairs = sys.modules["lib.moe.rocm.mega_moe"]._live_rows_pairs
+    assert live_rows_pairs[device].tolist() == [1, 1]
+
+    def all_ranks(check):
+        error = None
+        try:
+            check()
+        except AssertionError as exc:
+            error = exc
+        flag = torch.tensor([int(error is not None)], device=device)
+        dist.all_reduce(flag)
+        if error is not None:
+            raise error
+        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
+
+    for case, counts in (
+        ("uneven", {8: [0, 1, 15, 16, 31, 32, 63, 64], 4: [0, 1, 12, 24]}[ws]),
+        ("balanced", [256] * ws),
+        ("stage1_m64_w4", [640] * ws),
+        ("one_busy", [1024] + [0] * (ws - 1)),
+    ):
+        count = counts[rank]
+        x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
+        ids, weights = _routing(count, rank, profile, ws, device)
+        slots = torch.empty_like(ids)
+
+        def refresh(step):
+            values = torch.arange(x.numel(), device=device).reshape(x.shape)
+            x.copy_((((values * 13 + rank * 7 + step * 17) % 127) - 63).float() * 4.0)
+            new_ids, new_weights = _routing(count, rank + step, profile, ws, device)
+            if step:
+                # Every route on one rank's logical experts (trivially one
+                # destination; the permutation spreads them).
+                new_ids = (new_ids % local_experts) + (step % ws) * local_experts
+            ids.copy_(new_ids)
+            weights.copy_(new_weights)
+            slots.copy_(slot_of[ids.long()])
+
+        def run(name, topk_ids):
+            return kernel_moe_apply(
+                plans[name],
+                x,
+                layers[name],
+                x.new_empty((count, 0)),
+                topk_weights=weights,
+                topk_ids=topk_ids,
+                num_tokens_global=sum(counts),
+                max_num_tokens_per_gpu=max(counts),
+                do_finalize=True,
+                low_latency=None,
+                overlap_fn=None,
+                shared_input=None,
+                shared_weight=None,
+                shared_out=None,
+                routing_staged=False,
+            )
+
+        refresh(0)
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run("placed", slots)
+        for step in (0, 1, 2):
+            refresh(step)
+            trivial = run("trivial", ids).clone()
+            placed = run("placed", slots).clone()
+            graph.replay()
+            replayed = captured.clone()
+            torch.cuda.synchronize()
+            moved = int((slots // local_experts != ids // local_experts).sum())
+            diff = (
+                (placed.float() - trivial.float()).abs().max().item() if count else 0.0
+            )
+            print(
+                f"[placement] rank {rank} {profile_name} {case} step {step} "
+                f"rows {count} routes moved {moved} max|placed-trivial| {diff}"
+            )
+
+            def check():
+                torch.testing.assert_close(placed, trivial, atol=0, rtol=0)
+                torch.testing.assert_close(replayed, trivial, atol=0, rtol=0)
+                if count:
+                    torch.testing.assert_close(
+                        placed,
+                        _reference(x, ids, weights, profile),
+                        atol=2e-6,
+                        rtol=8e-3,
+                    )
+
+            all_ranks(check)
+            dist.barrier()
+        del graph
+        torch.cuda.synchronize()
+        dist.barrier()
+
+
+def _send_counts(layer, device: torch.device, num_tokens: int) -> torch.Tensor:
+    """This rank's per-expert routed-row counts of its last two Petit launches.
+
+    Petit's Stage1 counts the routes each launch sends to every expert in its
+    local workspace (``SendCounterOffset(expert) + parity * 4``, one int32 per
+    epoch parity), so ``[num_experts, 2]`` holds the last two launches' dispatch
+    counts, one per column. They are the dispatch metadata: a row past the
+    launch's live count adds to no expert's count.
+    """
+    state = layer._moe_backend_state
+    workspace = petit._get_workspace(device, state.profile)
+    info = petit._import_petit_kernel().ops.mega_moe_workspace_info(
+        dist.get_rank(), workspace.config._solution_id_for_tokens(num_tokens)
+    )
+    start = info.input_topk_expert_id_offset + info.max_tokens_per_rank * info.topk * 4
+    torch.cuda.synchronize()
+    raw = workspace.heap.local_tensor().view(torch.uint8)
+    words = raw[start : start + info.num_experts * 8].view(torch.int32)
+    return words.view(info.num_experts, 2).clone()
+
+
+def _expert_counts(ids: torch.Tensor, experts: int) -> torch.Tensor:
+    return torch.bincount(ids.reshape(-1).long(), minlength=experts).to(torch.int32)
+
+
+# Rows per request of a DeepSeek V4.1 decode step with DSpark: the target
+# verifies 6 rows a request. The live pair is a request ratio, so the row
+# count per request only scales the rows.
+_DECODE_ROWS_PER_REQUEST = 6
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE not in (4, 8) or not is_cdna4(),
+    reason="requires torchrun with four or eight gfx950 GPUs",
+)
+@pytest.mark.parametrize("profile_name", ("dsv41_flash", "dsv41_flash_dspark"))
+def test_distributed_petit_padded_decode_replay_routes_live_rows_only(profile_name):
+    """A padded decode-graph replay dispatches its live rows only.
+
+    ForwardStepRunner replays a decode graph at the attention-DP group's
+    largest batch and writes each rank's (live, padded) request counts into
+    ``gluon_petit_live_requests`` around the replay. Petit's Stage1 then
+    dispatches, and its Combine writes, only the first
+    ``rows * live // padded`` rows. The filler rows here are identical inputs
+    routed to the same six experts on every rank, as a replay's sentinel-slot
+    rows are. One captured graph per case is replayed at several live counts
+    a rank: the live rows equal the unpadded eager call bit for bit (and the
+    reference), the per-expert dispatch counts equal the live rows' alone, and
+    the same replay with the pair at (1, 1) (every row routed, the behavior
+    before the runner armed Petit's pair) still gives the same live rows while
+    its counts include every filler route.
+    """
+    profile = _PROFILES[profile_name]
+    ws = _WORLD_SIZE
+    if ws not in profile.world_sizes:
+        pytest.skip(f"{profile_name} is not registered for EP{ws}")
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    layer = _TestMoeLayer(profile, ws, device)
+    _weights(layer, profile, rank, ws)
+    plan = _make_plan(profile, ws)
+    kernel_moe_process_weights(plan, layer)
+    pair = petit.gluon_petit_live_requests(device)
+    assert pair.tolist() == [1, 1]
+    per_request = _DECODE_ROWS_PER_REQUEST
+    # Six experts on as many ranks as there are, the same on every rank.
+    filler_ids = torch.tensor(
+        [
+            (route % ws) * (profile.experts // ws) + route
+            for route in range(profile.top_k)
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+
+    def all_ranks(check):
+        error = None
+        try:
+            check()
+        except AssertionError as exc:
+            error = exc
+        flag = torch.tensor([int(error is not None)], device=device)
+        dist.all_reduce(flag)
+        if error is not None:
+            raise error
+        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
+
+    # Live requests per rank for each replay of one case's graph; the padded
+    # count is the group's largest batch, so one rank has no filler.
+    served = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
+    edge = [1, 160, 0, 159, 2, 160, 1, 80][:ws]
+    for case, padded, replays in (
+        # r2-trace5: 77.6 live of a DP maximum of 97.0 requests a rank.
+        ("served", 97, (served, [97] * ws, [1] * ws)),
+        # The largest captured batch with one live request on rank 0.
+        ("edge", 160, (edge, [160 - r for r in range(ws)])),
+    ):
+        rows = padded * per_request
+        x = torch.empty((rows, profile.hidden), device=device, dtype=torch.bfloat16)
+        ids, weights = _routing(rows, rank, profile, ws, device)
+        values = torch.arange(x.numel(), device=device).reshape(x.shape)
+        x.copy_((((values * 13 + rank * 7) % 127) - 63).float() * 4.0)
+        x0, ids0, weights0 = x.clone(), ids.clone(), weights.clone()
+
+        def run(rows_now, do_finalize):
+            out = kernel_moe_apply(
+                plan,
+                x[:rows_now],
+                layer,
+                x.new_empty((rows_now, 0)),
+                topk_weights=weights[:rows_now],
+                topk_ids=ids[:rows_now],
+                num_tokens_global=rows * ws,
+                max_num_tokens_per_gpu=rows,
+                do_finalize=do_finalize,
+                low_latency=None,
+                overlap_fn=None,
+                shared_input=None,
+                shared_weight=None,
+                shared_out=None,
+                routing_staged=False,
+            )
+            # Without finalize, Petit returns each row's unweighted routes.
+            return out if do_finalize else out[0]
+
+        torch.cuda.synchronize()
+        dist.barrier()
+        # Captured as the runner captures: with the pair at (1, 1). The
+        # deferred-finalize call returns routes, [rows, top_k, hidden].
+        graphs, captured = {}, {}
+        for do_finalize in (True, False):
+            graphs[do_finalize] = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graphs[do_finalize]):
+                captured[do_finalize] = run(rows, do_finalize)
+        for lives, do_finalize in itertools.product(replays, (True, False)):
+            graph, out = graphs[do_finalize], captured[do_finalize]
+            live = lives[rank]
+            live_rows = live * per_request
+            # The filler rows: one identical row and route set, as a replay's
+            # sentinel-slot rows are.
+            x.copy_(x0)
+            ids.copy_(ids0)
+            weights.copy_(weights0)
+            x[live_rows:] = x0[-1]
+            ids[live_rows:] = filler_ids
+            weights[live_rows:] = weights0[-1]
+            torch.cuda.synchronize()
+            dist.barrier()
+            unpadded = run(live_rows, do_finalize).clone()
+            pair[0].fill_(live)
+            pair[1].fill_(padded)
+            try:
+                graph.replay()
+                masked = out.clone()
+                masked_counts = _send_counts(layer, device, rows)
+            finally:
+                pair.fill_(1)
+            graph.replay()
+            routed = out.clone()
+            routed_counts = _send_counts(layer, device, rows)
+            live_counts = _expert_counts(ids[:live_rows], profile.experts)
+            all_counts = _expert_counts(ids, profile.experts)
+            print(
+                f"[padded-replay] rank {rank} {profile_name} {case} "
+                f"{'finalized' if do_finalize else 'routes'} live "
+                f"{live}/{padded} requests ({live_rows}/{rows} rows) routes "
+                f"dispatched masked {masked_counts.sum(dim=0).tolist()} "
+                f"(1, 1) {routed_counts.sum(dim=0).tolist()}; filler experts "
+                f"{filler_ids.tolist()} masked "
+                f"{masked_counts[filler_ids.long()].tolist()} (1, 1) "
+                f"{routed_counts[filler_ids.long()].tolist()}; filler rows "
+                f"max|masked| {masked[live_rows:].float().abs().max().item() if live_rows < rows else 0.0} "
+                f"max|(1, 1)| {routed[live_rows:].float().abs().max().item() if live_rows < rows else 0.0}"
+            )
+
+            def check():
+                # The live rows equal the unpadded call bit for bit, masked
+                # or with every filler row routed.
+                torch.testing.assert_close(masked[:live_rows], unpadded, atol=0, rtol=0)
+                torch.testing.assert_close(routed[:live_rows], unpadded, atol=0, rtol=0)
+                if live_rows and do_finalize:
+                    torch.testing.assert_close(
+                        masked[:live_rows],
+                        _reference(
+                            x[:live_rows],
+                            ids[:live_rows],
+                            weights[:live_rows],
+                            profile,
+                        ),
+                        atol=2e-6,
+                        rtol=8e-3,
+                    )
+                assert torch.isfinite(masked).all()
+                # The masked replay's filler rows are zero (no expert's
+                # output); at (1, 1) they are the experts' outputs.
+                assert torch.count_nonzero(masked[live_rows:]) == 0
+                if live_rows < rows:
+                    assert torch.count_nonzero(routed[live_rows:]) > 0
+                    if do_finalize:
+                        torch.testing.assert_close(
+                            routed[live_rows:],
+                            _reference(
+                                x[live_rows:],
+                                ids[live_rows:],
+                                weights[live_rows:],
+                                profile,
+                            ),
+                            atol=2e-6,
+                            rtol=8e-3,
+                        )
+                # The unpadded call and the masked replay dispatched exactly
+                # the live rows' routes: both parity columns hold them.
+                assert torch.equal(masked_counts[:, 0], live_counts)
+                assert torch.equal(masked_counts[:, 1], live_counts)
+                # The same replay at (1, 1) dispatches every filler route too
+                # (this also checks that the counters are read right).
+                assert sorted(routed_counts.T.tolist()) == sorted(
+                    [all_counts.tolist(), live_counts.tolist()]
+                )
+
+            all_ranks(check)
+            dist.barrier()
+        del graphs, graph
+        torch.cuda.synchronize()
+        dist.barrier()
+    assert pair.tolist() == [1, 1]
